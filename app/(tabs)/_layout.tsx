@@ -46,6 +46,7 @@ import { AppIcon, type AppIconName } from '@/components/ui/AppIcon';
 import type { BottomTabNavigationOptions } from 'expo-router/js-tabs';
 import type { BottomTabSceneStyleInterpolator } from 'expo-router/build/react-navigation/bottom-tabs/types';
 import { useSetting } from '@/lib/settings/useSetting';
+import { useDesktop } from '@/lib/ui/desktop';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 
 const TAB_ROUTES = [
@@ -251,7 +252,16 @@ const REDUCED_SWITCH_MS = 130;
 export default function TabLayout() {
   const insets = useSafeAreaInsets();
   const { width: screenW } = useWindowDimensions();
-  const sidePad = Math.round(screenW * SIDE_FRACTION);
+  const { isDesktop } = useDesktop();
+  /**
+   * A phone dock hugs its screen edges; on a monitor that same percentage makes
+   * a 950px-wide pill floating in the middle of the desktop. Cap it at a real
+   * dock width instead, still centred — the segmented indicator measures from
+   * the same number, so the two stay exact.
+   */
+  const sidePad = isDesktop
+    ? Math.round(Math.max(0, (screenW - Math.min(560, screenW - 48)) / 2))
+    : Math.round(screenW * SIDE_FRACTION);
   // Subscribes to the one key; the bar re-renders on a style switch and
   // nothing else in the app does.
   const styleKey = useSetting('tabs.style');

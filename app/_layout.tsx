@@ -24,7 +24,7 @@ import { CharacterSheetHost } from '@/components/ui/CharacterSheetHost';
 import { NetworkBanner } from '@/components/ui/NetworkBanner';
 import { UpdatePrompt } from '@/components/updates/UpdatePrompt';
 import { AUTO_CHECK_DELAY_MS, checkForUpdate } from '@/lib/updates/store';
-import { SPLASH } from '@/lib/ui/splash';
+import { SPLASH, hideAtMs } from '@/lib/ui/splash';
 import { bindNavigationRef } from '@/lib/nav/pushOnce';
 import { RouteProgress } from '@/components/nav/RouteProgress';
 import { hydrateSettings } from '@/lib/settings/useSetting';
@@ -89,7 +89,7 @@ SplashScreen.preventAutoHideAsync();
 
 /**
  * WHEN THIS MODULE STARTED EVALUATING — the reference point for the launch
- * intro's minimum on-screen time.
+ * animation's minimum on-screen time.
  *
  * Module scope, not state: it must be older than every effect and must not be
  * reset by a re-render or a Fast Refresh. JS only starts after the splash
@@ -120,8 +120,13 @@ const LAUNCH_AT = Date.now();
 // Expo Go will never read. Expo Go draws its own splash: the AVD in `Logo/` and
 // the exit duration below only exist in a development or release build, where
 // this call does apply.
+//
+// `fade` is iOS-ONLY AND DEFAULTS OFF THERE (SDK 58 docs, `SplashScreenOptions`).
+// Without it iOS cuts from the splash instead of dissolving it, which is the one
+// half of the hand-off the platform will not do for us. Android ignores the flag
+// and always runs the window's own alpha fade over `duration`.
 if (!isRunningInExpoGo()) {
-  SplashScreen.setOptions({ duration: SPLASH.nativeExitMs });
+  SplashScreen.setOptions({ duration: SPLASH.nativeExitMs, fade: true });
 }
 
 /**
@@ -331,10 +336,13 @@ export default function RootLayout() {
    * what "the stroke animation is only a blink, and it does not look good" was:
    * the animation was never truncated by the system, it was truncated by us.
    *
-   * So the hide waits out whatever is left of `SPLASH.nativeAnimationMs`. The
-   * splash is a launch animation the user is meant to see, not a stall to hide —
-   * and the wait is only the remainder, so a genuinely slow start (fonts or
-   * settings arriving after the intro) pays nothing at all.
+   * So the hide waits out whatever is left of `SPLASH.hideAtMs()`: the 960ms
+   * intro PLUS the dissolve that follows it (1 Dec). Waiting only for the intro
+   * would now be wrong in a new way — the artwork starts receding into the
+   * background at 1020ms, so hiding at 960 would fade the window over a fully lit
+   * logo and lose the whole point of the dissolve. The splash is a launch animation the
+   * user is meant to see, not a stall to hide — and the wait is only the
+   * remainder, so a genuinely slow start pays nothing at all.
    *
    * Expo Go and iOS are exempt on purpose: Expo Go plays no AVD whatsoever, and
    * iOS has no animated splash icon, so holding those would be a bare delay with
@@ -347,7 +355,7 @@ export default function RootLayout() {
       void SplashScreen.hideAsync();
       return;
     }
-    const remaining = Math.max(0, SPLASH.nativeAnimationMs - (Date.now() - LAUNCH_AT));
+    const remaining = Math.max(0, hideAtMs() - (Date.now() - LAUNCH_AT));
     const timer = setTimeout(() => void SplashScreen.hideAsync(), remaining);
     return () => clearTimeout(timer);
   }, [fontsReady, settingsReady]);

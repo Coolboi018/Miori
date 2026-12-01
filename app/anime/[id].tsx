@@ -62,17 +62,14 @@ import { useMediaDetail } from '@/lib/query/hooks';
 import { useSetting, type SettingValue } from '@/lib/settings/useSetting';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '@/lib/ui/useTheme';
+import { useDesktop } from '@/lib/ui/desktop';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 import { coverAccent } from '@/lib/ui/accent';
 import { AppIcon, type AppIconName } from '@/components/ui/AppIcon';
 import { RailScrollbar } from '@/components/ui/RailScrollbar';
 import { countdown } from '@/components/schedule/format';
-import {
-  kitsuEpisodeVersion,
-  mergeKitsuMeta,
-  peekKitsuEpisodes,
-  resolveKitsuEpisodes,
-} from '@/lib/media/kitsuEpisodes';
+import { mergeKitsuMeta, peekKitsuEpisodes } from '@/lib/media/kitsuEpisodes';
+import { useKitsuEpisodeFetch } from '@/lib/media/useKitsuEpisodes';
 import { useNow } from '@/lib/ui/useNow';
 import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
 import { SearchField } from '@/components/ui/SearchField';
@@ -97,24 +94,19 @@ const TAB_ORDER: Tab[] = ['episodes', 'relations', 'characters'];
 const tabIdx = (t: Tab) => TAB_ORDER.indexOf(t);
 
 const EPISODES_PER_PAGE = 10;
-/**
- * How long the episode-artwork fetch waits for the visible set to settle.
- *
- * Collapses a run of pager taps or search keystrokes into one request. The
- * in-flight guard in `lib/media/kitsuEpisodes.ts` is what actually makes the
- * request count correct; this is what keeps a burst from producing a burst of
- * promises and re-renders.
- */
-const EP_KITSU_DEBOUNCE_MS = 200;
 
 /** Numbered page pills shown either side of the current page before ellipsis. */
 const PAGE_PILL_SPREAD = 1;
 const BANNER_H = 216;
+/** Desktop banner: a wide window has the height to show the 16:9 art properly. */
+const BANNER_H_DESKTOP = 420;
 const POSTER_W = 150;
+const POSTER_W_DESKTOP = 220;
 /** How much of the poster's height hangs over the banner's bottom edge. */
 const POSTER_OVERLAP = 0.38;
 
 export default function AnimeDetailScreen() {
+  const { isDesktop: desktop } = useDesktop();
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const animeId = Number(id);
@@ -562,8 +554,7 @@ export default function AnimeDetailScreen() {
   );
 
   /**
-   * THE KITSU FILL-IN, and why it is a separate effect rather than awaited
-   * inside the episodes effect above.
+   * THE KITSU FILL-IN — shared with the player's episode panel now.
    *
    * The extension decides which episodes exist; Kitsu only supplies artwork and
    * text for rows that already exist. Chaining them would make a second provider
@@ -571,44 +562,17 @@ export default function AnimeDetailScreen() {
    * that can be slow, rate-limited or down, none of which should be able to hold
    * up a screen whose primary source has already answered.
    *
-   * It asks about `visibleNums` ONLY. The screen shows `EPISODES_PER_PAGE` rows,
-   * so that is all it requests; walking the pager requests one more Kitsu page
-   * per step. Fetching a whole title up front is what made the first version
-   * truncate silently at 120 episodes and spend a dozen requests on artwork
-   * nobody was looking at — see `lib/media/kitsuEpisodes.ts`.
+   * It asks about the rows ON SCREEN only (`visibleNums`), and it asks through
+   * `useKitsuEpisodeFetch` rather than with its own timer: the player panel wants
+   * exactly these pages for exactly this title, and two hand-rolled copies of
+   * "debounce, resolve, bump a version" is how the two screens drift apart. The
+   * cache underneath is module-level, so whichever screen asked first pays for
+   * the page and the other one gets it from memory.
    *
    * `kitsuVersion` is a counter rather than the map, because the map is mutated in
-   * place: a version bump is what tells the memo below to look again.
-   *
-   * NO CLEANUP GUARD, unlike the effect above. There is nothing to cancel — the
-   * fetch is idempotent and cached by page, so a response arriving after the user
-   * has paged away is simply written to the cache and used if they come back. A
-   * `live` flag here would only discard a result that is still correct.
+   * place: a version bump is what tells the memo above to look again.
    */
-  useEffect(() => {
-    if (!visibleNums) return;
-    // DEBOUNCED, and the timer is the SECOND line of defence rather than the
-    // first. `kitsuEpisodes` already refuses to re-request a page that is in
-    // flight, so a burst of taps cannot produce a burst of requests even with
-    // this removed — but it would still produce a burst of RESOLVED promises and
-    // version bumps, which is its own kind of churn.
-    //
-    // 200ms is about the length of a deliberate tap-and-look, not a mash: long
-    // enough that four fast page presses collapse into one call, short enough
-    // that a single deliberate press still feels immediate. Nothing is rendered
-    // off the back of this — the list is already on screen with its number chips,
-    // and the artwork appears when it arrives either way.
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void resolveKitsuEpisodes(animeId, visibleNums.split(',').map(Number)).then(() => {
-        if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
-      });
-    }, EP_KITSU_DEBOUNCE_MS);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [animeId, visibleNums]);
+  useKitsuEpisodeFetch(animeId, visibleNums, setKitsuVersion);
 
   /**
    * Where the Watch button goes, decided by the same authority as everything
@@ -806,11 +770,14 @@ export default function AnimeDetailScreen() {
             // the episode list. Virtualisation (windowSize) already bounds what is
             // resident, so clipping is not needed here.
             removeClippedSubviews={false}
-            contentContainerStyle={{ paddingBottom: insets.bottom + spacing.xxxl }}
+            contentContainerStyle={[
+              { paddingBottom: insets.bottom + spacing.xxxl },
+              desktop && styles.pageD,
+            ]}
             ListHeaderComponent={
               <>
                 {/* ------- Banner ------- */}
-                <View style={styles.bannerWrap}>
+                <View style={[styles.bannerWrap, desktop && styles.bannerWrapD]}>
                   {banner ? (
                     <Image
                       // Remounted on focus — see `artEpoch` above.
@@ -844,8 +811,8 @@ export default function AnimeDetailScreen() {
                   </Pressable>
                 </View>
 
-                {/* ------- Identity, centered ------- */}
-                <View style={styles.identity}>
+                {/* ------- Identity ------- */}
+                <View style={[styles.identity, desktop && styles.identityD]}>
                   {/* Poster + accent frame. The wrapper's gradient padding is
                       the visible frame — a 2px ring in the show's colour, so the
                       border belongs to the artwork instead of grey chrome. The
@@ -859,7 +826,13 @@ export default function AnimeDetailScreen() {
                       { shadowColor: accent, shadowOpacity: 0.55, shadowRadius: 28, shadowOffset: { width: 0, height: 0 }, elevation: 12 },
                     ]}
                   >
-                    <View style={[styles.posterWrap, { backgroundColor: color.bg.elevated }]}>
+                    <View
+                      style={[
+                        styles.posterWrap,
+                        desktop && styles.posterWrapD,
+                        { backgroundColor: color.bg.elevated },
+                      ]}
+                    >
                       <Image
                         // Same re-bind as the banner: the poster is in the same
                         // detached view and has the same failure mode.
@@ -875,20 +848,30 @@ export default function AnimeDetailScreen() {
                     </View>
                   </LinearGradient>
 
-                  {fmt || media.seasonYear ? (
-                    <Text style={[styles.kicker, { color: accent }]}>
-                      {[fmt?.toUpperCase(), media.seasonYear].filter(Boolean).join(' · ')}
+                  {/* The copy column. On a phone it is the centred stack under
+                      the poster; on desktop it sits BESIDE the poster, which is
+                      what turns a stretched phone page into a wide header. */}
+                  <View style={[styles.heroCopy, desktop && styles.heroCopyD]}>
+                    {fmt || media.seasonYear ? (
+                      <Text style={[styles.kicker, desktop && styles.kickerD, { color: accent }]}>
+                        {[fmt?.toUpperCase(), media.seasonYear].filter(Boolean).join(' · ')}
+                      </Text>
+                    ) : null}
+
+                    <Text
+                      style={[styles.title, desktop && styles.titleD, { color: color.text.primary }]}
+                    >
+                      {title}
                     </Text>
-                  ) : null}
 
-                  <Text style={[styles.title, { color: color.text.primary }]}>{title}</Text>
-                </View>
+                    {/* ------- Synopsis ------- */}
+                    <Synopsis
+                      text={media.description ?? null}
+                      align={desktop ? 'left' : 'center'}
+                    />
 
-                {/* ------- Synopsis ------- */}
-                <Synopsis text={media.description ?? null} />
-
-                {/* ------- Actions, centered ------- */}
-                <View style={styles.actions}>
+                    {/* ------- Actions ------- */}
+                    <View style={[styles.actions, desktop && styles.actionsD]}>
                   {/* No Watch button over nothing: an unaired title has no
                       episode to open, and the button's only job is opening
                       one. Nothing aired → no button (the device report). */}
@@ -899,6 +882,7 @@ export default function AnimeDetailScreen() {
                       accessibilityLabel={watchLabel}
                       style={({ pressed }) => [
                         styles.watchBtn,
+                        desktop && styles.watchBtnD,
                         { backgroundColor: color.accent.base, opacity: pressed ? 0.85 : 1 },
                       ]}
                     >
@@ -908,7 +892,7 @@ export default function AnimeDetailScreen() {
                       </Text>
                     </Pressable>
                   )}
-                  <View style={styles.iconRow}>
+                    <View style={styles.iconRow}>
                     <RoundIconBtn
                       label={saved ? 'Edit list entry' : 'Add to list'}
                       onPress={openSheet}
@@ -937,6 +921,8 @@ export default function AnimeDetailScreen() {
                     >
                       <AppIcon name="share" size={20} color={color.text.secondary} />
                     </RoundIconBtn>
+                    </View>
+                    </View>
                   </View>
                 </View>
 
@@ -1531,21 +1517,28 @@ function EpisodeLoading() {
 }
 
 /** Clamped description, centered, with a read-more toggle. */
-function Synopsis({ text }: { text: string | null }) {
+function Synopsis({
+  text,
+  align = 'center',
+}: {
+  text: string | null;
+  align?: 'center' | 'left';
+}) {
   const { color } = useTheme();
   const [expanded, setExpanded] = useState(false);
   const clean = (text ?? '').replace(/<[^>]*>/g, '').trim();
   if (!clean) return null;
+  const left = align === 'left';
   return (
-    <View style={styles.synopsisWrap}>
+    <View style={[styles.synopsisWrap, left && styles.synopsisWrapD]}>
       <Pressable onPress={() => setExpanded((v) => !v)}>
         <Text
-          style={[styles.synopsis, { color: color.text.secondary }]}
-          numberOfLines={expanded ? undefined : 3}
+          style={[styles.synopsis, left && styles.synopsisD, { color: color.text.secondary }]}
+          numberOfLines={expanded ? undefined : left ? 5 : 3}
         >
           {clean}
         </Text>
-        <Text style={[styles.readMore, { color: color.text.primary }]}>
+        <Text style={[styles.readMore, left && styles.readMoreD, { color: color.text.primary }]}>
           {expanded ? 'Show less' : 'Read more'}
         </Text>
       </Pressable>
@@ -1697,6 +1690,9 @@ function DetailsGrid({
   accent: string;
 }) {
   const { color } = useTheme();
+  const { isDesktop } = useDesktop();
+  // Four short columns read better than two enormously wide ones on a monitor.
+  const cells = isDesktop ? 4 : 2;
 
   const date = media.startDate;
   const dateLabel =
@@ -1817,16 +1813,17 @@ function DetailsGrid({
         </View>
       </View>
 
-      {/* Table band: icon-led rows in two columns. */}
+      {/* Table band: icon-led rows in two columns on a phone, four on a PC. */}
       {filled.map((r, i) => (
         <View
           key={r.label}
           style={[
             styles.gridCell,
-            i < filled.length - (filled.length % 2 === 0 ? 2 : 1)
+            { width: `${100 / cells}%` },
+            i < filled.length - (filled.length % cells === 0 ? cells : filled.length % cells)
               ? { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.border.muted }
               : null,
-            i % 2 === 0
+            (i + 1) % cells !== 0
               ? { borderRightWidth: StyleSheet.hairlineWidth, borderRightColor: color.border.muted }
               : null,
           ]}
@@ -2122,6 +2119,10 @@ const styles = StyleSheet.create({
     height: BANNER_H,
     backgroundColor: '#0a0a0f',
   },
+  bannerWrapD: { height: BANNER_H_DESKTOP },
+  // The page settles into a centred column on a monitor rather than stretching
+  // every row to the window's full width.
+  pageD: { width: '100%', maxWidth: 1440, alignSelf: 'center' },
   back: {
     position: 'absolute',
     left: spacing.lg,
@@ -2140,6 +2141,33 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
     gap: spacing.sm,
   },
+  // Side by side: poster on the left, everything that identifies the show on
+  // the right. The phone stack is unchanged, so this is purely additive.
+  identityD: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    alignSelf: 'stretch',
+    marginTop: -120,
+    paddingHorizontal: spacing.huge,
+    gap: spacing.huge,
+  },
+  heroCopy: {
+    alignItems: 'center',
+    alignSelf: 'stretch',
+    gap: spacing.sm,
+    // Cancels the identity's own gutter, so the synopsis and the watch button
+    // keep the exact screen-edge measurements the phone design gave them.
+    marginHorizontal: -spacing.lg,
+  },
+  heroCopyD: {
+    flex: 1,
+    maxWidth: 840,
+    alignItems: 'flex-start',
+    gap: spacing.md,
+    paddingTop: spacing.xs,
+    marginHorizontal: 0,
+  },
   posterFrame: {
     padding: 2,
     borderRadius: radii.xl + 2,
@@ -2151,6 +2179,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     backgroundColor: '#1a1a22',
   },
+  posterWrapD: { width: POSTER_W_DESKTOP },
   kicker: {
     fontSize: 11,
     lineHeight: 14,
@@ -2159,11 +2188,22 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     marginTop: spacing.sm,
   },
+  kickerD: {
+    marginTop: 0,
+    fontSize: 12,
+    letterSpacing: 2.4,
+  },
   title: {
     fontSize: 24,
     lineHeight: 30,
     fontFamily: font.bold,
     textAlign: 'center',
+  },
+  titleD: {
+    fontSize: 42,
+    lineHeight: 50,
+    textAlign: 'left',
+    letterSpacing: -0.6,
   },
   // --- synopsis ---
   synopsisWrap: {
@@ -2171,11 +2211,22 @@ const styles = StyleSheet.create({
     marginTop: spacing.md,
     alignItems: 'center',
   },
+  synopsisWrapD: {
+    paddingHorizontal: 0,
+    marginTop: spacing.xs,
+    alignItems: 'flex-start',
+    alignSelf: 'stretch',
+  },
   synopsis: {
     fontFamily: font.regular,
     fontSize: 14,
     lineHeight: 21,
     textAlign: 'center',
+  },
+  synopsisD: {
+    fontSize: 15.5,
+    lineHeight: 24,
+    textAlign: 'left',
   },
   readMore: {
     fontFamily: font.semibold,
@@ -2183,13 +2234,29 @@ const styles = StyleSheet.create({
     marginTop: spacing.xs,
     textAlign: 'center',
   },
+  readMoreD: {
+    textAlign: 'left',
+    marginTop: spacing.sm,
+  },
 
   // --- actions ---
   actions: {
+    // `heroCopy` centres its children (the phone stack), which would shrink this
+    // block to the Watch label's width. Stretch it back to the screen so the
+    // button keeps the full-width shape it had before the desktop wrapper.
+    alignSelf: 'stretch',
     alignItems: 'center',
     paddingHorizontal: spacing.lg,
     marginTop: spacing.lg,
     gap: spacing.md,
+  },
+  actionsD: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingHorizontal: 0,
+    marginTop: spacing.xl,
+    gap: spacing.xl,
   },
   watchBtn: {
     alignSelf: 'stretch',
@@ -2199,6 +2266,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.sm,
+  },
+  watchBtnD: {
+    alignSelf: 'flex-start',
+    width: 280,
+    height: 54,
   },
   watchText: { fontSize: 15, fontFamily: font.bold, letterSpacing: 0.3 },
   iconRow: { flexDirection: 'row', gap: spacing.md },

@@ -116,6 +116,32 @@ export const qk = {
    */
   listEntry: (id: number) => ['listEntry', id] as const,
 
+  /**
+   * The signed-in account's profile — name, avatar, banner, stats, favourites.
+   *
+   * ONE ENTRY PER ACCOUNT, keyed on the id the session publishes rather than on
+   * the token, so a fast sign-out/sign-in re-keys instead of serving the previous
+   * account's name and favourites. `'anon'` is the "the keychain has not settled"
+   * placeholder the home key also uses; it is not a permanent state, because the
+   * profile request is driven by the token, not by this id.
+   *
+   * NOT PERSISTED (`NO_RESTORE`), for the same reason `listEntry` is not: it is
+   * somebody's viewing history, and a restored one would paint the previous
+   * account's stats before anything could correct them.
+   */
+  profile: (userId: number | 'anon') => ['profile', userId] as const,
+
+  /**
+   * One status tab of the signed-in account's list.
+   *
+   * Under `['profile', …]` so that dropping the profile cache drops the lists
+   * with it — they are the same account's data and there is no case where one is
+   * safe to keep without the other. The `'list'` segment keeps them from
+   * colliding with `profile`'s own `['profile', 5]`.
+   */
+  profileList: (userId: number, status: string) =>
+    ['profile', 'list', userId, status] as const,
+
   /** AniList's genre list. Referenced but rarely invalidated. */
   genres: () => ['genres'] as const,
 

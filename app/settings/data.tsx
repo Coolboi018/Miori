@@ -12,18 +12,18 @@ import { clearCache, queryClient } from '@/lib/query/client';
 import { removePersistedCache } from '@/lib/query/persister';
 import { clearKitsuEpisodeCache } from '@/lib/media/kitsuEpisodes';
 
-import { budgetRemaining } from '@/lib/net/gql';
+import { rateLimitStatus, type RateLimitStatus } from '@/lib/net/gql';
 
 export default function DataSettings() {
   const { color } = useTheme();
   const [gw, setGw] = useState<GatewayStatus | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [budget, setBudget] = useState<number | null>(null);
+  const [limit, setLimit] = useState<RateLimitStatus | null>(null);
 
   useFocusEffect(
     useCallback(() => {
       setGw(gatewayStatus());
-      setBudget(budgetRemaining());
+      setLimit(rateLimitStatus());
     }, [])
   );
 
@@ -68,7 +68,7 @@ export default function DataSettings() {
       await clearKitsuEpisodeCache();
       await Promise.all([Image.clearMemoryCache(), Image.clearDiskCache()]);
       setMsg('All caches cleared. Next launch will fetch everything again.');
-      setBudget(budgetRemaining());
+      setLimit(rateLimitStatus());
     } catch {
       setMsg('Failed to clear caches');
     }
@@ -116,9 +116,17 @@ export default function DataSettings() {
         <SettingRow
           label="AniList requests"
           hint={
-            budget == null
+            limit == null
               ? 'Requests left in the current minute.'
-              : `${budget} of 24 left in this minute. The client queues rather than exceeding the limit, so a 429 should never be the reason a screen is empty.`
+              : `${limit.remaining} of ${limit.ceiling} left in this minute` +
+                (limit.serverRemaining != null
+                  ? ` · AniList reports ${limit.serverRemaining}`
+                  : '') +
+                (limit.queued > 0 ? ` · ${limit.queued} queued` : '') +
+                (limit.blockedForMs > 0
+                  ? ` · paused ${Math.ceil(limit.blockedForMs / 1000)}s`
+                  : '') +
+                `. ${limit.reserve} slots are held back for the screen you are on, so background warming can never spend the last of the window.`
           }
         >
           <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>

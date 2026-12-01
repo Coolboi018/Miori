@@ -93,6 +93,9 @@ export const PosterCard = memo(function PosterCard({
 }) {
   const { color } = useTheme();
   const framed = variant === 'framed';
+  // Caption scales with the tile, so the same component serves a 124dp phone
+  // rail and the desktop's 172dp rail without a second design.
+  const large = width >= 150;
   const title = mediaTitle(media.title);
   /**
    * `coverImage.large` — 230x320, ~137KB. Measured on AniList's CDN against the
@@ -209,7 +212,13 @@ export const PosterCard = memo(function PosterCard({
           </Text>
         ) : null}
         <Text
-          style={[styles.title, styles.cleanTitle, kicker ? null : styles.cleanTitleFirst, { color: color.text.primary }]}
+          style={[
+            styles.title,
+            styles.cleanTitle,
+            large && styles.titleLarge,
+            kicker ? null : styles.cleanTitleFirst,
+            { color: color.text.primary },
+          ]}
           numberOfLines={1}
         >
           {title}
@@ -219,7 +228,7 @@ export const PosterCard = memo(function PosterCard({
         <View style={[styles.metaRow, styles.cleanMeta, { gap: 5 }]}>
           <View style={[styles.metaDot, { backgroundColor: dotColor }]} />
           {metaLine ? (
-            <Text style={[styles.meta, { color: color.text.muted }]} numberOfLines={1}>
+            <Text style={[styles.meta, large && styles.metaLarge, { color: color.text.muted }]} numberOfLines={1}>
               {metaLine}
             </Text>
           ) : null}
@@ -296,7 +305,12 @@ export const PosterCard = memo(function PosterCard({
           </Text>
         ) : null}
         <Text
-          style={[styles.title, kicker ? styles.titleTight : null, { color: color.text.primary }]}
+          style={[
+            styles.title,
+            kicker ? styles.titleTight : null,
+            large && styles.titleLarge,
+            { color: color.text.primary },
+          ]}
           numberOfLines={1}
         >
           {title}
@@ -307,7 +321,7 @@ export const PosterCard = memo(function PosterCard({
         <View style={styles.metaRow}>
           <View style={[styles.metaDot, { backgroundColor: dotColor }]} />
           {metaLine ? (
-            <Text style={[styles.meta, { color: color.text.muted }]} numberOfLines={1}>
+            <Text style={[styles.meta, large && styles.metaLarge, { color: color.text.muted }]} numberOfLines={1}>
               {metaLine}
             </Text>
           ) : null}
@@ -397,6 +411,16 @@ const styles = StyleSheet.create({
     fontSize: 10.5,
     lineHeight: 13,
     fontFamily: font.medium,
+  },
+  // Desktop rail tiles (>= 150dp). Slightly denser than a proportional scale
+  // would be, so the caption does not start competing with the artwork.
+  titleLarge: {
+    fontSize: 14.5,
+    lineHeight: 19,
+  },
+  metaLarge: {
+    fontSize: 11.5,
+    lineHeight: 15,
   },
 
   // ---- CLEAN ----

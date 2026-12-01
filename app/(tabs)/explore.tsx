@@ -82,6 +82,7 @@ import {
   MediaGrid,
   PageControl,
   gridTileWidth,
+  desktopGridColumns,
 } from '@/components/anime/MediaGrid';
 import { GridSkeleton } from '@/components/anime/GridSkeleton';
 import { HomeSkeleton } from '@/components/anime/HomeSkeleton';
@@ -97,6 +98,7 @@ import { PillSelector, PillToggle, type PillItem } from '@/components/ui/Pills';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, layout, spacing } from '@/lib/ui/tokens';
 import { useTabBarClearance } from '@/lib/ui/tabBar';
+import { DESKTOP_MAX_WIDTH, useDesktop } from '@/lib/ui/desktop';
 import { useSetting } from '@/lib/settings/useSetting';
 import type { TileStyleKey } from '@/lib/settings/store';
 import type { MediaItem } from '@/lib/anilist';
@@ -126,15 +128,28 @@ const LAYOUT_ITEMS: PillItem<GridLayout>[] = [
 ];
 
 /** 74% of the screen: the next banner always peeks, which is the affordance. */
-function bannerRailWidth(screenW: number): number {
-  return Math.round(screenW * 0.74);
+function bannerRailWidth(screenW: number, desktop: boolean): number {
+  // On a monitor that percentage is a 900px banner; cap it so two fit per row
+  // and the key art stays sharp.
+  return desktop ? Math.min(520, Math.round(screenW * 0.74)) : Math.round(screenW * 0.74);
 }
 
 const EMPTY_FILTER_RESULT = { items: [], total: 0, hasNextPage: false, approximate: false };
 
 export default function ExploreScreen() {
   const { color } = useTheme();
-  const { width: screenW } = useWindowDimensions();
+  const { width: windowW } = useWindowDimensions();
+  const { isDesktop } = useDesktop();
+  /**
+   * THE WIDTH THE PAGE ACTUALLY HAS, not the width of the monitor.
+   *
+   * Every tile and banner on this screen is sized from `screenW` so that a row
+   * fills the page exactly, and the desktop page is a centred column (below). On
+   * a 2400px monitor that made the arithmetic disagree with the layout by
+   * 700-odd pixels, so grids wrapped early and sections sat off-centre. Feeding
+   * the capped column width into the same sums keeps the two in step.
+   */
+  const screenW = isDesktop ? Math.min(DESKTOP_MAX_WIDTH, windowW) : windowW;
   const insets = useSafeAreaInsets();
   const tabBarSpace = useTabBarClearance();
   const tileStyle = useSetting('home.tileStyle');
@@ -279,7 +294,10 @@ export default function ExploreScreen() {
    * and the gap is a token, so the list is told its geometry instead of
    * measuring it — which is what makes such a small `initialNumToRender` safe.
    */
-  const bannerW = useMemo(() => bannerRailWidth(screenW), [screenW]);
+  const bannerW = useMemo(
+    () => bannerRailWidth(screenW, isDesktop),
+    [screenW, isDesktop]
+  );
   const bannerStride = bannerW + spacing.md;
   const bannerKey = useCallback((m: MediaItem) => String(m.id), []);
   const renderBanner = useCallback(
@@ -434,7 +452,11 @@ export default function ExploreScreen() {
   // The switch no longer offers a column count, so this is a readability
   // guard rather than a choice: below ~92px a tile the caption is unreadable,
   // and a ~320dp phone lands there. It only ever fires on a narrow screen.
-  const effectiveColumns = gridTileWidth(screenW, 3) >= 92 ? 3 : 2;
+  const effectiveColumns = isDesktop
+    ? desktopGridColumns(screenW)
+    : gridTileWidth(screenW, 3) >= 92
+      ? 3
+      : 2;
 
   /**
    * How many pages the current filter has. From AniList's own `total`, so the
@@ -957,7 +979,11 @@ export default function ExploreScreen() {
           data={blocks}
           renderItem={renderRow}
           keyExtractor={keyOf}
-          contentContainerStyle={[styles.page, { paddingBottom: tabBarSpace }]}
+          contentContainerStyle={[
+            styles.page,
+            isDesktop && styles.pageDesktop,
+            { paddingBottom: tabBarSpace },
+          ]}
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -1108,6 +1134,14 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   content: { flex: 1 },
   page: { paddingBottom: spacing.xxl },
+  // Same column home uses: a 2400px window is a monitor, not a page. Without
+  // this the hero, the browse grid and every rail run the full width of the
+  // screen while the sections that solve their own geometry stay centred.
+  pageDesktop: {
+    width: '100%',
+    maxWidth: 1680,
+    alignSelf: 'center',
+  },
   hint: {
     fontSize: 13,
     marginTop: spacing.lg,

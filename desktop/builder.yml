@@ -1,0 +1,33 @@
+# electron-builder configuration — NSIS installer + portable .exe.
+#
+# `files` is deliberately narrow: the Electron bundles and the exported web app,
+# nothing else. Source and node_modules are not shipped.
+appId: com.coolboi018.miori
+productName: Miori
+copyright: Copyright (c) 2026 CoolBoi018
+
+directories:
+  output: ../release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - web/**/*
+  - package.json
+  - "!**/*.map"
+
+# No Rust, no MSVC: electron-builder only repacks prebuilt Electron binaries.
+win:
+  target:
+    - nsis
+    - portable
+  artifactName: ${productName} ${version}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  artifactName: ${productName} Setup ${version}.${ext}
+
+portable:
+  artifactName: ${productName} ${version} Portable.${ext}

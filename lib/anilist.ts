@@ -15,7 +15,7 @@
 // documents and the shape normalisation � which is what should have been in a
 // file called `anilist.ts` all along.
 
-import { gql } from './net/gql';
+import { gql, type RequestPriority } from './net/gql';
 
 export interface MediaTitle {
   english?: string | null;
@@ -589,8 +589,8 @@ function normaliseDetail(m: any): MediaDetail {
  * Opening a show you looked at yesterday should be instant, and with the data
  * on disk it is.
  */
-export async function fetchMedia(id: number): Promise<MediaDetail> {
-  const data = await gql<{ Media?: any }>(DETAIL_QUERY, { variables: { id } });
+export async function fetchMedia(id: number, opts: { priority?: RequestPriority } = {}): Promise<MediaDetail> {
+  const data = await gql<{ Media?: any }>(DETAIL_QUERY, { variables: { id }, priority: opts.priority });
   if (!data.Media) throw new Error('Anime not found');
   return normaliseDetail(data.Media);
 }

@@ -7,7 +7,7 @@
 
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
@@ -16,12 +16,19 @@ import { font, motion, radii, spacing } from '@/lib/ui/tokens';
 import { coverAccent } from '@/lib/ui/accent';
 import { GradientText } from '@/components/ui/GradientText';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { useDesktop } from '@/lib/ui/desktop';
 
 const AUTOPLAY_MS = 5000;
 const DISSOLVE_MS = 650;
 const DOT_INACTIVE = 6;
 const DOT_ACTIVE = 20;
 export const HERO_HEIGHT = 440;
+/**
+ * Desktop hero. Taller than a phone's because a 16:9 window has the height to
+ * spare, and because the banner art only reads at this size — a 440px strip of
+ * a 1920px frame looks like a cropped thumbnail.
+ */
+const HERO_HEIGHT_DESKTOP = 560;
 
 /**
  * MEMOISED, and that is load-bearing.
@@ -44,11 +51,37 @@ export const HeroCarousel = memo(function HeroCarousel({
   onSelect: (media: MediaItem) => void;
 }) {
   const [index, setIndex] = useState(0);
-  const len = items.length;
+  const { isDesktop } = useDesktop();
+  /**
+   * THE PC HERO IS KEY ART, SO IT ONLY SHOWS TITLES THAT HAVE KEY ART.
+   *
+   * A 16:9 hero filled with a 2:3 poster is a portrait crop blown up 560px
+   * tall: the art is the wrong shape for the frame, and it reads as a phone
+   * screenshot taped into a wide window. AniList does not index a banner for
+   * every title, so the fix is upstream of the crop — prefer the trending titles
+   * that actually ship a banner and let the rest stay in the rail below.
+   *
+   * Not a hard filter: if fewer than three of the eight have art, the slide count
+   * collapses and the carousel stops being a carousel, so the original list wins
+   * and the poster fallback below does its job. A phone is untouched — the
+   * poster IS the right art there.
+   */
+  const list = useMemo(() => {
+    if (!isDesktop) return items;
+    const withBanner = items.filter((m) => !!m.bannerImage);
+    return withBanner.length >= 3 ? withBanner : items;
+  }, [items, isDesktop]);
+  const len = list.length;
+  /**
+   * `index % len`, because `len` can shrink when `list` changes (explore's hero
+   * is empty until its sections land) while `index` keeps its old value. Without
+   * the wrap the accent and the `near()` window would point at nothing.
+   */
+  const current = len ? index % len : 0;
   // The pagination pill borrows the current slide's cover colour, so it reads
   // as part of the artwork rather than unrelated chrome. Same lifted accent
   // the title gradient starts from, so the two agree.
-  const activeAccent = coverAccent(items[index]?.coverImage?.color);
+  const activeAccent = coverAccent(list[current]?.coverImage?.color);
 
   // ONE AUTOPLAY TIMER, re-armed by a monotonically rising "epoch". Every
   // interaction (swipe, dot tap) bumps the epoch, which tears the old
@@ -172,13 +205,16 @@ export const HeroCarousel = memo(function HeroCarousel({
 
   if (!len) return null;
   const near = (i: number) =>
-    len <= 3 || i === index || i === (index + 1) % len || i === (index - 1 + len) % len;
+    len <= 3 || i === current || i === (current + 1) % len || i === (current - 1 + len) % len;
 
   return (
-    <View style={[styles.wrap, { height: HERO_HEIGHT }]} {...pan.panHandlers}>
-      {items.map((m, i) =>
+    <View
+      style={[styles.wrap, { height: isDesktop ? HERO_HEIGHT_DESKTOP : HERO_HEIGHT }]}
+      {...pan.panHandlers}
+    >
+      {list.map((m, i) =>
         near(i) ? (
-          <Dissolve key={m.id} active={i === index} depth={1} passthrough>
+          <Dissolve key={m.id} active={i === current} depth={1} passthrough>
             <Image
               // AniList's largest cover, and nothing else.
               //
@@ -195,7 +231,13 @@ export const HeroCarousel = memo(function HeroCarousel({
               // every larger size token 404s), so the hero is up against that
               // ceiling either way. Swapping providers bought back a fraction of a
               // stop and cost a round-trip.
-              source={{ uri: m.coverImage?.extraLarge ?? m.coverImage?.large }}
+              // PC gets the 16:9 key art, which is what a wide hero is FOR.
+              // A phone keeps the poster: a banner cropped to 9:16 is a sliver.
+              source={{
+                uri: isDesktop
+                  ? (m.bannerImage ?? m.coverImage?.extraLarge ?? m.coverImage?.large)
+                  : (m.coverImage?.extraLarge ?? m.coverImage?.large),
+              }}
               // Required: without it the image sizes to its intrinsic
               // dimensions instead of filling the slide.
               style={StyleSheet.absoluteFill}
@@ -233,21 +275,61 @@ export const HeroCarousel = memo(function HeroCarousel({
         style={[StyleSheet.absoluteFill, { zIndex: 2 }]}
         pointerEvents="none"
       />
+      {/* On a wide hero the copy sits on the LEFT, so the right half needs its
+          own melt or the title would have to fight bright banner art. */}
+      {isDesktop ? (
+        <LinearGradient
+          colors={['rgba(11,11,16,0.94)', 'rgba(11,11,16,0.45)', 'rgba(11,11,16,0)']}
+          locations={[0, 0.42, 0.82]}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 0 }}
+          style={[StyleSheet.absoluteFill, { zIndex: 2 }]}
+          pointerEvents="none"
+        />
+      ) : null}
 
-      {items.map((m, i) =>
+      {list.map((m, i) =>
         near(i) ? (
-          <Dissolve key={`c-${m.id}`} active={i === index} depth={3}>
-            <HeroCard rank={i + 1} media={m} onDetails={() => onSelect(m)} />
+          <Dissolve key={`c-${m.id}`} active={i === current} depth={3}>
+            <HeroCard rank={i + 1} media={m} desktop={isDesktop} onDetails={() => onSelect(m)} />
           </Dissolve>
         ) : null
       )}
 
+      {/* Arrows are the desktop affordance; swipe stays for touch screens. */}
+      {isDesktop && len > 1 ? (
+        <View style={styles.arrows} pointerEvents="box-none">
+          <Pressable
+            onPress={() => {
+              bump();
+              goTo(index - 1);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Previous featured title"
+            style={({ pressed }) => [styles.arrowBtn, { opacity: pressed ? 0.6 : 1 }]}
+          >
+            <AppIcon name="back" size={18} color="#ffffff" strokeWidth={2.5} />
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              bump();
+              goTo(index + 1);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Next featured title"
+            style={({ pressed }) => [styles.arrowBtn, { opacity: pressed ? 0.6 : 1 }]}
+          >
+            <AppIcon name="chevron" size={18} color="#ffffff" strokeWidth={2.5} />
+          </Pressable>
+        </View>
+      ) : null}
+
       {len > 1 ? (
         <View style={styles.dots} pointerEvents="box-none">
-          {items.map((m, i) => (
+          {list.map((m, i) => (
             <Dot
               key={m.id}
-              active={i === index}
+              active={i === current}
               color={activeAccent}
               label={`Go to slide ${i + 1}`}
               onPress={() => {
@@ -366,10 +448,12 @@ function StatusDot({ status }: { status?: string | null }) {
 function HeroCard({
   rank,
   media,
+  desktop,
   onDetails,
 }: {
   rank: number;
   media: MediaItem;
+  desktop?: boolean;
   onDetails: () => void;
 }) {
   const year = media.seasonYear ? String(media.seasonYear) : null;
@@ -391,20 +475,20 @@ function HeroCard({
     .join('  ·  ');
 
   return (
-    <View style={styles.card} pointerEvents="box-none">
+    <View style={[styles.card, desktop && styles.cardDesktop]} pointerEvents="box-none">
       {/* Rank-aware kicker: the numeral wears the slide's accent, the label
           stays muted — the same leader-marking trick the completed chart
           uses on its #1. */}
-      <Text style={styles.kicker}>
+      <Text style={[styles.kicker, desktop && styles.kickerDesktop]}>
         <Text style={{ color: accent }}>{String(rank).padStart(2, '0')}</Text>
         {'  TRENDING'}
       </Text>
       <GradientText
         colors={[accent, '#ffffff']}
-        fontSize={23}
-        lineHeight={28}
+        fontSize={desktop ? 46 : 23}
+        lineHeight={desktop ? 54 : 28}
         fontFamily={font.bold}
-        maxLines={1}
+        maxLines={desktop ? 2 : 1}
       >
         {mediaTitle(media.title)}
       </GradientText>
@@ -414,7 +498,7 @@ function HeroCard({
           tiles' caption. */}
       <View style={styles.metaRow} pointerEvents="none">
         <StatusDot status={media.status} />
-        <Text style={styles.metaText} numberOfLines={1}>
+        <Text style={[styles.metaText, desktop && styles.metaTextDesktop]} numberOfLines={1}>
           {metaLine}
         </Text>
       </View>
@@ -429,11 +513,12 @@ function HeroCard({
         hitSlop={8}
         style={({ pressed }) => [
           styles.cta,
+          desktop && styles.ctaDesktop,
           { backgroundColor: accent, opacity: pressed ? 0.8 : 1 },
         ]}
       >
-        <AppIcon name="play" size={13} color="#0b0b10" strokeWidth={2.5} />
-        <Text style={styles.ctaText}>Watch now</Text>
+        <AppIcon name="play" size={desktop ? 16 : 13} color="#0b0b10" strokeWidth={2.5} />
+        <Text style={[styles.ctaText, desktop && styles.ctaTextDesktop]}>Watch now</Text>
       </Pressable>
     </View>
   );
@@ -441,6 +526,49 @@ function HeroCard({
 
 const styles = StyleSheet.create({
   wrap: { width: '100%', backgroundColor: '#0b0b10' },
+  cardDesktop: {
+    paddingHorizontal: 56,
+    // The copy owns the left half; the banner art keeps the right one clear.
+    paddingRight: '48%',
+    paddingBottom: 88,
+    gap: spacing.md,
+  },
+  kickerDesktop: {
+    fontSize: 12,
+    letterSpacing: 2.4,
+  },
+  metaTextDesktop: {
+    fontSize: 14,
+    lineHeight: 18,
+  },
+  ctaDesktop: {
+    paddingHorizontal: spacing.xxl,
+    paddingVertical: spacing.md,
+    marginTop: spacing.md,
+  },
+  ctaTextDesktop: {
+    fontSize: 15,
+    lineHeight: 18,
+    letterSpacing: 0.8,
+  },
+  arrows: {
+    position: 'absolute',
+    right: 40,
+    bottom: 48,
+    flexDirection: 'row',
+    gap: 10,
+    zIndex: 5,
+  },
+  arrowBtn: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(11,11,16,0.55)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
   card: {
     position: 'absolute',
     left: 0,

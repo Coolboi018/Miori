@@ -46,7 +46,11 @@ import { qk } from '@/lib/query/keys';
 import { queryClient } from '@/lib/query/client';
 import { NavBar } from '@/components/nav/NavBar';
 import { HeroCarousel } from '@/components/anime/HeroCarousel';
-import { MediaRail } from '@/components/anime/MediaRail';
+import {
+  MediaRail,
+  RAIL_TILE_W,
+  RAIL_TILE_W_DESKTOP,
+} from '@/components/anime/MediaRail';
 import { MediaListSection } from '@/components/anime/MediaListSection';
 import { PosterCard } from '@/components/anime/PosterCard';
 import { HomeSkeleton } from '@/components/anime/HomeSkeleton';
@@ -54,6 +58,7 @@ import { LoadingBoundary } from '@/components/ui/LoadingBoundary';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import type { TileStyleKey } from '@/lib/settings/store';
 import { useTabBarClearance } from '@/lib/ui/tabBar';
+import { useDesktop } from '@/lib/ui/desktop';
 import { useTheme } from '@/lib/ui/useTheme';
 import { requestBrowse } from '@/lib/explore/pendingBrowse';
 import type { ExploreFilters } from '@/lib/anilist/explore';
@@ -102,6 +107,7 @@ const ALL_SECTIONS = 8;
 
 export default function HomeScreen() {
   const tabBarSpace = useTabBarClearance();
+  const { isDesktop } = useDesktop();
   const continueOn = useSetting('features.continueWatching');
   const planningOn = useSetting('features.planning');
   // Which poster tile the rails render. One design exists today ('framed');
@@ -552,7 +558,11 @@ export default function HomeScreen() {
           renderItem={renderRow}
           keyExtractor={keyOf}
           style={styles.content}
-          contentContainerStyle={[styles.page, { paddingBottom: tabBarSpace }]}
+          contentContainerStyle={[
+            styles.page,
+            isDesktop && styles.pageDesktop,
+            { paddingBottom: tabBarSpace },
+          ]}
           ListHeaderComponent={
             /*
               * A RETRY, because pull-to-refresh cannot be the only way out here.
@@ -631,6 +641,17 @@ function ContinueRail({
   onSeeAll?: () => void;
 }) {
   const { color } = useTheme();
+  const { isDesktop } = useDesktop();
+  /**
+   * The SAME tile as every rail beside it.
+   *
+   * This one built `PosterCard` with no `width`, so it took the component's
+   * default of 124 while `MediaRail` drew 172 on a monitor: the row directly under
+   * the hero was visibly a third smaller than the row under it. The rail already
+   * owns its own dead constant (`RAIL_TILE_W*`); reusing it is what keeps the two
+   * from drifting apart again.
+   */
+  const tileW = isDesktop ? RAIL_TILE_W_DESKTOP : RAIL_TILE_W;
   /**
    * Virtualised for the same reason `MediaRail` is: this mapped all fourteen
    * entries in a plain ScrollView, and a tile with a progress bar is six views
@@ -645,10 +666,11 @@ function ContinueRail({
         progress={e.progress}
         meta={`EP ${e.progress}${e.media.episodes ? `/${e.media.episodes}` : ''}`}
         variant={tileStyle}
+        width={tileW}
         onPress={onSelect}
       />
     ),
-    [tileStyle, onSelect]
+    [tileStyle, onSelect, tileW]
   );
 
   return (
@@ -681,8 +703,8 @@ function ContinueRail({
         keyExtractor={keyExtractor}
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.crow}
-        initialNumToRender={6}
-        maxToRenderPerBatch={6}
+        initialNumToRender={isDesktop ? 10 : 6}
+        maxToRenderPerBatch={isDesktop ? 10 : 6}
         windowSize={3}
         removeClippedSubviews={false}
       />
@@ -694,6 +716,13 @@ const styles = StyleSheet.create({
   container: { flex: 1 },
   content: { flex: 1 },
   page: { paddingBottom: 24 },
+  // A PC window is wide, not endless: the page settles into a centred column
+  // instead of stretching a six-tile rail across two metres of monitor.
+  pageDesktop: {
+    width: '100%',
+    maxWidth: 1680,
+    alignSelf: 'center',
+  },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   hint: { color: '#888', fontSize: 13, marginTop: spacing.lg, fontFamily: font.regular },
   section: { marginTop: spacing.xxl, marginBottom: spacing.xs },

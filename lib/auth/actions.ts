@@ -30,6 +30,10 @@ import { seedViewer } from './queries';
  * somebody's viewing history, and leaving it in memory after they sign out on a
  * shared device is not a state the app should be able to sit in.
  *
+ * `['profile']` covers the lists with it (`['profile', 'list', …]` is nested under
+ * the same prefix), so one account's name, avatar, statistics and all seven status
+ * tabs are dropped together and "the account changed" cannot leave one behind.
+ *
  * `['home']` goes for the opposite reason — it is public data — but it is still
  * keyed by user id, so the signed-out account's seven rails would be served to
  * whoever signs in next until it went stale.
@@ -37,7 +41,7 @@ import { seedViewer } from './queries';
  * NOT `['media']` and friends. Those are public and identical for every account, so
  * dropping them would throw away a warm cache to fix nothing.
  */
-const ACCOUNT_SCOPED_KEYS = [['home'], ['listEntry'], ['viewer']] as const;
+const ACCOUNT_SCOPED_KEYS = [['home'], ['listEntry'], ['viewer'], ['profile']] as const;
 
 async function dropAccountCache(): Promise<void> {
   await Promise.all(

@@ -62,6 +62,7 @@ import Svg, { Circle } from 'react-native-svg';
 
 
 import { useTheme } from '@/lib/ui/useTheme';
+import { useDesktop } from '@/lib/ui/desktop';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 import { coverAccent } from '@/lib/ui/accent';
 import { alpha } from '@/lib/ui/color';
@@ -80,6 +81,19 @@ const ROW_H = POSTER_H + spacing.lg * 2; // 116 — real air around the art
 /** How much of the box the list occupies before it starts scrolling. */
 const VISIBLE_ROWS = 3.25;
 const BOX_H = Math.round(VISIBLE_ROWS * ROW_H); // 377
+
+/**
+ * PC rows per section. Eight is two even columns of four.
+ *
+ * The phone box is a PEEK BOX — 3.25 rows in a 377px window so the sliver of the
+ * fourth says "scroll me". That is the right affordance for a thumb. On a 1600px
+ * page it is a phone widget: a 377px tall box scrolling two rows inside a page
+ * that already scrolls, with a 56px poster floating in 700px of empty row.
+ * So the desktop version is a real chart instead — two columns, no inner scroll,
+ * every row visible.
+ */
+const ROWS_DESKTOP = 8;
+const DESKTOP_COLUMNS = 2;
 
 export function MediaListSection({
   title,
@@ -110,6 +124,7 @@ export function MediaListSection({
   seeAllLabel?: string;
 }) {
   const { color } = useTheme();
+  const { isDesktop } = useDesktop();
   const framed = variant === 'framed';
 
   if (!items.length) return null;
@@ -119,8 +134,11 @@ export function MediaListSection({
   // height, so the box can size itself before the first layout pass. A short
   // section shows in full and disables scrolling rather than framing a gap.
   const contentH = items.length * ROW_H;
-  const scrollable = contentH > BOX_H;
-  const boxH = Math.min(BOX_H, contentH);
+  const desktopRows = isDesktop ? items.slice(0, ROWS_DESKTOP) : items;
+  const scrollable = !isDesktop && contentH > BOX_H;
+  const boxH = isDesktop
+    ? Math.ceil(desktopRows.length / DESKTOP_COLUMNS) * ROW_H
+    : Math.min(BOX_H, contentH);
 
   return (
     <View style={styles.wrap}>
@@ -147,21 +165,39 @@ export function MediaListSection({
             : styles.boxClean,
         ]}
       >
-        <ScrollView
-          nestedScrollEnabled
-          showsVerticalScrollIndicator={false}
-          scrollEnabled={scrollable}
-        >
-          {items.map((m, i) => (
-            <ChartRow
-              key={m.id}
-              media={m}
-              rank={i + 1}
-              isLast={i === last}
-              onSelect={onSelect}
-            />
-          ))}
-        </ScrollView>
+        {isDesktop ? (
+          // Two columns, every row laid out, no inner scroll — see ROWS_DESKTOP.
+          // The last PAIR drops its hairline, not just the last row, or the
+          // chart ends with one full-width rule under only one of the two columns.
+          <View style={styles.rowsDesktop}>
+            {desktopRows.map((m, i) => (
+              <View key={m.id} style={styles.cellDesktop}>
+                <ChartRow
+                  media={m}
+                  rank={i + 1}
+                  isLast={i >= desktopRows.length - DESKTOP_COLUMNS}
+                  onSelect={onSelect}
+                />
+              </View>
+            ))}
+          </View>
+        ) : (
+          <ScrollView
+            nestedScrollEnabled
+            showsVerticalScrollIndicator={false}
+            scrollEnabled={scrollable}
+          >
+            {items.map((m, i) => (
+              <ChartRow
+                key={m.id}
+                media={m}
+                rank={i + 1}
+                isLast={i === last}
+                onSelect={onSelect}
+              />
+            ))}
+          </ScrollView>
+        )}
       </View>
     </View>
   );
@@ -316,8 +352,15 @@ const ChartRow = memo(function ChartRow({
   // and the podium should never show a colour-washed gap. A portrait cover
   // stretched across the row still reads through the deep scrim, and the
   // sharp 2:3 art sits right beside it anyway.
+  //
+  // NOT ON DESKTOP. At 2-column width the row is ~700px, and a 16:9 banner
+  // stretched behind it at 88–95% dim is a washed rectangle the text sits on
+  // rather than artwork — the complaint that produced this. The rows read as a
+  // chart on their own, so PC gets the plain row and lets the accent ring and
+  // rank do the colour work.
+  const { isDesktop } = useDesktop();
   const backdrop =
-    rank <= 3 ? (media.bannerImage ?? uri) ?? null : null;
+    !isDesktop && rank <= 3 ? (media.bannerImage ?? uri) ?? null : null;
   const meta = [
     media.seasonYear ? String(media.seasonYear) : null,
     formatLabel(media.format),
@@ -486,6 +529,15 @@ const styles = StyleSheet.create({
     paddingRight: spacing.lg,
     // Backdrop layers position against the row box.
     overflow: 'hidden',
+  },
+  // The desktop chart: two equal columns, rows top to bottom. `alignItems`
+  // stretch keeps each row filling its half, so the hairline under it spans.
+  rowsDesktop: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+  },
+  cellDesktop: {
+    width: '50%',
   },
   backdrop: {
     position: 'absolute',

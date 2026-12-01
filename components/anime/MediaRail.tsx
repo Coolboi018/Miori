@@ -42,9 +42,18 @@ import { PosterCard } from './PosterCard';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import type { MediaItem } from '@/lib/anilist';
 import type { TileStyleKey } from '@/lib/settings/store';
+import { useDesktop } from '@/lib/ui/desktop';
 
 /** `PosterCard`'s own default width — see its props. */
-const TILE_W = 124;
+export const RAIL_TILE_W = 124;
+/**
+ * Desktop tile width. Same 2:3 card, sized for a monitor rather than a hand.
+ *
+ * Exported because home's Continue Watching rail is a separate component (it has
+ * a progress bar and a per-item caption) and was still drawing 124px tiles on a
+ * 1600px window, a third the size of the rail directly below it.
+ */
+export const RAIL_TILE_W_DESKTOP = 172;
 
 /**
  * Tiles rendered up front. Six is roughly two screens' worth on a phone: enough
@@ -85,6 +94,10 @@ export const MediaRail = memo(function MediaRail({
   onSeeAll?: () => void;
 }) {
   const { color } = useTheme();
+  const { isDesktop } = useDesktop();
+  /** Sizes only — the rail's structure and virtualisation are identical on PC. */
+  const tileW = isDesktop ? RAIL_TILE_W_DESKTOP : RAIL_TILE_W;
+  const initialTiles = isDesktop ? 10 : INITIAL_TILES;
 
   /**
    * Stable identities. `FlatList` re-runs its render work whenever these change,
@@ -98,11 +111,12 @@ export const MediaRail = memo(function MediaRail({
         media={item}
         kicker={kickerFor?.(item, index)}
         variant={variant}
+        width={tileW}
         // The handler itself, not an arrow — see the memo note in PosterCard.
         onPress={onSelect}
       />
     ),
-    [kickerFor, variant, onSelect]
+    [kickerFor, variant, onSelect, tileW]
   );
 
   /**
@@ -110,14 +124,14 @@ export const MediaRail = memo(function MediaRail({
    * gap. That means the list is told where every tile is instead of measuring it,
    * which is what lets `initialNumToRender` be small.
    */
-  const stride = useMemo(() => TILE_W + spacing.md, []);
+  const stride = useMemo(() => tileW + spacing.md, [tileW]);
   const getItemLayout = useCallback(
     (_data: ArrayLike<MediaItem> | null | undefined, index: number) => ({
-      length: TILE_W,
+      length: tileW,
       offset: stride * index,
       index,
     }),
-    [stride]
+    [stride, tileW]
   );
 
   if (!items.length) return null;
@@ -164,8 +178,8 @@ export const MediaRail = memo(function MediaRail({
         getItemLayout={getItemLayout}
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.rail}
-        initialNumToRender={INITIAL_TILES}
-        maxToRenderPerBatch={INITIAL_TILES}
+        initialNumToRender={initialTiles}
+        maxToRenderPerBatch={initialTiles}
         windowSize={WINDOW}
         // Off, and this is the app-wide finding rather than a guess: with
         // `expo-image`, clipping unmounts tiles whose bitmap is still decoding and

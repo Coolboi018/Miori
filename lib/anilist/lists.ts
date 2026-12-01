@@ -17,6 +17,7 @@
 // documents, the field names (`private`, not `isPrivate`), and the one error
 // message that tells a user what to do about it.
 import { gql, isAuthError } from '../net/gql';
+import { isOfflineError } from '../net/connectivity';
 
 /**
  * One authenticated document — the authenticated half of `gql()`.
@@ -87,6 +88,16 @@ const ENTRY_QUERY = `
   }
 `;
 
+/**
+ * The one field list, shared by the single document and the batched one below.
+ *
+ * It is a constant rather than two copies for the obvious reason: a batched
+ * mutation whose selection set has drifted from the single one returns a
+ * different shape, and the caller that reads `progress` would get undefined on
+ * exactly the writes that went through the fast path.
+ */
+const LIST_ENTRY_FIELDS = 'id status progress score private repeat priority notes';
+
 const SAVE_ENTRY = `
   mutation (
     $mediaId: Int
@@ -106,7 +117,7 @@ const SAVE_ENTRY = `
       repeat: $repeat
       priority: $priority
     ) {
-      id status progress score private repeat priority notes
+      ${LIST_ENTRY_FIELDS}
     }
   }
 `;
@@ -128,20 +139,304 @@ export async function fetchEntry(token: string, mediaId: number): Promise<ListEn
   return data.Media.mediaListEntry;
 }
 
-export async function saveEntry(
-  token: string,
-  vars: {
-    mediaId: number;
-    status?: MediaListStatus;
-    progress?: number;
-    score?: number;
-    private?: boolean;
-    repeat?: number;
-    priority?: number;
+/** The fields a save may carry. Every one of them is optional on AniList. */
+export interface EntryWriteFields {
+  status?: MediaListStatus;
+  progress?: number;
+  score?: number;
+  private?: boolean;
+  repeat?: number;
+  priority?: number;
+}
+
+/**
+ * The whole save, as one object type literal.
+ *
+ * FLAT, and a `type` rather than an `interface`, for a reason that is not
+ * cosmetic: `authedQuery` takes `Record<string, unknown>`, and TypeScript only
+ * gives an implicit index signature to object type LITERALS. An interface — or
+ * an intersection naming one — is not assignable to that parameter, so the flat
+ * alias is what lets the document and its variables stay type-checked at the
+ * call instead of being cast into place.
+ */
+export type SaveEntryVars = {
+  mediaId: number;
+  status?: MediaListStatus;
+  progress?: number;
+  score?: number;
+  private?: boolean;
+  repeat?: number;
+  priority?: number;
+};
+
+// ---------------------------------------------------------------------------
+// The write queue
+// ---------------------------------------------------------------------------
+//
+// WHY WRITES ARE QUEUED AT ALL, when the transport already paces them.
+//
+// The transport answers "may this leave now", one request at a time. It cannot
+// answer "is this the same request as four others that have not left yet",
+// because by the time it sees them they are separate calls. So a user adding
+// fifteen shows from a grid spent thirty requests — fifteen mutations plus
+// fifteen home refetches — and then sat on a spinner while a 24/minute window
+// refilled. The pacing was correct and the cost was still absurd.
+//
+// GraphQL's answer is that one DOCUMENT can carry several mutations. AniList
+// accepts aliased top-level fields (`a0: SaveMediaListEntry(…), a1: …`) and runs
+// them in document order, so a burst of list edits collapses into one request
+// with the same guarantees as before: one bearer, one budget slot, one ordering.
+//
+// THE POLICY, precisely:
+//
+//   • A write when nothing is in flight leaves IMMEDIATELY. There is no debounce
+//     and no timer, so a single Save is exactly as fast as it was.
+//   • Writes that pile up WHILE a batch is on the wire go out together as the
+//     next document, up to `MAX_BATCH`. That is where a burst collapses, and it
+//     costs the caller nothing they were not already paying: they were queued
+//     behind the transport's pacing either way.
+//   • A save that arrives while an identical one for the same title is still
+//     QUEUED merges into it, last field wins. This is a safety net rather than
+//     the main path — `useSaveListEntry` scopes its mutations per title, so two
+//     saves for one title rarely meet here — but a progress bump and a sheet
+//     save landing in the same window are worth one request instead of two.
+//   • A batch never mixes accounts. The bearer is per-document, so a second
+//     token starts a new document.
+//
+// AND THE FALLBACK. Aliasing mutations is valid GraphQL and AniList already
+// accepts aliases on queries, but this is the one document shape the app had
+// never sent, so it is not trusted on faith: if EVERY alias comes back empty —
+// which is not several titles failing at once, it is the document being
+// refused — the batch is replayed one write at a time and batching is switched
+// off for the rest of the session. Correctness first, and the fast path has to
+// earn its place.
+
+/** One caller waiting on a write. A merged op has several. */
+interface Waiter {
+  resolve: (entry: ListEntry | null) => void;
+  reject: (e: unknown) => void;
+}
+
+/**
+ * A write before anyone is waiting on it.
+ *
+ * Kept separate from `QueuedOp` rather than `Omit`ted from it: `Omit` over a
+ * union collapses the discriminant, so `kind: 'save'` would stop narrowing to a
+ * shape that has `mediaId` — and the merge check below reads exactly that.
+ */
+type PendingOp =
+  | { kind: 'save'; token: string; mediaId: number; fields: EntryWriteFields }
+  | { kind: 'delete'; token: string; entryId: number };
+
+type QueuedOp = PendingOp & { waiters: Waiter[] };
+
+/** Writes waiting to leave. */
+const queued: QueuedOp[] = [];
+
+/** A batch is on the wire. While true, arrivals accumulate into the next one. */
+let dispatching = false;
+
+/**
+ * How many writes may ride in one request.
+ *
+ * Eight. Small enough that a partial failure costs one title's worth of retry
+ * rather than a whole page's, large enough that a burst of edits is one or two
+ * requests instead of twenty.
+ */
+const MAX_BATCH = 8;
+
+/** Cleared the first time an aliased document is refused wholesale. */
+let batching = true;
+
+/**
+ * Queue one write and resolve when it has landed.
+ *
+ * Returns `ListEntry | null` — null for a delete, and for a merged op the answer
+ * every waiter gets is the last write's, which is the right answer for all of
+ * them because the fields were merged.
+ */
+function enqueue(op: PendingOp): Promise<ListEntry | null> {
+  return new Promise<ListEntry | null>((resolve, reject) => {
+    const waiter: Waiter = { resolve, reject };
+    const last = queued[queued.length - 1];
+
+    if (
+      op.kind === 'save' &&
+      last?.kind === 'save' &&
+      last.mediaId === op.mediaId &&
+      last.token === op.token
+    ) {
+      last.fields = { ...last.fields, ...op.fields };
+      last.waiters.push(waiter);
+    } else {
+      queued.push({ ...op, waiters: [waiter] });
+    }
+
+    dispatch();
+  });
+}
+
+/** Start the next document, if one may start. */
+function dispatch(): void {
+  if (dispatching || queued.length === 0) return;
+
+  const token = queued[0].token;
+  const cap = batching ? MAX_BATCH : 1;
+  const batch: QueuedOp[] = [];
+
+  // One document, one bearer — a batch never mixes accounts.
+  while (queued.length > 0 && batch.length < cap && queued[0].token === token) {
+    batch.push(queued.shift()!);
   }
-): Promise<ListEntry> {
-  const data = await authedQuery<{ SaveMediaListEntry: ListEntry }>(token, SAVE_ENTRY, vars);
-  return data.SaveMediaListEntry;
+
+  dispatching = true;
+  void run(batch)
+    .catch((e: unknown) => {
+      // `run` settles every op itself; this only exists so a bug in here cannot
+      // leave a caller's promise pending forever.
+      for (const op of batch) settleFail(op, e);
+    })
+    .finally(() => {
+      dispatching = false;
+      // Everything that arrived while this document was on the wire goes next,
+      // as one request. This is the line that collapses a burst.
+      if (queued.length > 0) dispatch();
+    });
+}
+
+function settleOk(op: QueuedOp, entry: ListEntry | null): void {
+  for (const w of op.waiters) w.resolve(entry);
+}
+
+function settleFail(op: QueuedOp, e: unknown): void {
+  for (const w of op.waiters) w.reject(e);
+}
+
+/**
+ * Build one document carrying every op as an alias.
+ *
+ * Variables are declared ONLY for the fields an op actually sets, because
+ * AniList rejects a document that declares a variable it never uses. Each op
+ * gets its own namespaced variable names (`m3`, `st3`, …) so two saves cannot
+ * collide on one value.
+ */
+function buildDocument(batch: QueuedOp[]): { query: string; variables: Record<string, unknown> } {
+  const declarations: string[] = [];
+  const aliases: string[] = [];
+  const variables: Record<string, unknown> = {};
+
+  batch.forEach((op, i) => {
+    if (op.kind === 'delete') {
+      declarations.push(`$d${i}: Int`);
+      variables[`d${i}`] = op.entryId;
+      aliases.push(`  a${i}: DeleteMediaListEntry(id: $d${i}) { deleted }`);
+      return;
+    }
+
+    const args: string[] = [];
+    declarations.push(`$m${i}: Int`);
+    variables[`m${i}`] = op.mediaId;
+    args.push(`mediaId: $m${i}`);
+
+    const optional: ReadonlyArray<[keyof EntryWriteFields, string, string]> = [
+      ['status', 'MediaListStatus', 'st'],
+      ['progress', 'Int', 'pg'],
+      ['score', 'Float', 'sc'],
+      ['private', 'Boolean', 'pv'],
+      ['repeat', 'Int', 'rp'],
+      ['priority', 'Int', 'pr'],
+    ];
+
+    for (const [field, type, prefix] of optional) {
+      const value = op.fields[field];
+      if (value === undefined) continue;
+      declarations.push(`$${prefix}${i}: ${type}`);
+      variables[`${prefix}${i}`] = value;
+      args.push(`${field}: $${prefix}${i}`);
+    }
+
+    aliases.push(`  a${i}: SaveMediaListEntry(${args.join(' ')}) { ${LIST_ENTRY_FIELDS} }`);
+  });
+
+  return {
+    query: `mutation (${declarations.join(', ')}) {\n${aliases.join('\n')}\n}`,
+    variables,
+  };
+}
+
+/** Send one document and settle every op in it. */
+async function run(batch: QueuedOp[]): Promise<void> {
+  const token = batch[0].token;
+  const { query, variables } = buildDocument(batch);
+
+  let data: Record<string, any> | null = null;
+  let failure: unknown = null;
+
+  try {
+    data = await authedQuery<Record<string, any>>(token, query, variables);
+  } catch (e) {
+    failure = e;
+  }
+
+  const values = batch.map((_, i) => data?.[`a${i}`]);
+
+  if (batch.length > 1 && values.every((v) => v == null)) {
+    // Nothing came back for ANY alias. That is the document being refused, not
+    // eight titles failing at once — see the note on `batching`.
+    if (failure != null && (isAuthError(failure) || isOfflineError(failure))) {
+      // Not a shape problem. Replaying would fail identically, three times over.
+      for (const op of batch) settleFail(op, failure);
+      return;
+    }
+    if (failure == null || (failure as { status?: number }).status === 400) batching = false;
+    await replaySingly(batch, token);
+    return;
+  }
+
+  batch.forEach((op, i) => {
+    const value = values[i];
+    if (value == null) {
+      settleFail(
+        op,
+        failure ??
+          new Error(
+            op.kind === 'delete'
+              ? 'AniList refused to remove this entry'
+              : 'AniList refused to save this entry'
+          )
+      );
+      return;
+    }
+    settleOk(op, op.kind === 'delete' ? null : (value as ListEntry));
+  });
+}
+
+/** The slow path: one request per write, in order. */
+async function replaySingly(batch: QueuedOp[], token: string): Promise<void> {
+  for (const op of batch) {
+    try {
+      if (op.kind === 'delete') {
+        await deleteEntryDirect(token, op.entryId);
+        settleOk(op, null);
+      } else {
+        settleOk(op, await saveEntryDirect(token, { mediaId: op.mediaId, ...op.fields }));
+      }
+    } catch (e) {
+      settleFail(op, e);
+    }
+  }
+}
+
+/**
+ * Save one entry, possibly alongside other writes in the same request.
+ *
+ * The signature is unchanged from the days when this was a bare `gql` call: the
+ * batching is an implementation detail of the transport below it, and every
+ * caller still gets the server's answer for its own title.
+ */
+export function saveEntry(token: string, vars: SaveEntryVars): Promise<ListEntry> {
+  const { mediaId, ...fields } = vars;
+  return enqueue({ kind: 'save', token, mediaId, fields }) as Promise<ListEntry>;
 }
 
 /**
@@ -149,7 +444,21 @@ export async function saveEntry(
  * is the list entry's own id, which is a different number, and passing the media
  * id deletes whichever entry happens to have that id on the account.
  */
-export async function deleteEntry(token: string, entryId: number): Promise<boolean> {
+export function deleteEntry(token: string, entryId: number): Promise<boolean> {
+  // The queue resolves `null` for a delete; this keeps the boolean the callers
+  // and the docs already promise rather than casting a null into one.
+  return enqueue({ kind: 'delete', token, entryId }).then(() => true);
+}
+
+// The two direct forms, used only by the fallback above. They are not exported:
+// a caller reaching for these would bypass the queue, which is the whole reason
+// the queue exists.
+async function saveEntryDirect(token: string, vars: SaveEntryVars): Promise<ListEntry> {
+  const data = await authedQuery<{ SaveMediaListEntry: ListEntry }>(token, SAVE_ENTRY, vars);
+  return data.SaveMediaListEntry;
+}
+
+async function deleteEntryDirect(token: string, entryId: number): Promise<boolean> {
   const data = await authedQuery<{ DeleteMediaListEntry: { deleted: boolean | null } }>(
     token,
     DELETE_ENTRY,

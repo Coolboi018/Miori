@@ -19,6 +19,7 @@
 import { memo, useMemo } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useTheme } from '@/lib/ui/useTheme';
+import { DESKTOP_MAX_WIDTH, useDesktop } from '@/lib/ui/desktop';
 import { layout, spacing } from '@/lib/ui/tokens';
 import { MediaBannerCard } from './MediaBannerCard';
 import { PosterCard } from './PosterCard';
@@ -48,7 +49,43 @@ export const FeatureMosaic = memo(function FeatureMosaic({
   screenW: number;
 }) {
   const { color } = useTheme();
+  const { isDesktop } = useDesktop();
   const feature = items[0];
+  /**
+   * A full-window feature on a monitor would be a 700px-tall banner — bigger
+   * than the fold. The mosaic keeps its phone shape but settles into a centred
+   * column, and the tail tiles are solved against that same column (not the
+   * window) so the plate underneath stays exactly as wide as the feature.
+   */
+  const boxW = useMemo(
+    () => (isDesktop ? Math.min(780, screenW - layout.gutter * 2) : screenW - layout.gutter * 2),
+    [isDesktop, screenW]
+  );
+  /**
+   * THE DESKTOP MOSAIC IS A MAGAZINE SPREAD, NOT A CENTRED PHONE COLUMN.
+   *
+   * What it was: the phone stack — a feature banner, then a plate of four
+   * posters beneath — capped at 780px and centred in a 1600px page. That is a
+   * phone layout with empty margins, which is exactly what it looked like.
+   *
+   * What it is: the feature on the left and the four tail posters as a 2x2 to
+   * its right, both exactly as tall as each other, filling the page column.
+   *
+   * The geometry is SOLVED rather than guessed, because the two shapes have
+   * different aspect ratios: a poster is 2:3 and a banner is 16:9. Two stacked
+   * posters are `3t + gap` tall; the banner is `9F/16` tall. Setting them equal
+   * and folding in `F + 2t + 2·gap = W` leaves one unknown:
+   *
+   *   t = (3W − 34·gap/3) / 22     and     F = W − 2t − 2·gap
+   *
+   * so the plates line up on both the top and bottom edge at any window width.
+   * (At 1600: a 1132px feature beside two columns of 208px posters.)
+   */
+  const spread = useMemo(() => {
+    const W = Math.min(DESKTOP_MAX_WIDTH, screenW) - layout.gutter * 2;
+    const t = Math.round((3 * W - (34 / 3) * GAP) / 22);
+    return { W, tailW: t, featureW: W - 2 * t - 2 * GAP };
+  }, [screenW]);
   const tail = useMemo(
     () => items.slice(1, 1 + TAIL_COLUMNS),
     [items]
@@ -59,40 +96,70 @@ export const FeatureMosaic = memo(function FeatureMosaic({
       // has its own padding, so deriving from `screenW` alone makes the four
       // tiles a few pixels wider than the box that holds them and the last one
       // hangs off the right edge.
-      Math.floor(
-        (screenW - layout.gutter * 2 - PAD * 2 - TAIL_GAP * (TAIL_COLUMNS - 1)) / TAIL_COLUMNS
-      ),
-    [screenW]
+      Math.floor((boxW - PAD * 2 - TAIL_GAP * (TAIL_COLUMNS - 1)) / TAIL_COLUMNS),
+    [boxW]
   );
-  const featureW = screenW - layout.gutter * 2;
+  const featureW = boxW;
 
   if (!feature) return null;
 
   return (
-    <View style={styles.wrap}>
-      <View style={styles.feature}>
-        <MediaBannerCard
-          media={feature}
-          width={featureW}
-          onPress={onSelect}
-          kicker={kicker}
-          emphasis
-        />
-      </View>
-
-      {tail.length ? (
-        <View style={[styles.tail, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
-          {tail.map((m) => (
-            <PosterCard
-              key={m.id}
-              media={m}
-              variant={variant}
-              width={tailW}
-              onPress={onSelect}
-            />
-          ))}
+    <View style={[styles.wrap, isDesktop && styles.wrapDesktop]}>
+      {isDesktop ? (
+        <View style={[styles.spread, { width: spread.W, gap: GAP }]}>
+          <MediaBannerCard
+            media={feature}
+            width={spread.featureW}
+            onPress={onSelect}
+            kicker={kicker}
+            emphasis
+          />
+          {tail.length ? (
+            <View style={[styles.spreadTail, { width: spread.tailW * 2 + GAP, gap: GAP }]}>
+              {tail.map((m) => (
+                <PosterCard
+                  key={m.id}
+                  media={m}
+                  variant={variant}
+                  width={spread.tailW}
+                  onPress={onSelect}
+                />
+              ))}
+            </View>
+          ) : null}
         </View>
-      ) : null}
+      ) : (
+        <>
+          <View style={styles.feature}>
+            <MediaBannerCard
+              media={feature}
+              width={featureW}
+              onPress={onSelect}
+              kicker={kicker}
+              emphasis
+            />
+          </View>
+
+          {tail.length ? (
+            <View
+              style={[
+                styles.tail,
+                { backgroundColor: color.bg.surface, borderColor: color.border.muted },
+              ]}
+            >
+              {tail.map((m) => (
+                <PosterCard
+                  key={m.id}
+                  media={m}
+                  variant={variant}
+                  width={tailW}
+                  onPress={onSelect}
+                />
+              ))}
+            </View>
+          ) : null}
+        </>
+      )}
     </View>
   );
 });
@@ -102,6 +169,17 @@ const styles = StyleSheet.create({
   // above itself, so a mosaic rendered under a heading gets the standard
   // rhythm instead of a heading-sized gap PLUS this one.
   wrap: {},
+  // The spread is exactly as wide as the page column, so it centres itself.
+  wrapDesktop: { alignItems: 'center' },
+  spread: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  // 2x2. `gap` and the width are the values `spread` was solved against.
+  spreadTail: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+  },
   feature: {
     paddingHorizontal: layout.gutter,
   },

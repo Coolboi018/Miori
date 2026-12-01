@@ -40,6 +40,7 @@ import {
 import { loadAiringDay, addDays, type AiringDay } from '@/lib/anilist/schedule';
 import { normaliseQuery, searchAnime, SEARCH_PAGE_SIZE, type SearchResult } from '@/lib/anilist/search';
 import { qk } from './keys';
+import type { RequestPriority } from '@/lib/net/gql';
 
 /**
  * The airing schedule's own staleness, which is nothing like everything else's:
@@ -175,11 +176,19 @@ export function useBrowseGrid(
  */
 export function useAiringDay(
   start: number,
-  { enabled = true }: { enabled?: boolean } = {}
+  {
+    enabled = true,
+    /**
+     * How urgent this day is to the transport. Defaults to `interactive`
+     * because a day is only ever fetched for a screen that is showing it; a
+     * caller warming one ahead of the scroll can say `prefetch` instead.
+     */
+    priority = 'interactive',
+  }: { enabled?: boolean; priority?: RequestPriority } = {}
 ): UseQueryResult<AiringDay, Error> {
   return useQuery({
     queryKey: qk.airingDay(start),
-    queryFn: () => loadAiringDay(start),
+    queryFn: () => loadAiringDay(start, { priority }),
     staleTime: airingStaleTime(start),
     refetchOnMount: false,
     refetchOnWindowFocus: false,

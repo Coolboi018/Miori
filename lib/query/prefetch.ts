@@ -2,7 +2,7 @@
 //
 // THE RULE THIS FILE EXISTS TO KEEP: **a tab switch performs zero network
 // requests and zero re-renders.** Both halves are load-bearing and neither is
-// sufficient alone — see the note in pp/(tabs)/_layout.tsx for why the search
+// sufficient alone — see the note in app/(tabs)/_layout.tsx for why the search
 // tab, which has no AniList data at all, was still slow to switch to.
 //
 // ONE MOMENT, NOT THREE.
@@ -53,10 +53,12 @@
 //   - SEARCH. Keyed on a string the user has not typed. Guessing spends a request
 //     on a query nobody asked for, and the landing state is entirely local.
 //
-//   - SCHEDULE DAYS 1-6. Today only. Seven requests to make one of them faster,
-//     with six of them ahead of today's list in the transport's queue — on the
-//     tab whose whole design is "today paints first, the rest stream in behind
-//     it".
+//   - THE SCHEDULE, ENTIRELY. A day of airings is one to four requests and the
+//     seven-day window is the largest thing this app can ask for. That tab now
+//     fetches only the day the user is looking at, when they look at it — see
+//     `app/(tabs)/schedule.tsx` — so warming a day here would put a request on
+//     a screen nobody has opened, which is the pattern this file exists to
+//     avoid.
 //
 //   - IMAGES, ENTIRELY. expo-image's prefetch in this SDK has no priority
 //     option, only a cache policy, so a prefetched bitmap competes with — and can
@@ -66,10 +68,8 @@
 //     off-screen tiles, and these rails are plain ScrollViews that render
 //     everything. An earlier pass fired eighteen of these on every tab blur; it
 //     was a measurable loss.
-import { startOfDay } from '@/lib/anilist/schedule';
 import { fetchHomeSections } from '@/lib/anilist';
 import { fetchExploreSections, DEFAULT_FILTERS, fetchBrowse } from '@/lib/anilist/explore';
-import { airingStaleTime } from './hooks';
 import { qk } from './keys';
 import { queryClient } from './client';
 import { whenIdle } from '@/lib/ui/whenIdle';
@@ -93,25 +93,13 @@ import { whenIdle } from '@/lib/ui/whenIdle';
  */
 export function startWarmup(): void {
   whenIdle(() => {
-    void queryClient
-      .prefetchQuery({ queryKey: qk.exploreSections(), queryFn: fetchExploreSections })
-      .catch(() => {});
-
-    // Today only. Warming all seven days would spend seven requests to make one
-    // of them faster, putting six ahead of today's list in the transport's queue
-    // on the tab whose whole design is "today paints first, the rest stream in".
-    // The screen warms the other six itself now, one at a time and only while it
-    // is on screen — see the trickle in `app/(tabs)/schedule.tsx` — so this stays
-    // the single day that is ready before the user has gone anywhere near it.
-    const today = startOfDay(Math.floor(Date.now() / 1000));
+    // Both of these are `background` — the most patient tier the transport has.
+    // Nothing is on screen yet, so nothing here may take the last slots of the
+    // window from the screen that actually paints first.
     void queryClient
       .prefetchQuery({
-        queryKey: qk.airingDay(today),
-        queryFn: () => import('@/lib/anilist/schedule').then((m) => m.loadAiringDay(today)),
-        // The same rule the query itself uses. Today is always a "near" day, but
-        // asking the shared function rather than restating a number here is what
-        // stops the two drifting apart.
-        staleTime: airingStaleTime(today),
+        queryKey: qk.exploreSections(),
+        queryFn: () => fetchExploreSections({ priority: 'background' }),
       })
       .catch(() => {});
 
@@ -119,7 +107,7 @@ export function startWarmup(): void {
     void queryClient
       .prefetchQuery({
         queryKey: qk.browse(DEFAULT_FILTERS, 1),
-        queryFn: () => fetchBrowse(DEFAULT_FILTERS, 1, 9),
+        queryFn: () => fetchBrowse(DEFAULT_FILTERS, 1, 9, { priority: 'background' }),
       })
       .catch(() => {});
   });
@@ -157,7 +145,11 @@ export function prefetchAnime(id: number): void {
   void queryClient
     .prefetchQuery({
       queryKey: qk.media(id),
-      queryFn: () => import('@/lib/anilist').then((m) => m.fetchMedia(id)),
+      // `prefetch`: ordered behind anything already on screen, but not held back
+      // by the background reserve — the detail screen JOINS this exact request
+      // when it mounts, so delaying it here would delay that screen.
+      queryFn: () =>
+        import('@/lib/anilist').then((m) => m.fetchMedia(id, { priority: 'prefetch' })),
       staleTime: 5 * 60_000,
     })
     .catch(() => {});

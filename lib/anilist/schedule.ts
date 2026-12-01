@@ -36,7 +36,7 @@
 // requests for one week's worth of data before.
 
 import type { MediaItem } from '../anilist';
-import { gql } from '../net/gql';
+import { gql, type RequestPriority } from '../net/gql';
 
 export interface AiringItem {
   episode: number;
@@ -110,12 +110,17 @@ export function addDays(ts: number, days: number): number {
 
 async function requestDay(
   start: number,
-  page: number
+  page: number,
+  priority: RequestPriority
 ): Promise<{ items: AiringItem[]; hasNextPage: boolean }> {
   const block = await gql<{
     Page?: { airingSchedules?: AiringItem[]; pageInfo?: { hasNextPage?: boolean } };
   }>(SCHEDULE_QUERY, {
     variables: { from: start, to: start + DAY_SECONDS, page, perPage: SCHEDULE_PAGE_SIZE },
+    // A day's page walk inherits the priority of whoever asked for the day, so a
+    // day being read on demand can never be queued behind speculative work.
+    priority,
+    label: 'schedule day',
   });
   return {
     items: block.Page?.airingSchedules ?? [],
@@ -133,14 +138,17 @@ async function requestDay(
  * de-duplication collapses them because the page query is keyed on `start` and
  * `page`, not on who asked.
  */
-export async function loadAiringDay(start: number): Promise<AiringDay> {
+export async function loadAiringDay(
+  start: number,
+  { priority = 'interactive' }: { priority?: RequestPriority } = {}
+): Promise<AiringDay> {
   const items: AiringItem[] = [];
   const seen = new Set<string>();
   let page = 1;
   let truncated = false;
 
   while (page <= SCHEDULE_MAX_PAGES) {
-    const block = await requestDay(start, page);
+    const block = await requestDay(start, page, priority);
     for (const a of block.items) {
       // AniList re-indexes times between two pages of the same fetch, so the
       // same airing can appear on both. Cheap to drop, invisible if we don't.

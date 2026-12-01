@@ -45,7 +45,7 @@
  * Run with:  npx tsx scripts/check-splash.ts
  */
 
-import { SPLASH } from '../lib/ui/splash';
+import { SPLASH, hideAtMs } from '../lib/ui/splash';
 
 // Declared rather than imported from 'node:*': this project carries no
 // @types/node, and the other source-reading checks do exactly this.
@@ -266,10 +266,24 @@ console.log('\n[native splash timing]');
 
 const all = ANIMATOR_FILES.flatMap((file) => animators(file).map((block) => ({ file, block })));
 const looping = all.filter(({ block }) => attr(block, 'repeatCount') === '-1');
-const intro = all.filter(({ block }) => attr(block, 'repeatCount') !== '-1');
-const introEnd = Math.max(
-  ...intro.map(({ block }) => numeric(block, 'startOffset') + numeric(block, 'duration'))
+const oneShots = all.filter(({ block }) => attr(block, 'repeatCount') !== '-1');
+const spanOf = (block: string) => numeric(block, 'startOffset') + numeric(block, 'duration');
+/**
+ * THE INTRO IS EVERYTHING BEFORE THE DISSOLVE — not "every one-shot animator".
+ *
+ * Since 1 Dec the AVD also carries the EXIT: the fill sinks to 0 at
+ * `SPLASH.dissolveStartMs`. Measuring the intro as "the last one-shot" would
+ * report 1300 and quietly redefine the thing the 1000ms budget and
+ * `windowSplashScreenAnimationDuration` are about — the icon's ARRIVAL. That
+ * budget exists so the arrival is never cut mid-move; it has nothing to say about
+ * a phase that is deliberately after it.
+ */
+const intro = oneShots.filter(
+  ({ block }) => numeric(block, 'startOffset') < SPLASH.dissolveStartMs
 );
+const introEnd = Math.max(...intro.map(({ block }) => spanOf(block)));
+/** Where the AVD's whole one-shot timeline ends — the earliest legal hide. */
+const timelineEnd = Math.max(...oneShots.map(({ block }) => spanOf(block)));
 
 check('the intro has real animators', intro.length >= 4, `${intro.length} one-shot animators`);
 check(
@@ -283,6 +297,50 @@ check(
   `AVD ${introEnd}ms vs SPLASH ${SPLASH.nativeAnimationMs}ms`
 );
 
+// ⚠️ THE EXIT IS PART OF THE AVD NOW (1 Dec). `expo-splash-screen` fades the
+// whole splash window as ONE view (`alpha(0)` on the SplashScreenView), so "the
+// logo goes first, into its own black, then the black goes into the app" cannot be
+// scripted from JS — it has to happen inside the animation.
+{
+  const sink = animators('Logo/miori_fill.xml').find(
+    (block) =>
+      attr(block, 'propertyName') === 'fillAlpha' &&
+      attr(block, 'valueFrom') === '1' &&
+      attr(block, 'valueTo') === '0' &&
+      attr(block, 'repeatCount') !== '-1'
+  );
+  check(
+    'the mark sinks into the black: a one-shot fades the fill 1 → 0',
+    Boolean(sink),
+    'without it the window fades the logo and its background together'
+  );
+  check(
+    '…and it starts where SPLASH.dissolveStartMs says, for SPLASH.dissolveMs',
+    numeric(sink ?? '', 'startOffset', -1) === SPLASH.dissolveStartMs &&
+      numeric(sink ?? '', 'duration', -1) === SPLASH.dissolveMs,
+    `AVD @${numeric(sink ?? '', 'startOffset', -1)}+${numeric(sink ?? '', 'duration', -1)} vs SPLASH ${SPLASH.dissolveStartMs}+${SPLASH.dissolveMs}`
+  );
+  check(
+    'the dissolve begins after the intro ends — no frame of the arrival is cut',
+    SPLASH.dissolveStartMs > introEnd,
+    `dissolve @${SPLASH.dissolveStartMs} vs intro ends @${introEnd}`
+  );
+  check(
+    'the window is not hidden until the dissolve has finished',
+    timelineEnd === hideAtMs(),
+    `AVD ${timelineEnd}ms vs hideAtMs() ${hideAtMs()}ms — hiding at the intro endpoint would fade the window over a fully lit logo`
+  );
+  check(
+    'MUTATION: hiding at the intro endpoint (what the app did before) would FAIL that rule',
+    SPLASH.nativeAnimationMs !== hideAtMs()
+  );
+  check(
+    'the dissolve does not loop: the mark leaves exactly once',
+    !looping.some(({ file }) => file.includes('miori_fill')),
+    'a looping fill fade would make the logo blink on a slow start'
+  );
+}
+
 // ⚠️ THE SHAPE OF THE INTRO, NOT ONLY ITS LENGTH. A splash can be 900ms and
 // still look like a slideshow: the old one drew the outline to completion and
 // only then faded the fill in. The choreography is one move — the silver rises
@@ -295,7 +353,11 @@ check(
   const span = (block: string) => numeric(block, 'startOffset') + numeric(block, 'duration');
 
   const drawEnd = Math.max(...oneShot('Logo/miori_stroke.xml', 'trimPathEnd').map(span));
-  const fillBlocks = oneShot('Logo/miori_fill.xml', 'fillAlpha');
+  // The intro's rising fill only — the dissolve at the end also animates
+  // `fillAlpha`, and "finishes after the draw" is a rule about the arrival.
+  const fillBlocks = oneShot('Logo/miori_fill.xml', 'fillAlpha').filter(
+    (block) => numeric(block, 'startOffset') < SPLASH.dissolveStartMs
+  );
   const fillStart = Math.min(...fillBlocks.map((block) => numeric(block, 'startOffset')));
 
   check(
@@ -466,9 +528,9 @@ console.log('\n[the intro cannot be truncated]');
 {
   const layout = read('app/_layout.tsx');
   check(
-    'the splash is not hidden before the intro has finished',
-    /SPLASH\.nativeAnimationMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(layout),
-    'hiding on readiness alone started the exit fade over a half-drawn mark'
+    'the splash is not hidden before the intro AND the dissolve have finished',
+    /hideAtMs\(\)\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(layout),
+    'hiding on readiness alone started the exit fade over a half-drawn mark — and now would start it over a fully lit one'
   );
   check(
     '…measured from a timestamp captured at module scope, not a re-render',
@@ -483,13 +545,18 @@ console.log('\n[the intro cannot be truncated]');
   const OLD = "useEffect(() => {\n  if (!fontsReady || !settingsReady) return;\n  if (Platform.OS === 'web') return;\n  void SplashScreen.hideAsync();\n}, [fontsReady, settingsReady]);";
   check(
     'MUTATION: the old hide-on-ready effect would FAIL the rule',
-    !/SPLASH\.nativeAnimationMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(OLD)
+    !/hideAtMs\(\)\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(OLD)
+  );
+  check(
+    'the hide point comes from one function, not a second hand-added constant',
+    !/SPLASH\.nativeAnimationMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(layout),
+    'the intro endpoint is no longer the moment the window may be hidden'
   );
 }
 
 console.log(
   failures
     ? `\n${failures} failed\n`
-    : '\nall passed — the splash logo is complete inside Android’s circular mask, finishes inside the animation budget, shows the finished mark when the animation is skipped, draws and fills as one move, breathes with a rim light instead of pulsing the artwork, is never cut by a fast JS start, and does not make Expo Go warn about a screen it cannot customise\n'
+    : '\nall passed — the splash logo is complete inside Android’s circular mask, finishes inside the animation budget, shows the finished mark when the animation is skipped, draws and fills as one move, breathes with a rim light instead of pulsing the artwork, sinks into the black before the window fades over it, is never cut by a fast JS start, and does not make Expo Go warn about a screen it cannot customise\n'
 );
 process.exit(failures ? 1 : 0);

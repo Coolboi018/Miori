@@ -83,6 +83,21 @@ export function openListSheet(media: Pick<MediaItem, 'id' | 'title' | 'episodes'
   emit();
 }
 
+/**
+ * Put a target back, without rebuilding it from a `MediaItem`.
+ *
+ * One caller: the host closes the sheet the moment Save is tapped (a write that
+ * takes a second must not hold the form open — see `ListSheetHost`), and a write
+ * that then fails has to put the form back in front of the person who filled it
+ * in. It already holds a `ListSheetTarget`; `openListSheet` only takes a media
+ * shape and would have to be handed one that no longer exists.
+ */
+export function restoreListSheet(next: ListSheetTarget): void {
+  if (target && target.id === next.id) return;
+  target = next;
+  emit();
+}
+
 /** Close. Called by the host when the sheet's own dismiss completes. */
 export function closeListSheet(): void {
   if (!target) return;

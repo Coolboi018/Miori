@@ -253,7 +253,7 @@ export const cachePersister: Persister = {
  * throw away the instant cold start that is the entire reason this file exists, in
  * order to close an exposure that is not reachable through the app.
  */
-const NO_RESTORE = ['search', 'characterFavourite', 'characterMe', 'listEntry', 'viewer'];
+const NO_RESTORE = ['search', 'characterFavourite', 'characterMe', 'listEntry', 'viewer', 'profile'];
 
 /**
  * Drop persisted queries that must not be rehydrated into a visible screen.

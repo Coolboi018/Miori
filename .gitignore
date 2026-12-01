@@ -43,3 +43,8 @@ progress.md
 roadmap.md
 scrapper.md
 extension-plan.md
+
+# Desktop (Electron) build output — the app source lives in desktop/src
+desktop/web/
+desktop/dist/
+/release/

@@ -24,9 +24,17 @@
 // under a system budget of ~1000ms, frozen mid-zoom with the fill half-drawn —
 // cannot come back silently.
 //
-// The budget is deliberately under a second. A splash is not doing work at this
-// point — fonts and the persisted cache were already read behind the native
-// one — so anything longer is the app telling the user it is slow.
+// The ARRIVAL is deliberately under a second (960ms). A splash is not doing work
+// at this point — fonts and the persisted cache were already read behind the
+// native one — so an arrival that takes longer than that is the app telling the
+// user it is slow.
+//
+// THE LAUNCH IS NOT 960ms ANY MORE (1 Dec). The mark recedes into the black and
+// the window dissolves into the app: ~1.6s end to end, +0.44s over the 1.16s it
+// used to take. That is a composed EXIT, not a longer stall — the arrival still
+// lands inside the budget, and what follows it is the splash leaving. The +0.44s
+// is the whole price of the effect and it is deliberately no larger: it is paid
+// on every launch, including the warm ones. See `dissolveStartMs` and `hideAtMs()`.
 
 export const SPLASH = {
   /** The logo's fade-in. Visible motion on purpose: a still frame reads as a hang. */
@@ -92,23 +100,58 @@ export const SPLASH = {
    *
    * The plugin writes this into `windowSplashScreenAnimationDuration`, the
    * AVD's rim-light loop starts where this ends, and `app/_layout.tsx` REFUSES
-   * TO HIDE THE SPLASH UNTIL THIS HAS ELAPSED — so the intro is never truncated
-   * by a fast JS start (which is why the draw used to look like a flicker on a
-   * quick phone: fonts and settings were ready at ~300ms, and the native exit
-   * fade covered a half-drawn mark).
+   * TO HIDE THE SPLASH UNTIL `hideAtMs()` HAS ELAPSED — so the intro is never
+   * truncated by a fast JS start (which is why the draw used to look like a
+   * flicker on a quick phone: fonts and settings were ready at ~300ms, and the
+   * native exit fade covered a half-drawn mark).
    */
   nativeAnimationMs: 960,
   /**
-   * The native splash's OWN exit fade, handed to `SplashScreen.setOptions`.
+   * WHERE THE MARK SINKS INTO THE BLACK — the first half of the exit.
    *
-   * The library default is 400ms (`SplashScreenModule.kt`), and while it runs it
-   * is composited OVER the in-app overlay — the same logo, one static and one
-   * animating, one on top of the other — so the first 400ms of a 320ms fade-in
-   * is spent behind a picture that is not moving. 200ms is long enough to read
-   * as a fade rather than a cut and short enough that the entrance plays where
-   * the user can see it.
+   * The exit used to be one motion: `expo-splash-screen` animates the WHOLE
+   * splash window's alpha (`SplashScreenManager.kt`), so the logo and the black
+   * background left together and the app appeared underneath. What reads better —
+   * and what the native API cannot express on its own — is the logo going FIRST,
+   * into its own background, and the black going second, into the app:
+   *
+   *     draw → fill → land → the silver recedes into black → black dissolves into home
+   *
+   * The AVD does the first half (`fillAlpha` 1 → 0 in `Logo/miori_fill.xml`) and
+   * the window's own fade does the second. So this is a NATIVE number with a
+   * native poster, not a scripted JS fade — there is still no in-app splash.
+   *
+   * NO HELD BEAT, AND THAT IS A CORRECTION. The first cut of this held the landed
+   * mark for 320ms (960 → 1280) before the sink. It read well and it charged every
+   * launch — including the warm ones where the app was ready three times over — an
+   * extra third of a second of nothing but animation. The cost is certain and paid
+   * by everyone; the benefit is cosmetic, so the pause is gone. The intro's own
+   * rim settle (760–960) is the beat: the mark is complete from ~900 and still at
+   * full strength when the sink starts 60ms after the intro's last animator ends.
+   *
+   * THE TOTAL IS ~1.6s (1300 + the 320ms window fade), against ~1.16s before this
+   * change. That is the size of the trade: +0.44s of launch, on every launch, to
+   * replace a fade over a lit logo with a composed exit.
+   *
+   * AND THE RIM STAYS. Only the silver fill recedes; the outline's halo keeps
+   * breathing (`miori_stroke.xml`), so a device that takes five seconds waits on
+   * a thin glowing mark instead of an empty black screen. That halo is the
+   * loading state — there is nothing else to show it, and nothing else needs to.
    */
-  nativeExitMs: 200,
+  dissolveStartMs: 1020,
+  /** How long the mark takes to sink into the background. */
+  dissolveMs: 280,
+  /**
+   * The native splash's OWN exit fade, handed to `SplashScreen.setOptions` — the
+   * SECOND half of the exit.
+   *
+   * By the time it runs the artwork has already gone (see `dissolveStartMs`), so
+   * what fades is the black, into the app. The library default is 400ms; 320 is
+   * long enough to read as a dissolve rather than a cut and short enough that a
+   * launch is not padded. It is also opted into explicitly (`fade: true`), because
+   * the fade is iOS-only and defaults to OFF there — without it iOS cuts.
+   */
+  nativeExitMs: 320,
   /**
    * A beat between the native fade finishing and the in-app entrance starting.
    * `hideAsync` resolves when the native fade STARTS, not when it ends, so the
@@ -143,4 +186,25 @@ export function splashTotalMs(reduced: boolean): number {
  */
 export function handoffMs(): number {
   return SPLASH.nativeExitMs + SPLASH.handoffGapMs;
+}
+
+/**
+ * THE EARLIEST THE NATIVE WINDOW MAY BE HIDDEN: the intro, then the dissolve.
+ *
+ * This is the splash's animated life, not a stall. Hiding at
+ * `nativeAnimationMs` (what the app did until 1 Dec) fires `hideAsync` exactly as
+ * the dissolve is meant to start, so the window's own fade takes over a mark that
+ * is still fully lit — the logo and the black leave together and the whole point
+ * of the dissolve is lost. Hiding later is not a decision any more: when the app
+ * is slower than this, the window simply stays up and the rim keeps breathing
+ * until it is ready, which is the loading state.
+ *
+ * The system's `windowSplashScreenAnimationDuration` stays at
+ * `nativeAnimationMs` — that number describes the ICON animation the AVD plays
+ * as its intro, and Android uses it to time its own exit if the app is ready
+ * first. The dissolve is after it, on the AVD's own timeline, under a window we
+ * keep on screen ourselves.
+ */
+export function hideAtMs(): number {
+  return SPLASH.dissolveStartMs + SPLASH.dissolveMs;
 }

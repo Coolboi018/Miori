@@ -60,7 +60,13 @@ import { useSearchResults } from '@/lib/query/hooks';
 
 import { NavBar, useNavOffset } from '@/components/nav/NavBar';
 import { PosterCard } from '@/components/anime/PosterCard';
-import { GridEmpty, PageControl, GRID_GAP, gridTileWidth } from '@/components/anime/MediaGrid';
+import {
+  GridEmpty,
+  PageControl,
+  GRID_GAP,
+  gridTileWidth,
+  desktopGridColumns,
+} from '@/components/anime/MediaGrid';
 import { GridSkeleton } from '@/components/anime/GridSkeleton';
 import { LoadingBoundary } from '@/components/ui/LoadingBoundary';
 import { MediaRow, MEDIA_ROW_HEIGHT } from '@/components/anime/MediaRow';
@@ -74,6 +80,7 @@ import { useTheme } from '@/lib/ui/useTheme';
 import { alpha } from '@/lib/ui/color';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 import { useTabBarClearance } from '@/lib/ui/tabBar';
+import { useDesktop } from '@/lib/ui/desktop';
 import type { TileStyleKey } from '@/lib/settings/store';
 
 /**
@@ -131,6 +138,7 @@ const EMPTY_ITEMS: MediaItem[] = [];
 export default function SearchScreen() {
   const { color } = useTheme();
   const { width: screenW } = useWindowDimensions();
+  const { isDesktop } = useDesktop();
   const offset = useNavOffset();
   const tabBarSpace = useTabBarClearance();
   const tileStyle = useSetting('home.tileStyle');
@@ -335,7 +343,11 @@ export default function SearchScreen() {
    * screen, and it is a guard rather than a choice — hence no column-count
    * option anywhere.
    */
-  const tileColumns = gridTileWidth(screenW, 3) >= 92 ? 3 : 2;
+  const tileColumns = isDesktop
+    ? desktopGridColumns(screenW)
+    : gridTileWidth(screenW, 3) >= 92
+      ? 3
+      : 2;
   const columns = layoutMode === 'rows' ? 1 : tileColumns;
   const tileW = useMemo(
     () => (columns > 1 ? gridTileWidth(screenW, columns, GRID_GAP) : 0),

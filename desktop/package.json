@@ -1,0 +1,19 @@
+{
+  "name": "miori-desktop",
+  "productName": "Miori",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Miori desktop shell — an Electron window around the Miori Expo app compiled for web.",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --config builder.yml"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  }
+}

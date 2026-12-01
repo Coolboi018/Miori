@@ -26,4 +26,37 @@
         android:startOffset="360"
         android:duration="540"
         android:interpolator="@android:interpolator/fast_out_slow_in" />
+
+    <!--
+        THE DISSOLVE — 1020 – 1300 ms, the first half of the exit.
+
+        `expo-splash-screen` fades the WHOLE splash window (an `alpha(0)` on the
+        SplashScreenView, see `SplashScreenManager.kt`), so the logo and its black
+        background leave together unless the logo is already gone. This animator
+        is what makes the mark gone first: the silver recedes into the
+        background, and the black that dissolves into the app afterwards is empty.
+
+        THE RIM LIGHT STAYS. This fades the FILL only; the outline's halo keeps
+        breathing (`miori_stroke.xml`), which is the loading state for a device
+        that takes seconds to start — a thin glowing mark on black, not a blank
+        screen and not an empty splash.
+
+        NOT A LOOP, and it must not become one: the whole point is that the mark
+        leaves exactly once, on its way out. `SPLASH.dissolveStartMs` and
+        `SPLASH.dissolveMs` are these two numbers (asserted by
+        `scripts/check-splash.ts`), and `SPLASH.hideAtMs()` is their sum — the
+        window may not be hidden before it.
+
+        IT STARTS 60ms AFTER THE INTRO ENDS. A 320ms hold was cut from here: it is
+        a third of a second added to every launch for a purely cosmetic pause, and
+        the intro already ends on a settle that reads as "arrived".
+    -->
+    <objectAnimator
+        android:propertyName="fillAlpha"
+        android:valueFrom="1"
+        android:valueTo="0"
+        android:valueType="floatType"
+        android:startOffset="1020"
+        android:duration="280"
+        android:interpolator="@android:interpolator/fast_out_slow_in" />
 </set>

@@ -138,12 +138,8 @@ import type { EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/t
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
 import { episodesToShow, isPlaceholderEpisodeTitle, nextPlayableEpisode } from '@/lib/anilist/episodes';
-import {
-  kitsuEpisodeVersion,
-  mergeKitsuMeta,
-  peekKitsuEpisodes,
-  resolveKitsuEpisodes,
-} from '@/lib/media/kitsuEpisodes';
+import { mergeKitsuMeta, peekKitsuEpisodes } from '@/lib/media/kitsuEpisodes';
+import { useKitsuEpisodeFetch } from '@/lib/media/useKitsuEpisodes';
 import { useQueryClient } from '@tanstack/react-query';
 import { useUserId } from '@/lib/auth/session';
 import { useListEntry, useSyncListProgress } from '@/lib/query/listEntries';
@@ -557,42 +553,22 @@ export default function LandscapePlayer() {
   }, [episodes, epNum]);
 
   /**
-   * Ask Kitsu for THIS episode's page at load time.
+   * Kitsu, through the SAME hook the details page uses.
    *
-   * The panel only resolves Kitsu pages from its own visible rows, so an
-   * auto-advance into an episode the viewer has not scrolled to had no name to
-   * show while the source was being scraped. Kitsu is the cheap side of this
-   * screen (one page, cached per title), and it does not depend on the video
-   * scrape at all, so it is asked in parallel and the name fills in mid-load.
+   * One request policy for both surfaces, and one module cache underneath it, so
+   * the pages the details page already fetched are simply here — no request, no
+   * await. That is what makes opening the player right after a details page free
+   * of artwork traffic rather than a second round of it.
+   *
+   * `immediate: epNum` is the load-time ask: the panel only resolves pages from
+   * its own visible rows, so an auto-advance into an episode the viewer has not
+   * scrolled to would have no name to show while the source is being scraped.
+   * `visibleNums` then covers the panel itself, debounced so a fast scroll
+   * collapses into one request. Viewability comes from the EpisodePanel's
+   * FlatList (no pager here — the panel is a scrollable list) and is passed as a
+   * string key, so the effect only re-fires when the visible set really changes.
    */
-  useEffect(() => {
-    if (!animeId || !epNum) return;
-    let cancelled = false;
-    void resolveKitsuEpisodes(animeId, [epNum]).then(() => {
-      if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [animeId, epNum]);
-
-  // Kitsu fill-in for the panel. Viewability comes from the EpisodePanel's
-  // FlatList (no pager here — the panel is a scrollable list), debounced so a
-  // fast scroll collapses into one request. `visibleNums` is a string key so
-  // the effect only re-fires when the visible set actually changes.
-  useEffect(() => {
-    if (!visibleNums || !animeId) return;
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void resolveKitsuEpisodes(animeId, visibleNums.split(',').map(Number)).then(() => {
-        if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
-      });
-    }, 200);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [animeId, visibleNums]);
+  useKitsuEpisodeFetch(animeId, visibleNums, setKitsuVersion, { immediate: epNum });
 
   const handleVisibleNumbers = useCallback((nums: number[]) => {
     const key = nums.slice().sort((a, b) => a - b).join(',');
@@ -3918,6 +3894,27 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     const attemptId = ++gatherAttemptRef.current;
     setQualityPhase('loading');
 
+    /**
+     * THE LADDER THE PLAYER ALREADY PARSED, when it has one.
+     *
+     * Desktop's player reads the master itself (hls.js), so asking the CDN for
+     * the same playlist a second time only to build the menu is wasted bandwidth
+     * on exactly the connection that is already struggling — and when that second
+     * read is blocked or times out, the quality sheet says there are none while
+     * the picture plays perfectly. Only the ACTIVE source can answer this; other
+     * sources have no live stream. Empty means "not parsed yet", which falls
+     * through to the network read below.
+     */
+    const liveLadder = (index: number): HlsVariant[] => {
+      if (index !== srcIndexRef.current) return [];
+      const live = playerRef.current as unknown as { getHlsVariants?: () => HlsVariant[] } | null;
+      try {
+        return live?.getHlsVariants?.() ?? [];
+      } catch {
+        return [];
+      }
+    };
+
     const readSubset = async (indexes: number[]) => {
       const out = new Map<number, HlsVariant[] | null>();
       await Promise.all(
@@ -3939,6 +3936,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
            */
           if (list[i].container !== 'hls') {
             out.set(i, []);
+            return;
+          }
+          const live = liveLadder(i);
+          if (live.length) {
+            out.set(i, live);
             return;
           }
           try {

@@ -17,6 +17,7 @@ import { useListEntry, useSaveListEntry, type EntryDraft } from '@/lib/query/lis
 import {
   closeListSheet,
   getListSheetTarget,
+  restoreListSheet,
   subscribeListSheet,
 } from '@/lib/list/listSheet';
 import { ListEntrySheet } from './ListEntrySheet';
@@ -72,7 +73,11 @@ export function ListSheetHost() {
    */
   const id = target?.id ?? 0;
   const { entry } = useListEntry(id, target != null && signedIn);
-  const save = useSaveListEntry(id, closeListSheet);
+  // NO `onDone` CALLBACK. It used to be `closeListSheet`, which was correct when
+  // the sheet stayed open until the write settled. Now that the sheet closes on
+  // the tap (see `submit`), that callback would arrive later and close whatever
+  // OTHER title the user had opened in the meantime.
+  const save = useSaveListEntry(id);
 
   /**
    * LONG-PRESSING A TILE WITHOUT AN ACCOUNT SAYS SO, INSTEAD OF DOING NOTHING.
@@ -84,20 +89,49 @@ export function ListSheetHost() {
   const onList = entry ?? null;
   const entryId = onList?.id;
 
+  /**
+   * THE SHEET CLOSES ON THE TAP, NOT ON THE ROUND TRIP.
+   *
+   * The entry is already painted optimistically the moment Save is hit, so
+   * waiting for the server bought nothing except a form the user could not close
+   * — and once writes are queued for a rate limit, that wait is the one part of
+   * this screen anyone notices. Tapping Save on fifteen shows in a row should
+   * feel like fifteen taps, not fifteen spinners.
+   *
+   * What replaces the wait is a reopen: if the write FAILS, the form comes back
+   * with its values rolled back and the error in it. Only if no other sheet has
+   * opened since — reopening over a different title the user has moved on to
+   * would move the failure to the wrong screen, which is worse than silence.
+   */
   const submit = useCallback(
     (draft: EntryDraft & { entryId?: number }) => {
+      const failedTarget = target;
+      closeListSheet();
       save.mutate(
         { ...draft, entryId: draft.entryId ?? entryId },
-        { onSuccess: closeListSheet }
+        {
+          onError: () => {
+            if (failedTarget && getListSheetTarget() == null) restoreListSheet(failedTarget);
+          },
+        }
       );
     },
-    [save, entryId]
+    [save, entryId, target]
   );
 
   const remove = useCallback(() => {
     if (entryId == null) return;
-    save.mutate({ remove: true, entryId }, { onSuccess: closeListSheet });
-  }, [save, entryId]);
+    const failedTarget = target;
+    closeListSheet();
+    save.mutate(
+      { remove: true, entryId },
+      {
+        onError: () => {
+          if (failedTarget && getListSheetTarget() == null) restoreListSheet(failedTarget);
+        },
+      }
+    );
+  }, [save, entryId, target]);
 
   return (
     <>

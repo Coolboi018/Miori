@@ -78,11 +78,61 @@ const USER_LIST_KEYS: ReadonlyArray<readonly string[]> = [['home']];
  *
  * So the rails update in place a beat after the sheet closes, with no spinner and
  * no jump. The alternative was correct on next launch and wrong in between.
+ *
+ * AND IT IS COALESCED, because "one request per deliberate action" stopped being
+ * true once editing got fast. Every write ends here, so a user adding fifteen
+ * shows in a minute used to fetch the seventy-item home payload fifteen times —
+ * fifteen requests spent re-learning that two rails changed, on top of the
+ * fifteen writes. A trailing debounce collapses a burst into ONE refresh, with a
+ * hard cap so a long editing session cannot defer it indefinitely. Every caller
+ * still gets a promise, so nothing that awaits this can hang.
  */
+const LIST_INVALIDATE_DEBOUNCE_MS = 1_200;
+const LIST_INVALIDATE_MAX_WAIT_MS = 4_000;
+
+let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+/** When the current burst must be flushed regardless of new arrivals. */
+let invalidateDeadline = 0;
+let invalidateClient: QueryClient | null = null;
+let invalidateWaiters: Array<() => void> = [];
+
+function flushUserList(): void {
+  invalidateTimer = null;
+  const client = invalidateClient;
+  const waiters = invalidateWaiters;
+  invalidateClient = null;
+  invalidateWaiters = [];
+
+  if (!client) {
+    for (const resolve of waiters) resolve();
+    return;
+  }
+
+  // `invalidateQueries` refetches ACTIVE observers only, so this is one request
+  // for the home rails currently on screen, whatever variants a session left
+  // behind.
+  void Promise.all(USER_LIST_KEYS.map((queryKey) => client.invalidateQueries({ queryKey })))
+    .catch(() => undefined)
+    .finally(() => {
+      for (const resolve of waiters) resolve();
+    });
+}
+
 export function invalidateUserList(queryClient: QueryClient): Promise<void> {
-  return Promise.all(
-    USER_LIST_KEYS.map((queryKey) => queryClient.invalidateQueries({ queryKey }))
-  ).then(() => undefined);
+  return new Promise<void>((resolve) => {
+    const now = Date.now();
+    if (invalidateTimer == null) invalidateDeadline = now + LIST_INVALIDATE_MAX_WAIT_MS;
+    invalidateClient = queryClient;
+    invalidateWaiters.push(resolve);
+
+    // Trailing edge, capped: the next write restarts the wait, unless the burst
+    // has already been deferring this for the maximum.
+    if (invalidateTimer != null) clearTimeout(invalidateTimer);
+    invalidateTimer = setTimeout(
+      flushUserList,
+      Math.max(0, Math.min(LIST_INVALIDATE_DEBOUNCE_MS, invalidateDeadline - now))
+    );
+  });
 }
 
 /**
@@ -225,57 +275,52 @@ export type EntryChange =
   | ({ remove?: false } & EntryDraft & { entryId?: number })
   | { remove: true; entryId: number };
 
-// Per-title write lock. AniList's budget (gql.ts) already serialises every
-// request globally, but two saves for the SAME title could still interleave
-// their optimistic cache writes and leave the sheet showing a stale answer.
-// This chains writes per mediaId so a second save waits for the first to
-// settle. Cheap: one Map, one promise chain, released in `finally`.
-const writeLocks = new Map<number, Promise<void>>();
-
-async function withWriteLock<T>(mediaId: number, fn: () => Promise<T>): Promise<T> {
-  const prev = writeLocks.get(mediaId) ?? Promise.resolve();
-  let resolveLock!: () => void;
-  const gate = new Promise<void>((r) => {
-    resolveLock = r;
-  });
-  const chained = prev.then(() => gate);
-  writeLocks.set(mediaId, chained);
-  try {
-    await prev.catch(() => {});
-    return await fn();
-  } finally {
-    resolveLock();
-    if (writeLocks.get(mediaId) === chained) writeLocks.delete(mediaId);
-  }
-}
+// Per-title ordering used to live here, as a promise-chain lock around the
+// network call. It moved: the lock covered the FETCH and not the mutation's
+// lifecycle, so two saves on one title could both paint optimistically before
+// either ran, and the older one's `onSuccess` could land last and overwrite the
+// newer value on screen. `scope` (below) serialises the whole lifecycle instead,
+// which is the unit that was actually wrong, and the write queue in
+// `lib/anilist/lists.ts` merges same-title writes that pile up behind it.
 
 export function useSaveListEntry(id: number, onDone?: () => void) {
   const queryClient = useQueryClient();
 
   return useMutation({
+    /**
+     * ONE TITLE AT A TIME, OVER THE WHOLE LIFECYCLE.
+     *
+     * `scope` makes React Query run one mutation per id at a time: the second
+     * save waits for the first to SETTLE, not merely for its request to leave.
+     * That is what keeps the optimistic paint and the server's answer in the
+     * order the user made them — the old promise-chain lock only covered the
+     * fetch, so a stale `onSuccess` could land on top of a newer optimistic
+     * value. `useSyncListProgress` uses the same scope id, so a progress bump
+     * and a sheet save for one title cannot interleave either.
+     *
+     * The id is per TITLE, not global: serialising every list write would stop
+     * the write queue from ever batching two of them.
+     */
+    scope: { id: `listEntry:${id}` },
     mutationFn: async (change: EntryChange): Promise<ListEntry | null> => {
-      // Serialise per title. The network call and the cache settle happen
-      // inside the lock so a rapid second save cannot overtake the first.
-      return withWriteLock(id, async () => {
-        const token = await getToken();
-        if (!token) throw new Error('Sign in to edit your list');
+      const token = await getToken();
+      if (!token) throw new Error('Sign in to edit your list');
 
-        if (change.remove) {
-          await apiDeleteEntry(token, change.entryId);
-          return null;
-        }
+      if (change.remove) {
+        await apiDeleteEntry(token, change.entryId);
+        return null;
+      }
 
-        return apiSaveEntry(token, {
-          mediaId: id,
-          status: change.status,
-          progress: change.progress,
-          // AniList treats 0 as "no score", which is what an untouched rating
-          // should send. Sending `null` is not an option on this mutation.
-          score: change.score > 0 ? change.score : 0,
-          private: change.private,
-          repeat: change.repeat,
-          // `priority` deliberately NOT sent — see `EntryDraft`.
-        });
+      return apiSaveEntry(token, {
+        mediaId: id,
+        status: change.status,
+        progress: change.progress,
+        // AniList treats 0 as "no score", which is what an untouched rating
+        // should send. Sending `null` is not an option on this mutation.
+        score: change.score > 0 ? change.score : 0,
+        private: change.private,
+        repeat: change.repeat,
+        // `priority` deliberately NOT sent — see `EntryDraft`.
       });
     },
 
@@ -387,6 +432,8 @@ export function useSyncListProgress(mediaId: number) {
   const queryClient = useQueryClient();
 
   return useMutation({
+    /** Same per-title lane as the sheet's save — see `useSaveListEntry`. */
+    scope: { id: `listEntry:${mediaId}` },
     mutationFn: async (episode: number): Promise<ListEntry> => {
       /**
        * READ THE ENTRY BEFORE ANYTHING CAN PATCH IT — the order is the whole

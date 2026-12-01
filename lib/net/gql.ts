@@ -2,11 +2,10 @@
 //
 // Everything the app knows about the network lives here: the endpoint, the
 // timeout, the retry policy, what a rate limit looks like, and - the part that
-// actually protects the app - a budget that keeps the whole process under
-// AniList's documented ~30 requests/minute no matter how many screens ask at
-// once.
+// actually protects the app - a gate that keeps the whole process under
+// AniList's documented limit no matter how many screens ask at once.
 //
-// AND NOW THE WRITES TOO, which is the sentence that used to be false.
+// AND THE WRITES TOO, which is the sentence that used to be false.
 // `lib/anilist/lists.ts` opened its own socket with none of what is below: no
 // timeout, no budget, no `Retry-After` parsing, and a flat 2s retry loop. So a
 // hung `SaveMediaListEntry` never settled — React Native's `fetch` has no default
@@ -25,17 +24,63 @@
 // its variables, so the schedule's day-zero request and a prefetch of the same
 // day are the same request, whoever asked.
 //
-// THE BUDGET. AniList answers 429 with `Retry-After`, and it is not shy about
-// it: a burst of tab prefetching on a cold start will earn one. Handling it
-// means waiting, and waiting means the user stares at a spinner. So instead of
-// discovering the limit by hitting it, this client never exceeds it — requests
-// queue and drain against a sliding window. The app is then always inside its
-// allowance, and 429 becomes a rare bug rather than a normal Tuesday.
+// THE GATE, AND WHY IT IS NO LONGER A CLOCK. The first version of this was a
+// sliding window of 24 per minute and a queue — an OPEN LOOP. It assumed the app
+// was the only thing spending the allowance, which is false in two directions:
+// AniList's published ceiling has moved (it degraded from 90 to 30 while this
+// app was being written), and the app's own traffic is bursty in a way a flat
+// window cannot see. What it produced was a number in Settings reading "0 of 24
+// left" a few screens into a session, because twenty-four requests had genuinely
+// gone out and the window had not started to slide yet. Correct arithmetic, and
+// the wrong system: nothing was over the limit and everything still felt
+// throttled.
 //
-// RETRIES. Two, with real backoff, and only for failures that could plausibly
-// succeed on a second attempt: a network error, a timeout, a 5xx, or a 429. A
-// 4xx that is not a 429 is AniList telling us the query is wrong, and repeating
-// it would just burn budget to arrive at the same answer.
+// So the gate now has five rules, and each one is a bug that was observed:
+//
+//   1. A CEILING UNDER THE PUBLISHED LIMIT. 24 per minute against AniList's 30.
+//      A limiter set exactly at the published number spends the whole allowance
+//      and fails on the next call, and a failure costs more than the request —
+//      a retry, a backoff, a spinner.
+//
+//   2. PACING. At least 300ms between departures. AniList runs a separate burst
+//      limiter from the per-minute one, so "24 inside the window" is not the
+//      same as "24 spread across it": seven queued requests leaving in one tick
+//      is the burst, and the burst is what earns the 429. Spacing is also free
+//      to add, because the app rarely wants more than a handful at once.
+//
+//   3. A CLOSED LOOP ON ANILIST'S OWN HEADERS. Every response carries
+//      `X-RateLimit-Remaining` and `X-RateLimit-Reset`. They are read and the
+//      gate closes itself before AniList has to: if the server says two are
+//      left, nothing else goes out until the window resets. This is the rule
+//      that makes the app correct when the published number changes again, and
+//      it is the difference between guessing at a limit and measuring one.
+//
+//   4. ONE BREAKER FOR THE WHOLE APP. A 429 is not one request's problem. The
+//      old code retried that request after `Retry-After` while every other
+//      screen carried on spending, which turns one refusal into a minute of
+//      refusals. A 429 now stops ALL traffic until the window resets, and the
+//      request that earned it does not sleep twice.
+//
+//   5. PRIORITY, WITH SLOTS HELD BACK. Interactive work (a screen the user is
+//      looking at) outranks prefetch, which outranks background, and background
+//      may not spend the last six slots of the window — so the thing that
+//      happens when someone taps a poster is never queued behind the speculative
+//      warming that started at launch.
+//
+//      The reserve is deliberately NOT applied to prefetch. A prefetch of a
+//      poster's detail payload is the screen the user is opening, and React
+//      Query makes that screen JOIN the in-flight request rather than start its
+//      own — so delaying the prefetch behind the reserve would delay the very
+//      screen the reserve exists to protect. Background warming has no such
+//      follower: it is the only traffic that can be postponed for free.
+//
+// RETRIES. Interactive work gets two retries with real backoff; prefetch gets
+// one; background gets none. Only failures that could plausibly succeed on a
+// second attempt are retried: a network error, a timeout, a 5xx, or a 429. A 4xx
+// that is not a 429 is AniList telling us the query is wrong, and repeating it
+// would just burn budget to arrive at the same answer. Speculative traffic is
+// deliberately not retried at all: it was optional when it started, and the next
+// screen that genuinely needs it will ask again.
 
 import {
   isOffline,
@@ -55,65 +100,303 @@ const API = 'https://graphql.anilist.co';
  */
 const REQUEST_TIMEOUT_MS = 12_000;
 
-/** Total attempts, i.e. one request plus two retries. */
-const MAX_ATTEMPTS = 3;
-
 /** First backoff step. Doubles each attempt: 600ms, 1200ms. */
 const RETRY_BASE_MS = 600;
 
-/**
- * THE BUDGET: at most `BUDGET_MAX` requests per `BUDGET_WINDOW_MS`.
- *
- * Deliberately under AniList's documented 30/minute. A limiter set exactly at
- * the published number spends the whole allowance and then fails on the 31st,
- * and every failure costs more than the request would have — a retry, a backoff
- * wait, and a user watching a spinner. Sitting under the line means the ceiling
- * is never the thing that breaks.
- */
-const BUDGET_MAX = 24;
-const BUDGET_WINDOW_MS = 60_000;
+// ---------------------------------------------------------------------------
+// Who is asking
+// ---------------------------------------------------------------------------
 
 /**
- * Requests actually on the wire, as timestamps. Pruned to the window on every
- * admission check rather than by a timer — a module-level interval that runs
- * forever in a backgrounded app is exactly the kind of thing this codebase
- * already avoids elsewhere.
+ * How much a request matters, which decides the order it leaves in and how many
+ * times it is worth retrying.
+ *
+ * THREE, not five. More tiers would be a taxonomy nobody maintains; these three
+ * are the only distinctions the app actually has: a person is waiting, a tab is
+ * about to be opened, or the app is being helpful on its own.
+ *
+ *   interactive  the user is looking at the result — a screen's own fetch, a
+ *                sheet opening, a write. May spend the whole window.
+ *   prefetch     a card was tapped, or a day is about to scroll into view. Two
+ *                tries, and ordered behind anything a person is waiting on.
+ *   background   warming at launch, for a screen nobody has opened. One try,
+ *                and it may not take the last six slots of the window.
+ */
+export type RequestPriority = 'interactive' | 'prefetch' | 'background';
+
+/** Lower rank leaves first. Ties are FIFO, so equal work stays in order. */
+const RANK: Record<RequestPriority, number> = {
+  interactive: 0,
+  prefetch: 1,
+  background: 2,
+};
+
+/**
+ * Total attempts per priority: one request plus its retries.
+ *
+ * Background is ONE on purpose. It was optional when it started, so a failure
+ * is not worth a second round trip — the next screen that genuinely needs the
+ * data will ask for it again with a reason.
+ */
+const ATTEMPTS: Record<RequestPriority, number> = {
+  interactive: 3,
+  prefetch: 2,
+  background: 1,
+};
+
+// ---------------------------------------------------------------------------
+// The gate
+// ---------------------------------------------------------------------------
+
+/**
+ * THE CEILING: at most `APP_CEILING` requests per `WINDOW_MS`.
+ *
+ * Deliberately under AniList's documented 30/minute. See rule 1 in the header.
+ */
+const APP_CEILING = 24;
+const WINDOW_MS = 60_000;
+
+/**
+ * Slots BACKGROUND traffic may not touch.
+ *
+ * Six is a quarter of the window, which is enough to cover the tap that follows
+ * a launch (detail payload, its list entry, a cast page) without ever letting
+ * the launch warm-up take the last of the allowance from a screen the user is
+ * waiting on.
+ */
+const INTERACTIVE_RESERVE = 6;
+
+/**
+ * The floor between two departures, whatever the window says.
+ *
+ * AniList runs a burst limiter on top of the per-minute one, so the shape of the
+ * traffic matters as much as its volume. 300ms caps a burst at roughly three
+ * requests in a second, which no genuine interaction in this app needs to beat.
+ */
+const MIN_GAP_MS = 300;
+
+/** Headroom kept against AniList's own reported remaining. See rule 3. */
+const SERVER_MARGIN = 2;
+
+/** No single breaker wait is longer than the window it is waiting for. */
+const MAX_BREAKER_MS = 65_000;
+
+/**
+ * Departures actually on the wire, as timestamps.
+ *
+ * Pruned to the window on every admission check rather than by a timer — a
+ * module-level interval that runs forever in a backgrounded app is exactly the
+ * kind of thing this codebase already avoids elsewhere.
  */
 const sentAt: number[] = [];
 
-function budgetDelay(): number {
-  const now = Date.now();
-  // Drop everything that has aged out of the window.
-  while (sentAt.length > 0 && now - sentAt[0] >= BUDGET_WINDOW_MS) sentAt.shift();
-  if (sentAt.length < BUDGET_MAX) return 0;
-  // The window frees a slot when the OLDEST entry ages out.
-  return Math.max(0, sentAt[0] + BUDGET_WINDOW_MS - now);
+/** When the last request left, for the pacing floor. */
+let lastSentAt = 0;
+
+/** AniList's last word on its own allowance. Null until a response says. */
+let serverRemaining: number | null = null;
+
+/** Ms epoch at which AniList says that number refills. */
+let serverResetAt = 0;
+
+/** Requests sent since that sample, because the header is a snapshot. */
+let spentSinceSample = 0;
+
+/** Ms epoch before which nothing may leave at all — the 429 circuit breaker. */
+let blockedUntil = 0;
+
+function prune(now: number): void {
+  while (sentAt.length > 0 && now - sentAt[0] >= WINDOW_MS) sentAt.shift();
+}
+
+/** Slots this app's own window still allows, ignoring AniList's report. */
+function windowSlots(now: number): number {
+  prune(now);
+  return Math.max(0, APP_CEILING - sentAt.length);
 }
 
 /**
- * Serialise admission so two requests arriving in the same tick cannot both
- * read a full window and both proceed. A promise chain rather than a mutex: the
- * queue is short (bounded by the budget) and always empty in steady state.
+ * How long until `need` slots are free in our own window.
+ *
+ * Entries age out oldest-first, so the `short`th oldest leaving is what frees
+ * the last one needed. The 25ms margin is so the retry is unambiguously outside
+ * the window rather than landing on its edge.
  */
-let admission: Promise<void> = Promise.resolve();
+function slotWait(need: number, now: number): number {
+  prune(now);
+  const free = APP_CEILING - sentAt.length;
+  if (free >= need) return 0;
+  const short = need - free;
+  const idx = Math.min(short - 1, sentAt.length - 1);
+  if (idx < 0) return 0;
+  return Math.max(0, sentAt[idx] + WINDOW_MS - now + 25);
+}
 
-function admit(): Promise<void> {
-  const turn = admission.then(async () => {
-    const wait = budgetDelay();
-    if (wait > 0) {
-      await new Promise((r) => setTimeout(r, wait));
-    }
-    // Re-checked AFTER the wait: another caller may have taken the slot we
-    // waited for, and admission is the one place a race costs real money.
-    const again = budgetDelay();
-    if (again > 0) {
-      await new Promise((r) => setTimeout(r, again));
-    }
-    sentAt.push(Date.now());
+/**
+ * Slots AniList says are left, net of what we have spent since it told us.
+ *
+ * Null when there is no usable sample — before the first response, or once the
+ * reset time it came with has passed and the number is stale.
+ */
+function serverSlots(now: number): number | null {
+  if (serverRemaining == null || now >= serverResetAt) return null;
+  return Math.max(0, serverRemaining - spentSinceSample - SERVER_MARGIN);
+}
+
+function breakerWait(now: number): number {
+  return now < blockedUntil ? blockedUntil - now : 0;
+}
+
+/**
+ * How long a request of this priority must wait before it may leave.
+ *
+ * A pure function of the clock and the ledger, which is what makes the pump
+ * below simple: ask, sleep for the answer, ask again. Re-asking matters because
+ * a 429 can land while a request is sleeping out a window.
+ */
+function delayFor(priority: RequestPriority, now: number): number {
+  const gate = breakerWait(now);
+  if (gate > 0) return gate;
+
+  // The reserve is a floor on the slots that must remain, and only BACKGROUND
+  // traffic sees it — see rule 5 in the header for why prefetch is exempt.
+  const need = priority === 'background' ? INTERACTIVE_RESERVE + 1 : 1;
+
+  const gap = Math.max(0, lastSentAt + MIN_GAP_MS - now);
+  const local = slotWait(need, now);
+
+  const server = serverSlots(now);
+  const remote = server != null && server < need ? Math.max(0, serverResetAt - now) : 0;
+
+  return Math.max(gap, local, remote);
+}
+
+// ---------------------------------------------------------------------------
+// The queue
+// ---------------------------------------------------------------------------
+
+interface Waiter {
+  rank: number;
+  priority: RequestPriority;
+  seq: number;
+  resolve: () => void;
+  reject: (e: unknown) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+/**
+ * Waiting requests, drained by one pump.
+ *
+ * A list rather than one promise chain per caller, because a chain is FIFO by
+ * construction and FIFO is exactly the policy that put a tapped poster behind
+ * seven prefetched schedule days. Sorting at pick time (rather than inserting in
+ * order) is fine: the queue is bounded by the window and always short.
+ */
+const waiters: Waiter[] = [];
+let nextSeq = 0;
+let pumping = false;
+
+/**
+ * Interrupt the pump's current sleep.
+ *
+ * Without this a background request waiting out a nearly-full window would sit
+ * there for up to a minute even after an interactive one arrived, because the
+ * loop would only re-sort when its sleep ended. Waking it costs one comparison.
+ */
+let wakePump: (() => void) | null = null;
+
+function pause(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      wakePump = null;
+      resolve();
+    }, ms);
+    wakePump = () => {
+      clearTimeout(timer);
+      wakePump = null;
+      resolve();
+    };
   });
-  // The chain must survive a rejection or every later caller inherits it.
-  admission = turn.catch(() => {});
-  return turn;
+}
+
+/** Record that a request is leaving. Called only after it is actually admitted. */
+function noteDeparture(): void {
+  const now = Date.now();
+  lastSentAt = now;
+  prune(now);
+  sentAt.push(now);
+  spentSinceSample++;
+}
+
+function pump(): void {
+  if (pumping) return;
+  pumping = true;
+  void (async () => {
+    try {
+      while (waiters.length > 0) {
+        waiters.sort((a, b) => a.rank - b.rank || a.seq - b.seq);
+        const next = waiters[0];
+        const wait = delayFor(next.priority, Date.now());
+        if (wait > 0) {
+          await pause(wait);
+          continue;
+        }
+        waiters.shift();
+        if (next.signal && next.onAbort) {
+          next.signal.removeEventListener('abort', next.onAbort);
+        }
+        noteDeparture();
+        next.resolve();
+      }
+    } finally {
+      pumping = false;
+      // A waiter can arrive between the empty check and `pumping = false`.
+      if (waiters.length > 0) pump();
+    }
+  })();
+}
+
+function abortError(): Error {
+  return Object.assign(new Error('aborted'), { name: 'AbortError' });
+}
+
+/**
+ * Join the queue and resolve when this request may leave.
+ *
+ * The caller's signal is honoured WHILE QUEUED. A screen that unmounts is not
+ * just cancelling its own fetch — it is giving up its place, and holding a slot
+ * for work nobody wants is how a queue becomes a leak.
+ */
+function admit(priority: RequestPriority, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+
+  return new Promise<void>((resolve, reject) => {
+    const waiter: Waiter = {
+      rank: RANK[priority],
+      priority,
+      seq: nextSeq++,
+      resolve,
+      reject,
+      signal,
+    };
+
+    if (signal) {
+      waiter.onAbort = () => {
+        const i = waiters.indexOf(waiter);
+        if (i >= 0) waiters.splice(i, 1);
+        reject(abortError());
+        wakePump?.();
+      };
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+    }
+
+    waiters.push(waiter);
+    // If the pump is asleep, this may be a better request than the one it is
+    // sleeping for.
+    wakePump?.();
+    pump();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -215,15 +498,66 @@ function timedOut(): GqlError {
   return e;
 }
 
-/** How long AniList asked us to wait, in ms. Both headers, both forms. */
+/** One numeric header, or null. Guards `Number(null) === 0`. */
+function headerNumber(res: Response, name: string): number | null {
+  const raw = res.headers.get(name);
+  if (raw == null || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * How long AniList asked us to wait, in ms.
+ *
+ * Three headers, in order of directness: `Retry-After` is the instruction,
+ * `X-RateLimit-Reset` is the absolute moment the window refills, and
+ * `X-RateLimit-ResetAfter` is the relative form some edges send instead. All are
+ * clamped to one window, because a wait longer than that is not a wait this app
+ * can usefully take.
+ */
 function retryAfterOf(res: Response): number {
+  const clamp = (ms: number) => Math.max(0, Math.min(ms, MAX_BREAKER_MS));
+
   const raw = res.headers.get('retry-after') ?? res.headers.get('x-ratelimit-reset-after');
-  if (!raw) return 0;
-  // AniList sends seconds as a float; some edges send an HTTP date.
-  const secs = Number(raw);
-  if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 60_000);
-  const when = Date.parse(raw);
-  return Number.isFinite(when) ? Math.max(0, Math.min(when - Date.now(), 60_000)) : 0;
+  if (raw) {
+    // AniList sends seconds as a float; some edges send an HTTP date.
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs > 0) return clamp(secs * 1000);
+    const when = Date.parse(raw);
+    if (Number.isFinite(when)) return clamp(when - Date.now());
+  }
+
+  const reset = headerNumber(res, 'x-ratelimit-reset');
+  if (reset != null && reset > 0) return clamp(reset * 1000 - Date.now());
+  return 0;
+}
+
+/**
+ * Learn AniList's position from a response, and trip the breaker if refused.
+ *
+ * This is rule 3 and rule 4 in one place. Every response is an opportunity to
+ * find out how close the limit is, so asking is free; and a 429 is information
+ * about EVERY request, not just this one, so it closes the gate for all of them.
+ */
+function observe(res: Response): void {
+  const now = Date.now();
+  const remaining = headerNumber(res, 'x-ratelimit-remaining');
+
+  if (res.status === 429) {
+    const wait = retryAfterOf(res) || 2_000;
+    blockedUntil = Math.max(blockedUntil, now + wait);
+    serverRemaining = 0;
+    serverResetAt = blockedUntil;
+    spentSinceSample = 0;
+    return;
+  }
+
+  if (remaining != null) {
+    serverRemaining = remaining;
+    spentSinceSample = 0;
+    const reset = headerNumber(res, 'x-ratelimit-reset');
+    serverResetAt = reset != null && reset > 0 ? reset * 1000 : now + WINDOW_MS;
+  }
 }
 
 /**
@@ -246,8 +580,23 @@ export function isAuthError(e: unknown): boolean {
 interface GqlOptions {
   variables?: Record<string, unknown>;
   signal?: AbortSignal;
-  /** Caller-driven cancellation is not retried, however it fails. */
+  /**
+   * A short name for the caller, used in the error message and by nothing else.
+   *
+   * It exists because "AniList did not answer in time" from an anonymous
+   * prefetch is a sentence with no owner, and the first question anyone asks is
+   * which screen it came from.
+   */
   label?: string;
+  /**
+   * How much this request matters. See `RequestPriority`.
+   *
+   * Defaults to `interactive`, so a call site that says nothing is treated as
+   * something a person is waiting on. That default is deliberate: under-prioritising
+   * a screen is a bug the user sees, and over-prioritising nothing but prefetch
+   * code is a bug nobody does.
+   */
+  priority?: RequestPriority;
   /**
    * Bearer token. Absent for reads, which AniList serves from its public API.
    *
@@ -270,13 +619,13 @@ interface GqlOptions {
  * normalisers downstream already treat a missing key as `[]`.
  */
 async function attempt<T>(query: string, options: GqlOptions): Promise<T> {
-  // FAIL FAST WHILE OFFLINE. This is checked BEFORE the budget: waiting for a
-  // slot on an allowance that cannot be spent is a spinner with no possible
-  // outcome, and on a phone the wait can be tens of seconds. The tagged error
-  // is what tells React Query and the screens not to retry.
+  // FAIL FAST WHILE OFFLINE. This is checked BEFORE the gate: waiting for a slot
+  // on an allowance that cannot be spent is a spinner with no possible outcome,
+  // and on a phone the wait can be tens of seconds. The tagged error is what
+  // tells React Query and the screens not to retry.
   if (isOffline()) throw offlineError();
 
-  await admit();
+  await admit(options.priority ?? 'interactive', options.signal);
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
@@ -297,6 +646,10 @@ async function attempt<T>(query: string, options: GqlOptions): Promise<T> {
       body: JSON.stringify({ query, variables: options.variables ?? {} }),
       signal: ctrl.signal,
     });
+
+    // Before the status is interpreted: a 429's headers are the only thing that
+    // says how long the whole app has to hold still.
+    observe(res);
 
     if (res.status === 429) {
       throw rateLimited(retryAfterOf(res) || 2000);
@@ -347,47 +700,53 @@ function isRetryable(e: unknown): boolean {
 
 const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    if (signal?.aborted) return reject(abortError());
     const t = setTimeout(() => {
       signal?.removeEventListener('abort', onTheAbort);
       resolve();
     }, ms);
     function onTheAbort() {
       clearTimeout(t);
-      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      reject(abortError());
     }
     signal?.addEventListener('abort', onTheAbort, { once: true });
   });
 
 /**
- * One AniList document. De-duplicated, budgeted, timed, retried.
+ * One AniList document. De-duplicated, gated, timed, retried.
  *
  * @example
  * const data = await gql<{ Page: { media: MediaItem[] } }>(QUERY, { variables: { id } });
  */
 export async function gql<T>(
   query: string,
-  { variables, signal, token }: GqlOptions = {}
+  { variables, signal, token, label, priority = 'interactive' }: GqlOptions = {}
 ): Promise<T> {
   const key = keyFor(query, variables, token);
   const pending = inflight.get(key);
   if (pending) return pending as Promise<T>;
 
   const run = (async () => {
+    const max = ATTEMPTS[priority];
     let lastError: unknown;
-    for (let attempt_ = 1; attempt_ <= MAX_ATTEMPTS; attempt_++) {
+
+    for (let attempt_ = 1; attempt_ <= max; attempt_++) {
       try {
-        return await attempt<T>(query, { variables, signal, token });
+        return await attempt<T>(query, { variables, signal, token, label, priority });
       } catch (e) {
         lastError = e;
-        if (attempt_ === MAX_ATTEMPTS || !isRetryable(e)) throw e;
+        if (attempt_ === max || !isRetryable(e)) throw e;
         // The radio can disappear between attempts. Do not spend a backoff
         // sleeping on a connection that is already known to be gone.
         if (isOffline()) throw offlineError();
-        // A rate limit is AniList's own instruction, so it wins over our backoff
-        // schedule — going early on a 429 is how a limit turns into a ban.
-        const wait = (e as GqlError).retryAfterMs ?? RETRY_BASE_MS * 2 ** (attempt_ - 1);
-        await sleep(wait, signal);
+
+        // A rate limit is NOT slept out here. The gate already knows about the
+        // breaker and will hold this request (and every other one) until it
+        // expires, so sleeping here too would make a 429 cost twice what
+        // AniList asked for — which is how a limit turns into a ban.
+        if ((e as GqlError).retryAfterMs != null) continue;
+
+        await sleep(RETRY_BASE_MS * 2 ** (attempt_ - 1), signal);
       }
     }
     throw lastError;
@@ -401,11 +760,55 @@ export async function gql<T>(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+/** A snapshot of the gate, for the developer panel in Settings. */
+export interface RateLimitStatus {
+  /** Requests this client may still admit in the current minute, interactively. */
+  remaining: number;
+  /** The app's own ceiling, deliberately under AniList's published one. */
+  ceiling: number;
+  windowMs: number;
+  /** What AniList last said was left, or null if it has not said. */
+  serverRemaining: number | null;
+  /** Non-zero while the 429 breaker is holding everything. */
+  blockedForMs: number;
+  /** Requests currently waiting for a slot. */
+  queued: number;
+  /** Slots background warming may not touch. */
+  reserve: number;
+}
+
 /**
- * How much of the minute's allowance is left. Read by the debug panel only.
+ * The gate's current position.
+ *
+ * Read by Settings → Storage & Data only. It reports the LOCAL window and, when
+ * there is one, AniList's own count beside it — the pair is the useful thing,
+ * because a large gap between them is the only evidence a person has that the
+ * pacing or the reserve is doing its job.
+ */
+export function rateLimitStatus(): RateLimitStatus {
+  const now = Date.now();
+  return {
+    remaining: windowSlots(now),
+    ceiling: APP_CEILING,
+    windowMs: WINDOW_MS,
+    serverRemaining:
+      serverSlots(now) == null ? null : Math.max(0, (serverRemaining ?? 0) - spentSinceSample),
+    blockedForMs: breakerWait(now),
+    queued: waiters.length,
+    reserve: INTERACTIVE_RESERVE,
+  };
+}
+
+/**
+ * How much of the minute's allowance is left, at interactive priority.
+ *
+ * Kept as a number as well as the snapshot above because two check scripts read
+ * it, and because "how many are left" is the question someone actually asks.
  */
 export function budgetRemaining(): number {
-  const now = Date.now();
-  while (sentAt.length > 0 && now - sentAt[0] >= BUDGET_WINDOW_MS) sentAt.shift();
-  return Math.max(0, BUDGET_MAX - sentAt.length);
+  return windowSlots(Date.now());
 }

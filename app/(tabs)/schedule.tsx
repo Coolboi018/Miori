@@ -95,30 +95,6 @@ const WEEK_DAYS = 7;
  */
 const TICK_MS = 30_000;
 
-/**
- * HOW FAR AHEAD THE BACKGROUND WARM REACHES, as a day index from today.
- *
- * The trickle below used to warm all seven days on the first visit to this tab,
- * and a day is NOT one request — `loadAiringDay` walks AniList's 50-per-page
- * until `hasNextPage` is false, so a busy Saturday is three or four. Seven days
- * is therefore up to a dozen round trips, spent on days the user has not asked
- * to see, in the same window that home, explore and the first search all need to
- * be admitted through.
- *
- * Two days ahead is the smallest horizon that still keeps the tab honest: the
- * user sees today plus the two below it without waiting, and everything past
- * them is asked for the moment it comes near — one ahead of the scroll, or on a
- * rail tap, or by switching to day view (all three triggers already existed and
- * all three still fire). A day that arrives ~300ms after it scrolls into view is
- * a day the user never notices was missing.
- *
- * "Near" rather than "the whole week" is also what a schedule page is FOR: a
- * viewer plans around the next couple of days, and the week is there to be
- * scrolled when they want it. Spending the budget up front to make scrolling
- * cheaper is the trade this screen had backwards.
- */
-const WARM_AHEAD_DAYS = 2;
-
 type ScheduleMode = 'week' | 'day';
 
 const MODE_ITEMS: PillItem<ScheduleMode>[] = [
@@ -209,21 +185,21 @@ export default function ScheduleScreen() {
   const selected = picked != null && weekDays.includes(picked) ? picked : today;
 
   /**
-   * WHICH DAYS WE HAVE ASKED ANILIST ABOUT. See the note on `useAiringWindow` for
-   * the whole reason this exists; the short version is that seven days of
-   * airings is one to four requests EACH, the tab mounts at boot because of
-   * `lazy: false`, and those requests were eating the transport's entire
-   * 24-per-minute budget before the user had tapped anything.
+   * WHICH DAYS WE HAVE ASKED ANILIST ABOUT — AND THE TAB STARTS WITH NONE.
    *
-   * Today is always in the set, because today is what the tab is for and
-   * `startWarmup` has usually already paid for it. Everything else joins the set
-   * when the user goes near it.
+   * A day of airings is one to four requests, and this tab mounts at boot
+   * because of `lazy: false`, so anything asked for on mount is spent on a screen
+   * nobody has opened. The set therefore starts EMPTY: today joins it only once
+   * the tab is focused, and every other day joins it when the user goes near it
+   * (one ahead of the scroll, the day under a rail tap, or the day day-view
+   * selects). Opening Schedule costs one day's requests. Never opening it costs
+   * nothing at all.
    *
    * `Set` rather than a "how many days" prefix because day view can legitimately
    * want a single day in the middle of the week: a prefix would ask for
    * everything before it.
    */
-  const [asked, setAsked] = useState<Set<number>>(() => new Set([today]));
+  const [asked, setAsked] = useState<Set<number>>(() => new Set());
   const askFor = useCallback((...starts: number[]) => {
     setAsked((prev) => {
       let next = prev;
@@ -239,19 +215,20 @@ export default function ScheduleScreen() {
   }, []);
 
   /**
-   * MIDNIGHT RESETS THE SET.
+   * MIDNIGHT EMPTIES THE SET.
    *
    * `today` is derived from the clock, so when it rolls the whole window shifts
    * and yesterday's day-starts are no longer days this screen can ask about.
-   * Without this the set would keep seven dead keys and the new week would start
-   * with nothing asked — the one case where laziness would actually cost the
-   * user a blank screen.
+   * Without this the set would keep seven dead keys while the new week asked for
+   * nothing — the one case where laziness would actually cost the user a blank
+   * screen. The focus effect below then re-asks for the new today, because it
+   * depends on `today` too.
    *
-   * The identity check keeps this a no-op on mount, so the screen does not pay
-   * an extra render for a set it already built correctly.
+   * The identity check keeps this a no-op on mount, and on every tick that does
+   * not cross midnight, so the screen pays no extra render for it.
    */
   useEffect(() => {
-    setAsked((prev) => (prev.size === 1 && prev.has(today) ? prev : new Set([today])));
+    setAsked((prev) => (prev.size === 0 ? prev : new Set()));
   }, [today]);
 
   const { byDay, retry, reloadDay } = useAiringWindow(weekDays, asked);
@@ -313,7 +290,7 @@ export default function ScheduleScreen() {
     .every((d) => byDay[d]?.status === 'ready');
   const allReady = allAskedReady && visibleDays.every((d) => asked.has(d));
   const anyReady = visibleDays.some((d) => byDay[d]?.status === 'ready');
-  /** In flight right now — the trickle's "one at a time" test. */
+  /** Anything in view that is still on the wire. */
   const anyLoading = visibleDays.some((d) => byDay[d]?.status === 'loading');
   const anyError = visibleDays.some((d) => byDay[d]?.status === 'error');
   const firstError =
@@ -356,59 +333,24 @@ export default function ScheduleScreen() {
     askFor(...[weekDays[i], weekDays[i + 1]].filter((d): d is number => d != null));
   }, [scrolledDay, weekDays, askFor]);
 
-  useEffect(() => {
-    askFor(selected);
-  }, [selected, askFor]);
-
   /**
-   * THE TRICKLE: the rest of the week, one day at a time, in the background.
+   * NOTHING IS FETCHED UNTIL THIS TAB IS OPENED.
    *
-   * Deferring to the scroll alone was too austere. It saved the whole budget,
-   * but it also meant that scrolling to Wednesday showed a "Loading…" note for
-   * however long that day's round trip took — which is a worse thing to hand
-   * someone than spending a little of the budget.
+   * This replaced two automatic fetches: today's day at mount (the tab is
+   * mounted from boot) and the background trickle that warmed the next two days
+   * behind it. Both spent the app's allowance on a screen
+   * the user had not asked for, and neither was visible — the tab looked
+   * identical whether the request had fired or not, which is how a screen ends up
+   * spending a quarter of the app's minute without anyone noticing.
    *
-   * So the week is warmed, but on three terms:
-   *
-   *   1. ONE AT A TIME. The next day is only asked for once the previous one has
-   *      settled. That is what "not at once" means here, and it matters most on
-   *      the day the budget is nearly full: a burst of seven would be admitted
-   *      at one per 2.5 seconds and the LAST day would arrive two minutes after
-   *      the first, which is worse than not having asked at all. Sequential means
-   *      the week completes in the time seven round trips actually take.
-   *   2. ONLY WHILE THE TAB IS VISIBLE. This is the term that makes the whole
-   *      thing free. The tab is mounted from boot (`lazy: false`) but not focused,
-   *      so without this the trickle would spend the first minute's budget on a
-   *      screen nobody is looking at — which is the original bug. A user who
-   *      never opens Schedule never pays for the days after today.
-   *   3. IT NEVER WAITS ON THE USER. Nothing here depends on scrolling, tapping
-   *      or switching mode. The scroll and rail triggers below are still there
-   *      and still useful — they ask sooner when the user has already told us
-   *      what they want — but the week finishes warming either way.
-   *
-   * There is no delay timer in here on purpose. One day per round trip is already
-   * the spacing we want; adding a sleep would just make the tab feel slower than
-   * the network actually is.
-   *
-   * AND IT STOPS AT `WARM_AHEAD_DAYS` (term 4, added 14 Nov): today plus two.
-   * Warming the whole week made the first visit to this tab the single largest
-   * spend in the app — seven day-walks, each one to four requests — to make
-   * scrolling cheaper for someone who may never scroll. Past the horizon a day
-   * joins the set when the user goes near it, which every trigger below already
-   * does: `onScroll` asks for the day under the viewport AND its tomorrow, a
-   * rail tap asks before it scrolls, and day view asks for its one day.
+   * What is left is demand, and only demand: this asks for the day in view once
+   * the tab is focused, and each trigger below asks for its own day when the user
+   * goes near it. There is no timer, no interval and no warm-up here.
    */
   useEffect(() => {
     if (!isFocusedNow) return;
-    // DAY VIEW HAS ONE DAY. Warming six more behind a screen that cannot show
-    // them is pure waste; the rail asks for whichever day it lands on.
-    if (mode !== 'week') return;
-    if (anyLoading) return;
-    if (asked.size >= WEEK_DAYS) return;
-    const nextIndex = weekDays.findIndex((d) => !asked.has(d));
-    if (nextIndex < 0 || nextIndex > WARM_AHEAD_DAYS) return;
-    askFor(weekDays[nextIndex]);
-  }, [isFocusedNow, mode, anyLoading, asked, weekDays, askFor]);
+    askFor(mode === 'day' ? selected : today);
+  }, [isFocusedNow, mode, selected, today, askFor]);
 
   // ---- rows ---------------------------------------------------------------
 
@@ -660,7 +602,7 @@ export default function ScheduleScreen() {
         : 'Loading…') + `  ·  ${offsetLabel}`;
 
   /** Dimmed, never hidden, while days are still arriving under a full list. */
-  const refreshing = rows.length > 0 && visibleDays.some((d) => byDay[d]?.status === 'loading');
+  const refreshing = rows.length > 0 && anyLoading;
 
   // ---- render -------------------------------------------------------------
 

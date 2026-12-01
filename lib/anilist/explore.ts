@@ -28,7 +28,7 @@
 // every request in the app.
 
 import type { MediaFormat, MediaItem, MediaStatus } from '../anilist';
-import { gql } from '../net/gql';
+import { gql, type RequestPriority } from '../net/gql';
 
 /** Exactly `MediaItem`. Every section and the grid share it. */
 const FIELDS = `
@@ -93,8 +93,10 @@ const EXPLORE_QUERY = `query {
   }
 }`;
 
-export async function fetchExploreSections(): Promise<ExploreSections> {
-  const d = await gql<Record<string, any>>(EXPLORE_QUERY);
+export async function fetchExploreSections(
+  opts: { priority?: RequestPriority } = {}
+): Promise<ExploreSections> {
+  const d = await gql<Record<string, any>>(EXPLORE_QUERY, { priority: opts.priority });
   // A partial failure degrades to empty sections rather than a blank screen:
   // AniList answers with `data` for whatever resolved alongside any errors.
   return {
@@ -250,9 +252,12 @@ function interleave(pages: MediaItem[][], limit: number): MediaItem[] {
 export async function fetchBrowse(
   f: ExploreFilters,
   page = 1,
-  perPage = 12
+  perPage = 12,
+  opts: { priority?: RequestPriority } = {}
 ): Promise<BrowseResult> {
-  const d = await gql<Record<string, any>>(browseQuery(f, page, perPage));
+  const d = await gql<Record<string, any>>(browseQuery(f, page, perPage), {
+    priority: opts.priority,
+  });
   const pages = Object.keys(d)
     .sort()
     .map((k) => (d[k]?.media ?? []) as MediaItem[]);

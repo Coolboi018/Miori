@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, StyleSheet, View } from 'react-native';
+import { AppState, Platform, StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent, type WebViewRef, type WebViewErrorEvent, type WebViewHttpErrorEvent } from 'react-native-webview';
 import {
   getDiscordToken,
@@ -37,6 +37,16 @@ import {
 
 const UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+
+// What IDENTIFY declares this client to be.
+//
+// The old payload claimed the official web client — `browser: 'Chrome'`, a
+// `browser_user_agent`, `browser_version: '126.0'`, `client_build_number:
+// 361372`, `release_channel: 'stable'` — while the connection was a WebView on
+// a phone. Those keys also lacked the `$` prefix Discord actually reads, so
+// most of the disguise was ignored anyway. It now says exactly what it is,
+// the same shape ShonenX sends: an Android/iOS client called Miori.
+const OS_NAME = Platform.OS === 'ios' ? 'iOS' : 'Android';
 
 const GW_HTML = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:transparent"><script>
 var ws=null,token=null,activity=null,seq=null,sessionId=null,attemptResume=false,connectTimer=null,hbTimer=null,retryTimer=null,retryCount=0,manual=false,ready=false,refreshTimer=null,lastRx=0,hbInterval=30000,gen=0;
@@ -178,7 +188,14 @@ function spawn(myGen){
         }else{
           // Discord 4009s a re-identify that lands too soon after a dirty close.
           // Identify is already delayed by schedule()'s backoff; identify now.
-          ws.send(JSON.stringify({op:2,d:{token:token,capabilities:30717,properties:{os:'Android',browser:'Chrome',device:'',system_locale:'en-US',browser_user_agent:'${UA}',browser_version:'126.0',os_version:'14',referrer:'',referring_domain:'',referrer_current:'',referring_domain_current:'',release_channel:'stable',client_build_number:361372,client_event_source:null},presence:payload(activity),compress:false,client_state:{guild_versions:{}}}}));
+          // Say what this actually is: an Android/iOS client called Miori. No
+          // fake Chrome UA, no hardcoded build number, no client_state.
+          ws.send(JSON.stringify({op:2,d:{
+            token:token,
+            properties:{'$os':'${OS_NAME}','$browser':'Miori','$device':'Miori Client'},
+            presence:payload(activity),
+            compress:false
+          }}));
           lastOp3Sent=Date.now();
           post({kind:'phase',phase:'identified'});
         }

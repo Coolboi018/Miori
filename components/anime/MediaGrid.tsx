@@ -23,6 +23,7 @@ import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { PosterCard } from './PosterCard';
 import { MediaBannerCard } from './MediaBannerCard';
+import { useDesktop } from '@/lib/ui/desktop';
 import type { MediaItem } from '@/lib/anilist';
 import type { TileStyleKey } from '@/lib/settings/store';
 
@@ -31,6 +32,33 @@ export const GRID_GAP = spacing.md;
 /** The width a tile gets at `columns` across the real window. */
 export function gridTileWidth(screenW: number, columns: number, gap: number = GRID_GAP): number {
   return Math.floor((screenW - layout.gutter * 2 - gap * (columns - 1)) / columns);
+}
+
+/**
+ * How many columns a desktop window should show.
+ *
+ * The phone rule (`3 columns, or 2 if a tile would fall under 92dp`) maxes out
+ * at three, so a 1400px window would draw three ~450px posters — a phone grid
+ * zoomed in, not a browse page. This targets a comfortable ~170px tile instead,
+ * clamped so a 900px window still gets a usable grid and a 4K monitor does not
+ * turn into a contact sheet.
+ */
+export function desktopGridColumns(screenW: number, target = 172, gap: number = GRID_GAP): number {
+  const usable = screenW - layout.gutter * 2 + gap;
+  return Math.max(3, Math.min(8, Math.floor(usable / (target + gap))));
+}
+
+/**
+ * Columns for a BANNER grid on a desktop window.
+ *
+ * The phone grid is two up, which on a monitor gives two 780px banners — key art
+ * stretched to roughly twice its useful width, and a grid that reads as a phone
+ * layout with the margins removed. Four fits the 16:9 shape at a sane ~390px and
+ * still leaves three columns on a half-width window.
+ */
+export function desktopBannerColumns(screenW: number, target = 380, gap: number = GRID_GAP): number {
+  const usable = screenW - layout.gutter * 2 + gap;
+  return Math.max(3, Math.min(4, Math.floor(usable / (target + gap))));
 }
 
 export const MediaGrid = memo(function MediaGrid({
@@ -86,9 +114,13 @@ export const MediaBannerGrid = memo(function MediaBannerGrid({
   gap?: number;
   screenW: number;
 }) {
+  const { isDesktop } = useDesktop();
+  // Two 600px banners on a monitor is a stretched phone grid; see
+  // `desktopBannerColumns` for where the desktop count comes from.
+  const cols = isDesktop ? Math.max(columns, desktopBannerColumns(screenW)) : columns;
   const width = useMemo(
-    () => Math.floor((screenW - layout.gutter * 2 - gap * (columns - 1)) / columns),
-    [screenW, columns, gap]
+    () => Math.floor((screenW - layout.gutter * 2 - gap * (cols - 1)) / cols),
+    [screenW, cols, gap]
   );
   return (
     <View style={[styles.grid, { gap }]}>

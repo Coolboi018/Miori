@@ -152,12 +152,103 @@ const POLL_MS = 40;
  * number chip, and 340ms keeps a five-page walk inside three requests a second
  * while never making a user wait on a single request they would not have made
  * anyway.
+ *
+ * WHAT CHANGED IN THIS PASS. A 429 no longer costs only one screen's artwork.
+ * Kitsu's limit is per IP, so the old per-title cooldown cooled down the title
+ * that earned the refusal while every other title carried on spending — one
+ * refusal becoming a minute of them, which is the same mistake AniList's
+ * transport had. A 429 now closes a GLOBAL breaker (see `noteRefusal`), which
+ * makes this gap do more work than it did: it is the thing that keeps the
+ * breaker from being tripped in the first place.
  */
 const MIN_GAP_MS = 340;
 
 /** Serialises every fetch in this module through one gate. */
 let chain: Promise<unknown> = Promise.resolve();
 let lastAt = 0;
+
+/**
+ * How long one Kitsu request may take before it is abandoned.
+ *
+ * React Native's `fetch` has no default timeout, and the gate below is a PROMISE
+ * CHAIN — so one request that never settles holds every later request behind it
+ * for the life of the app, which is a whole screen's artwork permanently missing
+ * rather than briefly late. `lib/net/gql.ts` has the same deadline for the same
+ * reason. Eight seconds is generous for a JSON page of twenty episodes.
+ */
+const REQUEST_TIMEOUT_MS = 8_000;
+
+/**
+ * The whole-IP circuit breaker, in ms epoch. Nothing leaves while it is ahead.
+ *
+ * Set by a 429 (and by Kitsu's own reported allowance running out). It is
+ * MODULE-WIDE rather than per title on purpose: the limit is per IP, so a
+ * refusal earned by one title is information about every other title too.
+ */
+let blockedUntil = 0;
+
+/** No breaker wait is longer than a full window. */
+const MAX_BREAKER_MS = 65_000;
+
+/**
+ * One request, with a deadline.
+ *
+ * Every call in this module goes through here AND through `gated`: the mapping
+ * request used to call `fetch` directly, which made the one request every title
+ * starts with the only one that ignored both the pacing and a standing breaker.
+ */
+async function timedFetch(url: string): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { headers: HEADERS, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Learn from a refusal — and from Kitsu's own reported allowance.
+ *
+ * The header half is deliberately opportunistic: `X-RateLimit-Remaining` is read
+ * only when it parses, and a `1` or `0` closes the gate until the reset the
+ * server names. No number is assumed; if Kitsu omits the headers, this does
+ * nothing and the pacing is the only bound — which is how the module worked
+ * before, so its absence cannot make things worse.
+ */
+function noteRefusal(res: Response): void {
+  const now = Date.now();
+
+  if (res.status === 429) {
+    const retryAfter = Number(res.headers.get('retry-after'));
+    const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
+    blockedUntil = Math.max(blockedUntil, now + Math.min(wait, MAX_BREAKER_MS));
+    return;
+  }
+
+  const remaining = Number(res.headers.get('x-ratelimit-remaining'));
+  if (!Number.isFinite(remaining) || remaining > 1) return;
+  const resetAt = parseReset(res.headers.get('x-ratelimit-reset'), now);
+  if (resetAt > now) {
+    blockedUntil = Math.max(blockedUntil, Math.min(resetAt, now + MAX_BREAKER_MS));
+  }
+}
+
+/**
+ * `X-RateLimit-Reset` as an epoch ms, accepting each form seen in the wild.
+ *
+ * Epoch seconds and epoch milliseconds are both common, and a relative
+ * "seconds from now" is the other. The magnitude tells them apart without
+ * guessing: a value above 1e11 cannot be seconds since 1970 for another
+ * thousand years, and one below 1e9 is not an epoch at all this decade.
+ */
+function parseReset(raw: string | null, now: number): number {
+  const n = Number(raw);
+  if (raw == null || !Number.isFinite(n) || n <= 0) return 0;
+  if (n > 1e11) return n;
+  if (n > 1e9) return n * 1000;
+  return now + n * 1000;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -172,7 +263,10 @@ function sleep(ms: number): Promise<void> {
  */
 function gated<T>(task: () => Promise<T>): Promise<T> {
   const run = chain.then(async () => {
-    const wait = MIN_GAP_MS - (Date.now() - lastAt);
+    const now = Date.now();
+    // The breaker outranks this task's own pacing: it exists because the limit
+    // is per IP, so waiting the 340ms and then firing anyway would defeat it.
+    const wait = Math.max(MIN_GAP_MS - (now - lastAt), blockedUntil - now);
     if (wait > 0) await sleep(wait);
     try {
       return await task();
@@ -206,6 +300,9 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
   // The next user action (page, search) re-fires naturally after that.
   const cool = cooldownUntil.get(anilistId) ?? 0;
   if (cool > Date.now()) return null;
+  // A standing breaker is not this title's fault, but it is this title's
+  // problem: queueing behind it would tie up a caller for up to a minute.
+  if (blockedUntil > Date.now()) return null;
 
   if (kitsuIds.has(anilistId)) return kitsuIds.get(anilistId) ?? null;
   // Someone else is already asking. Waiting rather than firing a second request:
@@ -222,7 +319,11 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
     'filter[externalId]': String(anilistId),
   });
   try {
-    const res = await fetch(`${KITSU}/mappings?${q}&include=item`, { headers: HEADERS });
+    // THROUGH THE GATE, like every other request in this module. It used to call
+    // `fetch` directly, which made the first request of every title the only one
+    // that ignored the pacing and any standing breaker.
+    const res = await gated(() => timedFetch(`${KITSU}/mappings?${q}&include=item`));
+    noteRefusal(res);
     if (res.status === 429) {
       // Rate-limited: cool down the title, do NOT record a permanent "no mapping"
       // (that would make the title unreachable for the whole session).
@@ -230,7 +331,12 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
       return null;
     }
     if (!res.ok) {
-      kitsuIds.set(anilistId, null);
+      // A 4xx is an ANSWER about this title — a 404 means Kitsu has no mapping
+      // for it — so it is cached and never asked again. A 5xx or any other
+      // failure is the server having a bad minute, and caching THAT as "this
+      // title has no Kitsu entry" would deny the title artwork for the rest of
+      // the session. Same rule as the network error below, for the same reason.
+      if (res.status >= 400 && res.status < 500) kitsuIds.set(anilistId, null);
       return null;
     }
     const json = (await res.json()) as {
@@ -306,6 +412,7 @@ async function fetchPage(
 ): Promise<void> {
   const cool = cooldownUntil.get(anilistId) ?? 0;
   if (cool > Date.now()) return;
+  if (blockedUntil > Date.now()) return;
 
   const q = new URLSearchParams({
     'page[limit]': String(PAGE_LIMIT),
@@ -333,12 +440,13 @@ async function fetchPage(
   try {
     let res: Response;
     try {
-      res = await gated(() =>
-        fetch(`${KITSU}/anime/${kitsuId}/episodes?${q}`, { headers: HEADERS })
-      );
+      res = await gated(() => timedFetch(`${KITSU}/anime/${kitsuId}/episodes?${q}`));
     } catch {
+      // A timeout lands here as well as a network error, and both leave the page
+      // unrecorded so it stays retryable.
       return;
     }
+    noteRefusal(res);
     if (res.status === 429) {
       cooldownUntil.set(anilistId, Date.now() + COOLDOWN_MS);
       return;
@@ -346,7 +454,16 @@ async function fetchPage(
     if (!res.ok) return;
     const json = (await res.json()) as { data?: Array<{ attributes?: Record<string, unknown> }> };
     const rows = json?.data ?? [];
-    if (!rows.length) return;
+    if (!rows.length) {
+      // A 200 with NO ROWS is a fact about the catalogue, not a failure: this
+      // page of this title has nothing. Recording it is what stops a long title
+      // — where Kitsu illustrated only the first stretch — from re-requesting
+      // the same empty page every time the pager comes back to it. A failed
+      // request deliberately does NOT record, so a dropped connection or a 429
+      // leaves the page retryable.
+      fetchedPages.get(anilistId)?.add(page);
+      return;
+    }
 
     // A NEW object per page, because this is the identity the screen's memo
     // compares against. Mutating in place would leave `mergeKitsuMeta` memoised on
@@ -400,6 +517,8 @@ export async function resolveKitsuEpisodes(
   if (!episodeNumbers.length) return;
   const cool = cooldownUntil.get(anilistId) ?? 0;
   if (cool > Date.now()) return;
+  // Nothing is queued while the breaker is up — see `noteRefusal`.
+  if (blockedUntil > Date.now()) return;
 
   const done = fetchedPages.get(anilistId) ?? new Set<number>();
   if (!fetchedPages.has(anilistId)) fetchedPages.set(anilistId, done);
@@ -496,8 +615,37 @@ function schedulePersist(): void {
         if (++dropped >= excess) break;
       }
     }
-    void AsyncStorage.setItem(STORE_KEY, JSON.stringify([...cache.entries()])).catch(() => {});
+    void AsyncStorage.setItem(STORE_KEY, serialiseBounded()).catch(() => {});
   }, 500);
+}
+
+/**
+ * A byte ceiling on what goes to disk.
+ *
+ * `CACHE_MAX` bounds how many TITLES are kept and says nothing about bytes: one
+ * long series with four pages of titles and synopses is a few hundred kilobytes
+ * on its own, and two hundred of those is tens of megabytes in a single
+ * AsyncStorage row — a slow launch for everyone, and on Android a SQLite write
+ * that can simply fail. Eviction follows the same least-recently-resolved order
+ * as the title cap, taken in quarter-sized bites so a pathological store costs a
+ * handful of passes rather than one per title.
+ */
+const MAX_PERSIST_BYTES = 2 * 1024 * 1024;
+
+function serialiseBounded(): string {
+  let payload = JSON.stringify([...cache.entries()]);
+  while (payload.length > MAX_PERSIST_BYTES && cache.size > 0) {
+    const drop = Math.max(1, Math.ceil(cache.size / 4));
+    let dropped = 0;
+    for (const key of cache.keys()) {
+      cache.delete(key);
+      kitsuIds.delete(key);
+      fetchedPages.delete(key);
+      if (++dropped >= drop) break;
+    }
+    payload = JSON.stringify([...cache.entries()]);
+  }
+  return payload;
 }
 
 /** Wipe the persisted episode metadata. The settings screen's cache reset uses this. */
@@ -543,9 +691,17 @@ export function mergeKitsuMeta(
     out.push({
       number: e.number,
       title: own || m.title || e.title,
-      poster: e.poster ?? m.poster ?? null,
-      synopsis: e.synopsis ?? m.synopsis ?? null,
-      duration: e.duration ?? (m.length ? m.length * 60 : null),
+      // `||` rather than `??`, and that is not a style choice. An extension that
+      // reports `poster: ''` or `synopsis: ''` means "I have nothing for this
+      // episode"; `??` treats the empty string as a real value and keeps it, so
+      // the row renders its number chip while Kitsu's thumbnail sits unused —
+      // the exact failure this module exists to fix. `EpisodeRow` tests for
+      // truthiness anyway, so there is no poster an empty string can improve.
+      poster: e.poster || m.poster || null,
+      synopsis: e.synopsis || m.synopsis || null,
+      // Same reasoning for a runtime of 0: it is a source that did not know, and
+      // Kitsu's is better than no countdown at all.
+      duration: e.duration && e.duration > 0 ? e.duration : m.length ? m.length * 60 : null,
     });
   }
   return out;

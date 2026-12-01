@@ -147,8 +147,31 @@ export function ListEntrySheet({
    */
   const [draft, setDraft] = useState<EntryDraft>(initial ?? BLANK);
 
+  /**
+   * HAS THE USER TOUCHED THE FORM YET?
+   *
+   * The seed below compares nothing — it re-applies `initial` whenever the prop's
+   * IDENTITY changes, and the host builds that object inline on every render. So
+   * any host re-render while the sheet is open reset the draft. The reachable case
+   * is not hypothetical: on a cold cache the sheet opens before the entry query
+   * has answered, that answer re-renders the host a moment later, and a status,
+   * progress or score the user had already picked went back to the old value with
+   * nothing on screen to say so.
+   *
+   * Once there is a real edit the draft is the authority until the sheet closes:
+   * a late response may fill in a form nobody has typed in, and may never
+   * overwrite one they have.
+   */
+  const touched = useRef(false);
+
   useEffect(() => {
-    if (visible) setDraft(initial ?? BLANK);
+    // Every close re-arms it — the next open is a new form either way.
+    if (!visible) {
+      touched.current = false;
+      return;
+    }
+    if (touched.current) return;
+    setDraft(initial ?? BLANK);
   }, [visible, initial]);
 
   /**
@@ -267,7 +290,10 @@ export function ListEntrySheet({
     transform: [{ translateY: (1 - progress.value) * 28 + dragY.value }],
   }));
 
-  const patch = useCallback((p: Partial<EntryDraft>) => setDraft((d) => ({ ...d, ...p })), []);
+  const patch = useCallback((p: Partial<EntryDraft>) => {
+    touched.current = true;
+    setDraft((d) => ({ ...d, ...p }));
+  }, []);
 
   /**
    * Progress is CAPPED at the episode count when there is one, and that cap is

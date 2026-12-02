@@ -50,6 +50,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openAnime } from '@/lib/nav/pushOnce';
+import { openIfWatchable } from '@/lib/media/open';
 import {
   ActivityIndicator,
   BackHandler,
@@ -286,9 +287,13 @@ export function SearchOmnibox({
 
   const openMedia = useCallback(
     (m: MediaItem) => {
-      dismiss();
-      // Guarded — see `lib/nav/pushOnce.ts`.
-      openAnime(m.id);
+      // A manga or light novel does not close the bar: the sentence is the reply
+      // and the user is still searching. See `lib/media/open.ts`.
+      openIfWatchable(m, () => {
+        dismiss();
+        // Guarded — see `lib/nav/pushOnce.ts`.
+        openAnime(m.id);
+      });
     },
     [dismiss]
   );

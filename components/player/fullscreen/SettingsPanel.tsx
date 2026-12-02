@@ -1006,7 +1006,7 @@ const styles = StyleSheet.create({
   body: {
     flex: 1,
   },
-  // THE SCROLL RULE, in PlayerSheet's proven two-layer shape: the body above
+  // THE SCROLL RULE, in the proven two-layer shape: the body above
   // (`flex: 1`, definite height) owns the space; the ScrollView is CONTENT-
   // SIZED (no flex basis) and only SHRINKS when its content overflows it.
   //

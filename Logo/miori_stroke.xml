@@ -82,6 +82,13 @@
         frame the intro ends at with no jump. 1800 ms per half is slow enough to
         read as breathing (a 1100 ms cycle read as a pulse), and 0.55 is a halo:
         the mark underneath is untouched, so nothing flickers.
+
+        THE MARK UNDERNEATH IS COMPLETE, AND STAYS COMPLETE (2 Dec). The fill no
+        longer recedes at the end (see `miori_fill.xml`), so this halo is the lit
+        edge of a fully filled logo for the whole wait — a rim, never the outline
+        of a logo that has been emptied. That was the fault: the fill sank, this
+        breathing stroke was all that was left, and the splash read as a wireframe
+        right after the arrival.
     -->
     <objectAnimator
         android:propertyName="strokeAlpha"

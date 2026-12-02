@@ -53,6 +53,44 @@ const DEFAULT_STALE_TIME_MS = 60_000;
 const DEFAULT_GC_TIME_MS = 30 * 60_000;
 
 /**
+ * HOW LONG A RESUME HAS TO WAIT BEFORE IT IS WORTH A REQUEST (2 Dec).
+ *
+ * `staleTime` alone is the wrong gate for a RING BACK, and the report that
+ * proved it was "I went to another app and came back, and it used six or eight
+ * requests". Sixty seconds is a fine window for "is this rail still right" on a
+ * screen you are looking at; it is the wrong window for an app you left to read
+ * a notification, because almost nothing is a minute old yet and the two sweeps
+ * below still both qualify it.
+ *
+ * So a resume is gated on the DATA's age, not on the query's staleness:
+ *
+ *   RESUME_MIN_AGE_MS      what the general sweep will touch. Two minutes, so a
+ *                          ring-back after a quick hop spends NOTHING, while a
+ *                          real absence still refreshes the rails.
+ *   RESUME_LIST_MIN_AGE_MS the user's own list, which is externally mutable and
+ *                          deliberately bypasses `staleTime`. Ninety seconds is
+ *                          short enough that a score edited on the AniList site
+ *                          lands on the next resume and long enough that
+ *                          app-hopping is not a per-hop burst.
+ *   RESUME_MIN_AWAY_MS     and below this, nothing runs at all — not even the
+ *                          list. Owned by the layout, which is the only place
+ *                          that knows how long the app was actually away.
+ *
+ * An ERRORED or EMPTY query is always eligible whatever its timestamps say:
+ * there is nothing to be "recent" about, and a resume is a reasonable moment to
+ * try again.
+ */
+const RESUME_MIN_AGE_MS = 2 * 60_000;
+const RESUME_LIST_MIN_AGE_MS = 90_000;
+export const RESUME_MIN_AWAY_MS = 45_000;
+
+/** Whether a query's data is old enough to be worth a resume refetch. */
+function isResumeWorthIt(state: { data?: unknown; status: string; dataUpdatedAt: number }): boolean {
+  if (state.status === 'error' || state.data === undefined) return true;
+  return Date.now() - state.dataUpdatedAt >= RESUME_MIN_AGE_MS;
+}
+
+/**
  * Cached entries older than this are dropped on restore rather than shown.
  *
  * Seven days. Long enough that opening the app on day three paints real content
@@ -78,7 +116,20 @@ export const queryClient = new QueryClient({
        */
       retry: (failureCount, error) => !isOfflineError(error) && failureCount < 1,
       refetchOnWindowFocus: false,
-      refetchOnReconnect: true,
+      /**
+       * A RECONNECT IS NOT A LICENSE TO REFETCH EVERYTHING (2 Dec).
+       *
+       * This was `true`, which React Query reads as "every active query, now,
+       * whatever its `staleTime`" — and a phone reports a connectivity change on
+       * RESUME as well as out of a tunnel. So coming back from another app could
+       * refetch the whole mounted set a second time, on top of the two sweeps
+       * below, which is how a ring-back turned into six or eight requests.
+       *
+       * The gate is the same age rule the sweeps use. A genuine reconnect after
+       * real time offline still refreshes everything that needs it; a glitch that
+       * flips the radio for a frame refreshes nothing.
+       */
+      refetchOnReconnect: (query) => isResumeWorthIt(query.state),
       /**
        * Every screen here replaces whole sections rather than merging into them,
        * so a structural diff of a 70-item response would cost real milliseconds
@@ -216,7 +267,11 @@ export async function refetchStaleOnForeground(): Promise<void> {
     .getQueryCache()
     .findAll({ stale: true })
     .filter((q) => q.getObserversCount() > 0)
-    .filter((q) => !(q.state.status === 'pending' && q.state.fetchStatus === 'idle'));
+    .filter((q) => !(q.state.status === 'pending' && q.state.fetchStatus === 'idle'))
+    // THE"NOTHING HAS CHANGED SINCE" FILTER (2 Dec). An invalidated query is
+    // stale the instant a list write marks it, so `stale: true` alone refetched
+    // data that had arrived seconds earlier. Age is the honest question.
+    .filter((q) => isResumeWorthIt(q.state));
 
   for (let i = 0; i < eligible.length; i += FOREGROUND_BATCH) {
     await Promise.all(
@@ -263,10 +318,15 @@ export async function refreshUserListOnForeground(): Promise<void> {
     if (k === 'listEntry') return typeof q.queryKey[1] === 'number';
     return false;
   };
+  const now = Date.now();
   await Promise.all(
     cache
       .getAll()
       .filter((q) => q.getObserversCount() > 0 && isListSlice(q))
+      // The one slice that ignores `staleTime` still respects AGE: a list fetched
+      // a minute ago is not stale enough to be worth a burst on a ring-back, and
+      // a real cross-device edit is caught by the next resume past 90s.
+      .filter((q) => q.state.data === undefined || now - q.state.dataUpdatedAt >= RESUME_LIST_MIN_AGE_MS)
       .map((q) => q.fetch().catch(() => undefined))
   );
 }

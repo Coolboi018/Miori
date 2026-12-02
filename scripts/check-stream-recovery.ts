@@ -498,12 +498,22 @@ section('8. separate audio + the ABR ceiling');
   // The wiring, asserted statically: the pure rules are only worth anything if
   // the screen actually consults them. `screen` is the comment-stripped copy
   // section 6 already read.
+  /**
+   * 2 DEC — THE RUNG'S URL IS DECIDED BY `qualityPlan.ts` NOW.
+   *
+   * Two things moved out of this file together: WHICH url a locked rung opens
+   * (its own playlist, unless the master keeps its audio elsewhere) and
+   * WHETHER anything opens at all (a choice whose URL is already playing is a
+   * no-op). The plan module is driven directly by `check-quality-pipeline.ts`;
+   * what this section still owns is that the SCREEN consults it and nothing
+   * else, so a second inline rule cannot grow back beside it.
+   */
   verify(
-    'the screen never loads a bare variant of a separate-audio master (that is the silent picture)',
-    /const separateAudio = !!list\?\.length && list\[0\]\?\.separateAudio === true/.test(screen) &&
-      /const ceilingOnly = !!picked && \(separateAudio \|\|/.test(screen) &&
-      /const variantUrl = picked && !ceilingOnly/.test(screen),
-    'Katana: video, no sound, no error'
+    'every quality open is decided by the plan, never inline',
+    /const plan = planQuality\(/.test(screen) &&
+      !/ceilingOnly/.test(screen) &&
+      !/variantUrl/.test(screen),
+    'the inline ceiling/variant rule is what reported 720p while playing 360p'
   );
   /**
    * THE CEILING IS A PICK'S BUSINESS NOW (24 Nov).
@@ -517,14 +527,25 @@ section('8. separate audio + the ABR ceiling');
   const recoverBlock =
     /const recoverStream = useCallback[\s\S]*?recoverStreamRef\.current = recoverStream/.exec(screen)?.[0] ?? '';
   verify(
-    'a picked rung on a separate-audio master is applied as a ceiling',
-    /player\.maxResolution = ceilingOnly \? capFor\(picked\) : null/.test(screen),
-    'a variant swap both mutes the picture and throws away the buffer'
+    'a run with nothing new to open never re-opens the item',
+    /sameItem && committedUrlRef\.current === wantUrl && !reloadRequested/.test(screen),
+    'the remembered rung arrived as a second `replaceAsync` a second after every switch — a visible re-buffer, and the last window in which two prepares could overlap'
   );
   verify(
-    'a run with nothing new to open never re-opens the item',
-    /const sameAttempt =[\s\S]{0,700}?committedUrlRef\.current === targetUrl/.test(screen),
-    'the remembered rung arrived as a second `replaceAsync` a second after every switch — a visible re-buffer, and the last window in which two prepares could overlap'
+    'a pick never re-prepares the URL that is already playing (the Auto freeze)',
+    /const alreadyOnMaster =/.test(screen) &&
+      /pendingSeek\.current = alreadyOnMaster \? null : at/.test(screen),
+    'Auto over an uncapped master replaced the master with itself, on the main thread, mid-playback'
+  );
+  verify(
+    'two native prepares cannot overlap',
+    /await waitForPrepare\(\)/.test(screen) && /prepareGateRef\.current = preparing\.then/.test(screen),
+    '`prepare()` runs on the Android main thread; a quality tap during an episode open used to issue a second prepare into the first'
+  );
+  verify(
+    'a quality pick cannot throw its way out of the app',
+    /\[player\] quality pick failed:/.test(screen) && /Could not change quality/.test(screen),
+    'the sheet can be tapped while a gather rewrites the ladder under it — a gone row must be a sentence, not an unhandled error'
   );
   verify(
     'one resolve at a time, with a bounded handoff',

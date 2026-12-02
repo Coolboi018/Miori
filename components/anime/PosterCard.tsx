@@ -59,7 +59,7 @@ import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { coverPlate } from '@/lib/ui/accent';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, layout, radii } from '@/lib/ui/tokens';
-import { prefetchAnime, prefetchEpisodes } from '@/lib/query/prefetch';
+import { openIfWatchable, warmIfWatchable } from '@/lib/media/open';
 import type { TileStyleKey } from '@/lib/settings/store';
 import { scoreDisplay, formatLabel } from './format';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
@@ -148,7 +148,12 @@ export const PosterCard = memo(function PosterCard({
     return (
       <View style={{ width }}>
         <RoundedPressable
-          onPress={() => onPress(media)}
+          // A MANGA OR LIGHT-NOVEL TILE SAYS SO INSTEAD OF NAVIGATING (2 Dec).
+          // AniList relations and search results cross into MANGA/NOVEL freely,
+          // and those used to open an ANIME detail screen that then failed to
+          // find episode sources. The refusal happens here, before the press
+          // handler — see `lib/media/open.ts`.
+          onPress={() => openIfWatchable(media, () => onPress(media))}
           // WARM ON TOUCH-DOWN, not on press. Every card here opens the detail
           // screen, and the finger lands ~80–150ms before the lift — which is
           // a head start on the payload's round-trip, not a speculative one:
@@ -156,10 +161,7 @@ export const PosterCard = memo(function PosterCard({
           // screen's own `prefetchAnime` (same key), so a clean lift costs
           // nothing extra; a cancelled touch costs one warm request for the
           // screen the thumb was on its way to.
-          onPressIn={() => {
-            prefetchAnime(media.id);
-            prefetchEpisodes(media.id);
-          }}
+          onPressIn={() => warmIfWatchable(media)}
           // HOLD TO EDIT THE LIST. Long-press is the gesture every media app uses
           // for "add to list" precisely because tap is already spoken for: it
           // costs no horizontal space, cannot be hit by accident on the way to
@@ -242,12 +244,11 @@ export const PosterCard = memo(function PosterCard({
   // ------------------------------------------------------------------
   return (
     <RoundedPressable
-      onPress={() => onPress(media)}
+      // Same refusal as the clean variant — a manga or light-novel tile says so
+      // instead of opening an anime screen it cannot satisfy.
+      onPress={() => openIfWatchable(media, () => onPress(media))}
       // Warm the detail payload on touch-down — see the clean variant's note.
-      onPressIn={() => {
-            prefetchAnime(media.id);
-            prefetchEpisodes(media.id);
-          }}
+      onPressIn={() => warmIfWatchable(media)}
           // HOLD TO EDIT THE LIST. Long-press is the gesture every media app uses
           // for "add to list" precisely because tap is already spoken for: it
           // costs no horizontal space, cannot be hit by accident on the way to

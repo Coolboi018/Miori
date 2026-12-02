@@ -186,7 +186,21 @@ export function useCharacterSignedIn(
       return fetchCharacterSignedIn(token, id);
     },
     enabled: enabled && id > 0,
-    staleTime: 5 * 60_000,
+    /**
+     * THE SAME WINDOW AS THE PUBLIC PAYLOAD (2 Dec), because it IS the public
+     * payload plus one boolean.
+     *
+     * It was five minutes, which meant a signed-in visitor re-requested a
+     * character's description — text and statistics that cannot change — every
+     * time they reopened that portrait after five minutes. The one field that
+     * CAN move is `isFavourite`, and it does not need a short read window to stay
+     * honest: the toggle writes its result into this key (`onSuccess`), so this
+     * app never shows its own edit as stale, and a favourite set on another device
+     * is picked up by the same `refetchStaleOnForeground` sweep everything else
+     * relies on — that fires as soon as the data is two minutes old, which is
+     * well inside this window.
+     */
+    staleTime: 10 * 60_000,
   });
 
   return {

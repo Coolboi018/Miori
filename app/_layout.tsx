@@ -22,6 +22,7 @@ import { GatewayView } from '@/components/presence/GatewayView';
 import { ListSheetHost } from '@/components/ui/ListSheetHost';
 import { CharacterSheetHost } from '@/components/ui/CharacterSheetHost';
 import { NetworkBanner } from '@/components/ui/NetworkBanner';
+import { ToastHost } from '@/components/ui/ToastHost';
 import { UpdatePrompt } from '@/components/updates/UpdatePrompt';
 import { AUTO_CHECK_DELAY_MS, checkForUpdate } from '@/lib/updates/store';
 import { SPLASH, hideAtMs } from '@/lib/ui/splash';
@@ -36,7 +37,7 @@ import {
   syncExtensions,
 } from '@/lib/extensions/registry';
 import { refreshUserId } from '@/lib/auth/session';
-import { dehydrateOptions, hydrateOptions, queryClient, bindQueryOnlineManager, refetchStaleOnForeground, refreshUserListOnForeground } from '@/lib/query/client';
+import { dehydrateOptions, hydrateOptions, queryClient, bindQueryOnlineManager, refetchStaleOnForeground, refreshUserListOnForeground, RESUME_MIN_AWAY_MS } from '@/lib/query/client';
 import { persister, flushPersistedCache } from '@/lib/query/persister';
 import { startWarmup } from '@/lib/query/prefetch';
 import { initNetworkStatus } from '@/lib/net/network';
@@ -336,13 +337,15 @@ export default function RootLayout() {
    * what "the stroke animation is only a blink, and it does not look good" was:
    * the animation was never truncated by the system, it was truncated by us.
    *
-   * So the hide waits out whatever is left of `SPLASH.hideAtMs()`: the 960ms
-   * intro PLUS the dissolve that follows it (1 Dec). Waiting only for the intro
-   * would now be wrong in a new way — the artwork starts receding into the
-   * background at 1020ms, so hiding at 960 would fade the window over a fully lit
-   * logo and lose the whole point of the dissolve. The splash is a launch animation the
-   * user is meant to see, not a stall to hide — and the wait is only the
-   * remainder, so a genuinely slow start pays nothing at all.
+   * So the hide waits out whatever is left of `SPLASH.hideAtMs()` — the end of
+   * the 960ms intro, and now nothing after it. The AVD used to spend another
+   * 340ms sinking the fill into the black, which on a device emptied the logo
+   * into a hollow outline immediately after it had filled (the
+   * "it gets filled and then becomes stroke only" report) — so that phase is
+   * gone, the filled mark is the last frame of the splash, its rim halo is the
+   * waiting state, and the window's own fade is the exit. The splash is a launch
+   * animation the user is meant to see, not a stall to hide — and the wait is
+   * only the remainder, so a genuinely slow start pays nothing at all.
    *
    * Expo Go and iOS are exempt on purpose: Expo Go plays no AVD whatsoever, and
    * iOS has no animated splash icon, so holding those would be a bare delay with
@@ -422,6 +425,8 @@ function useForegroundRefresh(): void {
     // `string | null | undefined`, so `previous` holds the widened read while
     // the `change` events below are always real statuses.
     let previous: string | null | undefined = AppState.currentState;
+    /** When the app last stopped being active, for the "was this even an absence" gate. */
+    let leftAt = 0;
     const sub = AppState.addEventListener('change', (next) => {
       const returning = previous !== 'active' && next === 'active';
       const leaving = previous === 'active' && next !== 'active';
@@ -435,9 +440,24 @@ function useForegroundRefresh(): void {
       // Backgrounding is the ONE moment that has to be paid for, because the
       // process may never come back. A user who kills the app from the switcher a
       // second after a response landed should not lose it.
-      if (leaving) flushPersistedCache();
+      if (leaving) {
+        leftAt = Date.now();
+        flushPersistedCache();
+      }
 
       if (!returning) return;
+
+      /**
+       * A GLANCE IS NOT AN ABSENCE (2 Dec).
+       *
+       * Checking a notification, dismissing a call banner, glancing at another
+       * app for ten seconds — the app is active again before anything in this
+       * cache is a minute old, and yet this effect used to run both sweeps on
+       * every single one of those returns. Below this threshold it spends
+       * nothing at all: there is no data in the cache that a few seconds away
+       * could have made wrong.
+       */
+      if (leftAt > 0 && Date.now() - leftAt < RESUME_MIN_AWAY_MS) return;
       // Two policies, one ring: the user's own list is FORCE-refreshed (it is
       // externally mutable — see `refreshUserListOnForeground`), everything
       // else is fetched only if stale. Parallel is safe: the sweep joins an
@@ -612,6 +632,10 @@ function RootLayoutNav() {
           survives a route change, hidden on the player where its own pill is
           the one that fits the landscape chrome. */}
       {inPlayer ? null : <NetworkBanner />}
+      {/* One sentence, above the Stack, for taps the app refuses to honour —
+          a manga or light-novel tile, most often. Same posture as the banner:
+          it reports, it never takes the tap. See `lib/ui/toast.ts`. */}
+      <ToastHost />
       {/* "A screen is on its way." One host for the whole app, above the Stack
           so it survives the screen change it is reporting on — and drawn on
           the UI thread, so it keeps moving while the JS thread commits the

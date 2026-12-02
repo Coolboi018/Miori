@@ -35,6 +35,10 @@ export interface PlayerMenuRowsInput {
   qualityPhase: QualityPhase;
   liveHeight: number | null;
   variantsBySource: Record<number, HlsVariant[]>;
+  /** A pick that could not be applied — shown instead of silently doing nothing. */
+  qualityNotice?: string | null;
+  /** The rung the viewer asked for that NO source offers (read ladders only). */
+  missingQuality?: string | null;
   tracks: SubtitleTrack[];
   trackIndex: number;
 }
@@ -50,6 +54,8 @@ export function usePlayerMenuRows({
   qualityPhase,
   liveHeight,
   variantsBySource,
+  qualityNotice = null,
+  missingQuality = null,
   tracks,
   trackIndex,
 }: PlayerMenuRowsInput) {
@@ -99,12 +105,35 @@ export function usePlayerMenuRows({
   }, [speed.committed]);
 
   const qualityRows: MenuRow[] = useMemo(() => {
-    const rows: MenuRow[] = [
-      {
-        key: 'auto',
-        label: 'Auto',
-        hint:
-          qualityPhase === 'loading'
+    const rows: MenuRow[] = [];
+    /**
+     * A FAILED PICK SAYS SO IN THE SHEET.
+     *
+     * `onPickQuality` runs inside a try/catch now, and the sheet is the only
+     * surface that was on screen when the tap happened — the player must not
+     * answer a failed quality change with an error card over a stream that is
+     * still playing. One row, dismissed by the next successful pick.
+     */
+    if (qualityNotice) {
+      rows.push({
+        key: '__qnotice',
+        label: qualityNotice,
+        hint: 'Tap a quality to try again',
+        disabled: true,
+      });
+    }
+    rows.push({
+      key: 'auto',
+      label: 'Auto',
+      hint:
+        // ONLY AUTO CARRIES THE LIVE HEIGHT. "720p (now 360p)" was read as the
+        // app not honouring the pick — see `lib/player/qualityPlan.ts` for why
+        // that could even happen. A rung is opened as itself now, so the two
+        // can only disagree on a video-only master, where the chip (not a
+        // checked row) is what reports the real height.
+        qualitySel !== null
+          ? undefined
+          : qualityPhase === 'loading'
             ? 'Loading…'
             : qualityPhase === 'failed'
               ? 'Could not read the list'
@@ -114,9 +143,8 @@ export function usePlayerMenuRows({
                   // which looks like the picker disagreeing with the picture.
                   `now ${liveHeight}p`
                 : undefined,
-        selected: qualitySel === null,
-      },
-    ];
+      selected: qualitySel === null,
+    });
 
     const isBusy = qualityPhase === 'loading' || qualityPhase === 'idle';
 
@@ -149,12 +177,24 @@ export function usePlayerMenuRows({
         key: '__current',
         label: `Playing at ${liveHeight}p`,
         hint: 'Quality list unavailable',
-        selected: qualitySel === null,
+        // NOT CHECKED. The Auto row above already owns the ✓ in exactly this
+        // state (`qualitySel === null`), and two checkmarks in one sheet read
+        // as two different answers to the same question.
+        selected: false,
         disabled: true,
       });
     }
 
-    if (qualityPhase === 'empty' || (mergedQualities.length === 0 && !isBusy)) {
+    /**
+     * "NO SELECTABLE QUALITIES" IS A CLAIM, AND IT NEEDS A READ.
+     *
+     * It used to fire for a FAILED read too, so a sheet on a dead connection
+     * said "Could not read qualities" and "No selectable qualities — this
+     * episode plays as Auto" at once. Those are opposites: one says the list is
+     * unknown, the other says there is nothing in it. Only `empty` — every
+     * ladder read and every rung dropped — earns the sentence.
+     */
+    if (qualityPhase === 'empty') {
       rows.push({
         key: '__noq',
         label: 'No selectable qualities',
@@ -166,27 +206,42 @@ export function usePlayerMenuRows({
     for (const q of mergedQualities) {
       const selected = !!qualitySel && qualitySel.src === q.src && qualitySel.v === q.v;
       /**
-       * A CEILING IS NOT A GUARANTEE.
+       * NO "now NNNp" ON A CHECKED ROW (2 Dec).
        *
-       * On a separate-audio master a rung is applied as `maxResolution`, and
-       * the decoder may still sit below it when the connection cannot carry it.
-       * The label says what was ASKED for; this hint says what is PLAYING —
-       * the "720p (now 540p)" honesty every other player gives, and the only
-       * way a viewer can tell a pick from a pick that is being throttled
-       * without opening a debug overlay.
+       * It used to sit beside the selected 720p, and the device report read it
+       * exactly as it looks: "720p is selected but it is playing 360p". The
+       * cause was a locked rung being delivered as an ABR ceiling on a master
+       * that could take the real playlist; that is fixed in `qualityPlan.ts`,
+       * so a checked row is now the rung that is actually open. The live height
+       * still has a home — the Auto row, and the chip — where it describes what
+       * Auto decided instead of contradicting a pick.
        */
-      const liveBelow = selected && liveHeight != null && heightOf(q.label) !== liveHeight;
       rows.push({
         key: `${q.src}:${q.v}`,
         label: q.label,
-        hint: liveBelow
-          ? `now ${liveHeight}p`
-          : q.own
-            ? mergedQualities.length === 1
-              ? 'only option'
-              : undefined
-            : `source ${q.src + 1}`,
+        hint: q.own
+          ? mergedQualities.length === 1
+            ? 'only option'
+            : undefined
+          : `source ${q.src + 1}`,
         selected,
+      });
+    }
+
+    /**
+     * "NOT OFFERED" IS A STATE, NOT A SILENCE.
+     *
+     * A stated default (or a remembered rung) that no ladder carries used to
+     * just fall through to Auto with nothing said, so Settings claimed 720p and
+     * the screen quietly played whatever it liked. Only READ ladders count: an
+     * unreadable master is unknown, never absent.
+     */
+    if (missingQuality && !mergedQualities.some((q) => q.label === missingQuality)) {
+      rows.push({
+        key: '__qmissing',
+        label: `${missingQuality} isn't offered here`,
+        hint: 'This episode plays as Auto',
+        disabled: true,
       });
     }
 
@@ -204,7 +259,7 @@ export function usePlayerMenuRows({
     }
 
     return rows;
-  }, [mergedQualities, qualitySel, qualityPhase, liveHeight]);
+  }, [mergedQualities, qualitySel, qualityPhase, liveHeight, qualityNotice, missingQuality]);
 
   const sourceRows: MenuRow[] = useMemo(() => {
     // READ, not merely listed: the ledger lives outside React, so a verdict
@@ -297,7 +352,18 @@ export function usePlayerMenuRows({
       return liveHeight ? `${liveHeight}p` : 'Auto';
     }
     const v = variantsBySource[qualitySel.src]?.[qualitySel.v];
-    return v?.label ?? 'Auto';
+    if (!v) return 'Auto';
+    /**
+     * THE PICTURE OUTRANKS THE LABEL.
+     *
+     * On a video-only master the rung is a ceiling and the decoder may sit
+     * under it while the connection catches up. The chip is "what am I
+     * watching", so it reports the observed height the moment it disagrees —
+     * never 720p over a 360p picture.
+     */
+    const asked = heightOf(v.label);
+    if (asked > 0 && liveHeight != null && liveHeight !== asked) return `${liveHeight}p`;
+    return v.label;
   }, [qualitySel, variantsBySource, liveHeight]);
 
   const subsLabel = tracks.length === 0 || trackIndex < 0 ? 'Off' : (tracks[trackIndex]?.lang ?? tracks[trackIndex]?.label ?? 'On');

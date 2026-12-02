@@ -1,19 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    THE FILL: the silver rises UNDER the drawing rim and then stays put.
+    THE FILL: the silver rises UNDER the drawing rim, and then it STAYS.
 
-    ⚠️ THE FILL FADES 360 - 900 ms, WHICH IS DELIBERATELY NOT AFTER THE DRAW.
+    ⚠️ THE FILL FADES IN 360 - 900 ms, WHICH IS DELIBERATELY NOT AFTER THE DRAW.
     The outline finishes at 620 ms (`miori_stroke.xml`), so the silver is already
     most of the way in before the line completes: the mark solidifies as the pen
     arrives instead of the animation stopping and a second one starting. Two
     sequential moves are what made the old intro feel like a slideshow.
 
-    THERE IS NO LOOPING ANIMATOR HERE, AND THAT IS THE 25 NOV FIX. The idle
-    pulse used to live on this property, taking the logo itself to 78% opacity
-    every 1.1 s. On a dense mark that reads as the logo flickering — the
-    "breathing is not good" report. The breathing moved to the rim light
-    (`miori_stroke.xml`), where it is a halo around an artwork that never
-    changes brightness.
+    ⚠️ NOTHING EMPTIES IT AGAIN (2 Dec). This file used to end with a second
+    animator — `fillAlpha` 1 → 0 at 1020-1300 ms — the "sink into the black"
+    that was meant to be the first half of the exit. On a phone it is the worst
+    frame of the whole splash: the launch draws an outline, fills it into the
+    finished mark, and then takes the fill back and leaves a white wireframe
+    breathing on black. "It gets filled at the start, so stroke only suddenly
+    looks bad" — once the mark is whole, being hollowed out again is a downgrade,
+    not an exit, and no easing rescues it.
+
+    So the mark stays filled for the rest of the splash, and it IS the waiting
+    state: the rim halo breathes over a COMPLETE logo (`miori_stroke.xml`) rather
+    than over its outline. The exit is the window's own fade, which
+    `expo-splash-screen` runs at `SPLASH.nativeExitMs` — logo and black leaving
+    together, the way Android draws it by default.
+
+    THERE IS NO LOOPING ANIMATOR HERE, AND THAT IS THE 25 NOV FIX. The idle pulse
+    used to live on this property, taking the logo itself to 78% opacity every
+    1.1 s. On a dense mark that reads as the logo flickering. The breathing is a
+    rim light (`miori_stroke.xml`), a halo around an artwork that never changes
+    brightness.
+
+    `scripts/check-splash.ts` enforces the never-hollow rule: no animator in this
+    file may lower `fillAlpha`, and the only one here raises it 0 → 1.
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
     android:ordering="together">
@@ -25,38 +42,5 @@
         android:valueType="floatType"
         android:startOffset="360"
         android:duration="540"
-        android:interpolator="@android:interpolator/fast_out_slow_in" />
-
-    <!--
-        THE DISSOLVE — 1020 – 1300 ms, the first half of the exit.
-
-        `expo-splash-screen` fades the WHOLE splash window (an `alpha(0)` on the
-        SplashScreenView, see `SplashScreenManager.kt`), so the logo and its black
-        background leave together unless the logo is already gone. This animator
-        is what makes the mark gone first: the silver recedes into the
-        background, and the black that dissolves into the app afterwards is empty.
-
-        THE RIM LIGHT STAYS. This fades the FILL only; the outline's halo keeps
-        breathing (`miori_stroke.xml`), which is the loading state for a device
-        that takes seconds to start — a thin glowing mark on black, not a blank
-        screen and not an empty splash.
-
-        NOT A LOOP, and it must not become one: the whole point is that the mark
-        leaves exactly once, on its way out. `SPLASH.dissolveStartMs` and
-        `SPLASH.dissolveMs` are these two numbers (asserted by
-        `scripts/check-splash.ts`), and `SPLASH.hideAtMs()` is their sum — the
-        window may not be hidden before it.
-
-        IT STARTS 60ms AFTER THE INTRO ENDS. A 320ms hold was cut from here: it is
-        a third of a second added to every launch for a purely cosmetic pause, and
-        the intro already ends on a settle that reads as "arrived".
-    -->
-    <objectAnimator
-        android:propertyName="fillAlpha"
-        android:valueFrom="1"
-        android:valueTo="0"
-        android:valueType="floatType"
-        android:startOffset="1020"
-        android:duration="280"
         android:interpolator="@android:interpolator/fast_out_slow_in" />
 </set>

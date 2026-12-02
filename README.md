@@ -9,7 +9,7 @@
 
 ## 📖 What is Miori?
 
-Miori is a mobile anime streaming application with a **modular extension system**. Browse episodes, stream videos, and manage your watch history — all with a clean, lightweight UI that runs smoothly even on low-end devices.
+Miori is a mobile anime streaming application with a **modular extension system**. Browse episodes, stream videos, and manage your watch history — all with a clean, lightweight dark-mode UI that runs smoothly even on low-end devices.
 
 > **Developer:** Ishu (CoolBoi018)  
 > **GitHub:** [Coolboi018](https://github.com/Coolboi018)  
@@ -69,7 +69,7 @@ npm install   # or: bun install / yarn
 # 3. Run the app
 npx expo start
 
-# 3. Open Android / Web
+# 4. Open Android / Web
 #   - Android: npx expo run:android
 #   - Web:   npx expo start --web
 #   - 📝 iOS builds require a macOS development environment — not currently supported
@@ -90,11 +90,13 @@ If you want to add a custom extension to Miori:
 
 ## 📸 Screenshots
 
-| Light Mode                                                                  | Dark Mode                                                                   |
-| --------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| <img src="https://github.com/user-attachments/assets/example1" width="300"> | <img src="https://github.com/user-attachments/assets/example2" width="300"> |
+| Home | Details |
+| :---: | :---: |
+| <img src="assets/screenshots/home.jpg" width="360" alt="Miori Home Screen"> | <img src="assets/screenshots/details.jpg" width="360" alt="Miori Anime Details Screen"> |
 
-_(Add your own screenshots by replacing the URLs with actual image paths in your repo.)_
+| Search | AniList Profile |
+| :---: | :---: |
+| <img src="assets/screenshots/search.jpg" width="360" alt="Miori Search Screen"> | <img src="assets/screenshots/profile.jpg" width="360" alt="Miori AniList Profile Screen"> |
 
 ---
 

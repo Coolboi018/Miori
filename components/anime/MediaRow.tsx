@@ -29,7 +29,7 @@ import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { coverPlate } from '@/lib/ui/accent';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
-import { prefetchAnime, prefetchEpisodes } from '@/lib/query/prefetch';
+import { openIfWatchable, warmIfWatchable } from '@/lib/media/open';
 import { openListSheet, LIST_LONG_PRESS_MS } from '@/lib/list/listSheet';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { formatLabel, scoreDisplay } from './format';
@@ -86,14 +86,13 @@ export const MediaRow = memo(function MediaRow({
 
   return (
     <RoundedPressable
-      onPress={() => onPress(media)}
+      // Refuses a manga or light-novel row with a toast instead of navigating —
+      // see `lib/media/open.ts` and PosterCard's note.
+      onPress={() => openIfWatchable(media, () => onPress(media))}
       // Warm the detail payload on touch-down — see PosterCard's note. The
       // finger lands ~80–150ms before the lift, and a row here is always on
       // its way to the detail screen.
-      onPressIn={() => {
-        prefetchAnime(media.id);
-        prefetchEpisodes(media.id);
-      }}
+      onPressIn={() => warmIfWatchable(media)}
       // Hold to edit the list — see PosterCard's note for why long-press and not a
       // second button. `Pressability` suppresses `onPress` once this has fired, so
       // a held row does not also navigate.

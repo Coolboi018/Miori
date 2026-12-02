@@ -134,6 +134,7 @@ import { createRegistry, resolveEpisode } from '@/lib/extensions/registry';
 import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
 import { capFor } from '@/lib/player/rung';
+import { planQuality } from '@/lib/player/qualityPlan';
 import type { EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
@@ -320,6 +321,26 @@ const SUBTITLE_TICK_MS = 120;
 const FIRST_FRAME_TIMEOUT = 14_000;
 /** Allow one short native-surface remount before showing a render error. */
 const FRAME_RECOVERY_TIMEOUT = 5_000;
+/**
+ * How long a new open waits for the previous native prepare to finish.
+ *
+ * `prepare()` runs on the Android main thread, so two overlapping replaces are
+ * the freeze this app has root-caused twice (see the media effect). The wait is
+ * capped because `replaceAsync` is a native call with no deadline of its own: a
+ * prepare that never settles must cost one open seconds, not the session.
+ */
+const PREPARE_GATE_MS = 4_000;
+/**
+ * How long after an open an AUTOMATIC quality seat may still replace the item.
+ *
+ * The gather that produces the ladder is a network read, so on a real phone it
+ * sometimes lands just after the master's first frame. Applying the remembered
+ * rung then costs a short re-buffer at the top of the episode — which is the
+ * price of honouring "I set 720p and I want 720p", and it is paid only inside
+ * the opening seconds. After this window an automatic seat stands down
+ * entirely: nobody's episode re-buffers mid-scene without a tap.
+ */
+const QUALITY_SEAT_WINDOW_MS = 8_000;
 
 
 
@@ -468,6 +489,17 @@ export default function LandscapePlayer() {
   const [variantsBySource, setVariantsBySource] = useState<Record<number, HlsVariant[]>>({});
   /** `null` = Auto (the master playlist). `{src,v}` locks one variant. */
   const [qualitySel, setQualitySel] = useState<{ src: number; v: number } | null>(null);
+  /**
+   * THE TWO THINGS A QUALITY PICK CAN SAY WHEN IT DOES NOT WORK.
+   *
+   * `qualityNotice` is a failed pick (a row that is gone, a native write that
+   * threw); `missingQuality` is the rung the viewer asked for that NO source
+   * offers. Both live in the sheet rather than the error card, because the
+   * picture is still playing — an error card pauses the player, and losing the
+   * episode is not the right answer to "720p is not in this ladder".
+   */
+  const [qualityNotice, setQualityNotice] = useState<string | null>(null);
+  const [missingQuality, setMissingQuality] = useState<string | null>(null);
 
   // --- Metadata -----------------------------------------------------------
   const [title, setTitle] = useState('');
@@ -2631,6 +2663,54 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   );
 
   /**
+   * THE ONE WRITER OF THE ABR CEILING.
+   *
+   * `maxResolution` is a native setter on a shared object, and every write in
+   * this file used to be its own inline try/catch — six copies, each with a
+   * slightly different guard. One function means a released player can never
+   * be the thing that takes the app down on the way out of a menu.
+   */
+  const writeCap = useCallback(
+    (cap: { width: number; height: number } | null) => {
+      try {
+        player.maxResolution = cap;
+      } catch {
+        /* the native player may already be released */
+      }
+    },
+    [player]
+  );
+
+  /**
+   * WAIT OUT A PREPARE THAT IS ALREADY RUNNING.
+   *
+   * `VideoModule.replaceImpl` prepares on the Android MAIN thread. Two prepares
+   * overlapping is the shape behind every freeze this app has root-caused — a
+   * quality change landing while an episode open is still being prepared used
+   * to issue a second native prepare into the first one. The media effect now
+   * awaits the previous replace before issuing its own, with a cap so a hung
+   * native call can never own the next open.
+   */
+  const prepareGateRef = useRef<Promise<void>>(Promise.resolve());
+  const prepareBusyRef = useRef(false);
+  /** When the current media item was last asked for, for the seat window above. */
+  const openedAtRef = useRef(0);
+  const waitForPrepare = useCallback(async () => {
+    if (!prepareBusyRef.current) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        prepareGateRef.current,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, PREPARE_GATE_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }, []);
+
+  /**
    * Arm the restore, unless a target is already waiting.
    *
    * "Already waiting" wins on purpose: a reconnect position belongs to the
@@ -2950,51 +3030,45 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }
 
     /**
-     * WHICH RUNG, AND WHICH URL — decided BEFORE anything is reset, because the
-     * answer also says whether this run has anything to replace at all.
+     * WHICH RUNG, AND WHICH URL — ONE DECISION, IN `qualityPlan.ts` (2 Dec).
+     *
+     * The three rules it encodes, and the report behind each:
+     *
+     *  • a rung the master can carry is opened AS ITSELF (its variant
+     *    playlist), so the picture is the rung and the chip cannot disagree;
+     *  • a master that keeps its audio in a separate rendition is the ONE case
+     *    that keeps a `maxResolution` ceiling, because its variant playlists
+     *    are video-only (the silent-picture report of 23 Nov);
+     *  • a choice whose URL is already open is a NO-OP, not a re-open. "Same
+     *    stream, prepared again" is the freeze this app has root-caused twice,
+     *    and tapping Auto over an uncapped master was exactly that.
+     *
+     * `playingUrl` is deliberately null when the last open belonged to another
+     * episode or source, and when a reload was requested: a deliberate re-open
+     * of the SAME url is the recovery ladder's in-place step, and the same-URL
+     * shortcut must not swallow it.
      */
     const sel = qualitySel;
-    const list = sel ? variantsBySource[sel.src] : undefined;
-    const picked = sel && sel.src === srcIndex ? list?.[sel.v] : undefined;
-    const separateAudio = !!list?.length && list[0]?.separateAudio === true;
-    /**
-     * IS THIS THE ITEM ALREADY PLAYING? Same episode, same source, same reload.
-     * The only run that can match is one caused by `qualitySel` or the variants
-     * arriving from the gather — a VIEWER's pick always bumps `reloadNonce`.
-     */
-    const sameAttempt =
-      committedEpRef.current === epNum &&
-      committedNonceRef.current === reloadNonce &&
-      committedSrcRef.current === srcIndex;
-    /**
-     * A RUNG THAT ARRIVES ON ITS OWN IS A CEILING, NOT A NEW URL (25 Nov).
-     *
-     * The remembered height used to land as a SECOND `replaceAsync` a second or
-     * two after a switch: the episode opened on the master (the new item's
-     * ladder is not known yet), the gather landed, the applier seated the rung,
-     * and this effect re-ran with a variant URL — a fresh native prepare, a
-     * visible re-buffer, and the one remaining window in which two prepares
-     * could overlap. It was never a different item.
-     *
-     * On a master that carries its own audio the rung is already applied that
-     * way (a ceiling, see below). For everything else the same answer works: cap
-     * `maxResolution` and let the player re-select its track, which is what a
-     * real player does when a quality is locked mid-item. A ladder with no
-     * heights has nothing to cap on, so that case keeps the variant URL and the
-     * replace it needs.
-     */
-    const ceilingOnly = !!picked && (separateAudio || (sameAttempt && capFor(picked) != null));
-    const variantUrl = picked && !ceilingOnly ? picked.url : undefined;
-    const targetUrl = variantUrl ?? s.url;
-    if (sameAttempt && committedUrlRef.current === targetUrl) {
-      // Nothing to open. `maxResolution` is the whole answer — the cap for a
-      // rung, `null` for Auto, which is the one write that makes the item the
-      // viewer is already watching stop being capped.
-      try {
-        player.maxResolution = ceilingOnly ? capFor(picked) : null;
-      } catch {
-        /* the native player may already be released */
-      }
+    const picked = sel && sel.src === srcIndex ? variantsBySource[sel.src]?.[sel.v] : undefined;
+    const sameItem =
+      committedEpRef.current === epNum && committedSrcRef.current === srcIndex;
+    const reloadRequested = committedNonceRef.current !== reloadNonce;
+    const plan = planQuality(picked, sameItem && !reloadRequested ? committedUrlRef.current : null);
+    if (plan.kind === 'noop') return;
+    // The URL this run is going to open, and the ceiling that goes with it.
+    const wantUrl = plan.kind === 'variant' ? plan.url : s.url;
+    const cap = plan.kind === 'ceiling' ? plan.cap : null;
+    if (sameItem && committedUrlRef.current === wantUrl && !reloadRequested) {
+      /**
+       * NOTHING TO OPEN — the media item is already the one asked for.
+       *
+       * This is the whole fix for the Auto freeze. When the rung had been a
+       * ceiling over the master, Auto's target URL was the master — the very
+       * URL playing — and the old path bumped a nonce and re-prepared it. The
+       * ceiling is the entire answer here: one property write, no native
+       * prepare, no window in which the main thread waits on the decoder.
+       */
+      writeCap(cap);
       return;
     }
     let cancelled = false;
@@ -3089,11 +3163,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the rung is applied as an ABR CEILING instead: the item stays the master,
     // the audio keeps arriving, the buffer survives, and Android re-selects its
     // own track under the cap.
-    try {
-      player.maxResolution = ceilingOnly ? capFor(picked) : null;
-    } catch {
-      /* the native player may already be released */
-    }
+    // The ceiling goes on BEFORE the open, so the new item is prepared against
+    // the rung it is going to be shown at instead of starting uncapped.
+    writeCap(cap);
 
     // A stall inside the last two minutes means the cache's lock was, or still
     // is, held by a download that is not moving. Read here, in the effect, so it
@@ -3102,7 +3174,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       lastStallAtRef.current !== 0 && Date.now() - lastStallAtRef.current < 120_000;
 
     const source: VideoSource = {
-      uri: variantUrl ?? s.url,
+      uri: wantUrl,
       headers: s.headers,
       // Android's native cache holds stream data for this watch session. The
       // app-level Low/Normal/High setting caps its total disk use; leaving the
@@ -3208,12 +3280,48 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // reconnect cannot disagree about it.
     setReopening(openedEpRef.current === epNum);
     openedEpRef.current = epNum;
-    committedEpRef.current = epNum;
-    committedUrlRef.current = source.uri ?? null;
-    committedNonceRef.current = reloadNonce;
-    committedSrcRef.current = srcIndex;
-    void player
-      .replaceAsync(source)
+    openedAtRef.current = Date.now();
+    void (async () => {
+      /**
+       * NEVER TWO NATIVE PREPARES AT ONCE (2 Dec).
+       *
+       * `prepare()` runs on the Android main thread. The rung a viewer picks
+       * can land while an episode open is still preparing — a quality tap
+       * during the scrape, the remembered rung arriving from the gather — and
+       * issuing the second replace into the first is the documented freeze
+       * shape. This waits out the in-flight one (bounded, so a native call that
+       * never settles cannot own the next open).
+       */
+      await waitForPrepare();
+      if (cancelled) return;
+      /**
+       * THE RECORD IS WRITTEN HERE, NOT BEFORE THE WAIT (2 Dec).
+       *
+       * These four are what the guard at the top of this effect compares
+       * against. Written before `await waitForPrepare()`, a run that was
+       * CANCELLED while waiting would still have claimed the URL — so the run
+       * that replaced it would find "already committed" and open nothing, and
+       * the viewer would sit on a black frame. Recording immediately before
+       * the native call means the record only ever describes a replace that
+       * was actually issued.
+       */
+      committedEpRef.current = epNum;
+      committedUrlRef.current = source.uri ?? null;
+      committedNonceRef.current = reloadNonce;
+      committedSrcRef.current = srcIndex;
+      const preparing = player.replaceAsync(source);
+      // The gate resolves on BOTH outcomes: a failed prepare is over too.
+      prepareBusyRef.current = true;
+      prepareGateRef.current = preparing.then(
+        () => {
+          prepareBusyRef.current = false;
+        },
+        () => {
+          prepareBusyRef.current = false;
+        }
+      );
+      return preparing;
+    })()
       .then(() => {
         if (cancelled) return;
         if (sourcesRef.current[srcIndexRef.current]?.url !== s.url) return;
@@ -4050,6 +4158,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     variantsRef.current = {};
     setQualityPhase('idle');
     setVariantsBySource({});
+    // A NEW LIST IS A NEW SET OF ANSWERS, so the previous list's quality
+    // rulings are gone with it — both the "not offered" note and a failed
+    // pick's message describe sources that are no longer the ones loading.
+    setMissingQuality(null);
+    setQualityNotice(null);
     // THE ACTIVE SOURCE ONLY. This used to read every source's master playlist
     // in parallel the moment a resolve landed — seven round trips competing with
     // the segment fetches the player is waiting on, on the connection that is
@@ -4088,6 +4201,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   useEffect(() => {
     if (menu !== 'quality') {
       sheetRetriedRef.current = false;
+      // A FAILED-PICK NOTE BELONGS TO THE OPEN THAT SAW IT. Left standing, the
+      // next time the sheet is opened it greets the viewer with a failure that
+      // happened minutes ago, above rows that now work.
+      setQualityNotice(null);
       return;
     }
     const active = srcIndexRef.current;
@@ -4119,78 +4236,140 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    */
   const resetAutoRecovery = useCallback(() => {
     recoveryRef.current = initialRecovery();
-    try {
-      player.maxResolution = null;
-    } catch {
-      /* the native player may already be released */
-    }
-  }, [player]);
+    writeCap(null);
+  }, [writeCap]);
 
   const onPickQuality = useCallback(
     (key: string) => {
       if (key === '__retryq') {
+        // A READ THAT IS ALREADY RUNNING IS THE READ THIS TAP ASKS FOR. It will
+        // publish its own result; starting a second one is impossible
+        // (`gatheringRef`), and setting the one-shot flag before we know the
+        // read actually started spent the sheet's ONLY retry on a tap that did
+        // nothing — after which the sheet sat on a stale list until it was
+        // closed.
+        if (gatheringRef.current) return;
         // The viewer's explicit re-read also satisfies the open's one-shot
         // retry, so the commit that follows does not spend a second one.
         sheetRetriedRef.current = true;
         void gatherVariants(true);
         return;
       }
-      if (key === '__loading' || key === '__noq' || key === '__failed') return;
+      if (
+        key === '__loading' ||
+        key === '__noq' ||
+        key === '__failed' ||
+        key === '__qnotice' ||
+        key === '__qmissing'
+      )
+        return;
 
-      // Any manual pick — a rung OR Auto — is the viewer steering. The
-      // default-quality applier stands down for the rest of this attempt.
-      qualityChosenRef.current = true;
-      // …and the ladder's verdicts about this connection do not survive the
-      // viewer choosing something else.
-      resetAutoRecovery();
-      // Capture where the viewer is BEFORE the replace, so the switch lands back
-      // there instead of at 0:00. `player.currentTime` is read synchronously
-      // here rather than from `position`, because `position` trails the real
-      // playhead by up to `timeUpdateEventInterval`.
-      const at = resumeAt();
-      if (key === 'auto') {
-        qualitySelRef.current = null;
-        setQualitySel(null);
-        // Auto is a DECISION, so it clears the proven rung — otherwise the
-        // memory would re-lock the old height on the next resolve and this
-        // button would be a lie.
-        qualityPrefRef.current = null;
-        void saveQualityPref(animeId, null);
-        pendingSeek.current = at;
-        setReloadNonce((n) => n + 1);
-      } else {
-        const [src, v] = key.split(':').map(Number);
-        if (!Number.isFinite(src) || !Number.isFinite(v)) return;
-        qualitySelRef.current = { src, v };
-        setQualitySel({ src, v });
-        // The viewer's pick is the intent — remember it as the rung that works
-        // for this show, whether or not this attempt's source is the one that
-        // ends up rendering it.
-        const pickedLabel = variantsRef.current[src]?.[v]?.label ?? null;
-        qualityPrefRef.current = pickedLabel;
-        if (pickedLabel) void saveQualityPref(animeId, pickedLabel);
-        if (src === srcIndexRef.current && variantsRef.current[src]?.[0]?.separateAudio === true) {
-          // 🎧 GAPLESS. The rung on this master is a ceiling, not a URL: the
-          // stream is never re-opened, so nothing buffers again and the audio
-          // rendition is never dropped. This is what a real player does when
-          // you pick a quality — the picture simply re-seats itself.
-          try {
-            player.maxResolution = capFor(variantsRef.current[src]?.[v]);
-          } catch {
-            /* the native player may already be released */
-          }
-          pendingSeek.current = null;
-        } else if (src !== srcIndexRef.current) {
-          pendingSeek.current = at;
-          setSrcIndex(src);
-        } else {
-          pendingSeek.current = at;
-          setReloadNonce((n) => n + 1);
-        }
+      /**
+       * OFFLINE: A PICK WOULD BLANK THE PICTURE FOR NOTHING (2 Dec audit).
+       *
+       * Any change of URL is a `replaceAsync`, and a replace while the radio is
+       * off throws on the way in — the media effect's catch then returns early
+       * on `offlineRef` (the offline pill owns the screen), so the buffered
+       * picture is gone and nothing replaces it. The pick did not fail loudly;
+       * it just left a black frame. Refusing it keeps whatever is still buffered
+       * playing, and the sheet says why.
+       */
+      if (offlineRef.current) {
+        setQualityNotice('You are offline. Quality changes once the connection is back.');
+        return;
       }
-      setMenu(null);
+
+      /**
+       * A PICK NEVER TAKES THE APP DOWN.
+       *
+       * Everything below reads state that a gather can be rewriting and writes
+       * a native property; a malformed row key, a ladder that was replaced
+       * between render and tap, or a released player must all end in a sentence
+       * in the sheet — not an unhandled JS error on the way to a crash.
+       */
+      try {
+        // Any manual pick — a rung OR Auto — is the viewer steering. The
+        // default-quality applier stands down for the rest of this attempt.
+        qualityChosenRef.current = true;
+        setQualityNotice(null);
+        setMissingQuality(null);
+        // …and the ladder's verdicts about this connection do not survive the
+        // viewer choosing something else.
+        resetAutoRecovery();
+        // Capture where the viewer is BEFORE the replace, so the switch lands
+        // back there instead of at 0:00. `player.currentTime` is read
+        // synchronously here rather than from `position`, because `position`
+        // trails the real playhead by up to `timeUpdateEventInterval`.
+        const at = resumeAt();
+        const si = srcIndexRef.current;
+
+        if (key === 'auto') {
+          qualitySelRef.current = null;
+          setQualitySel(null);
+          // Auto is a DECISION, so it clears the proven rung — otherwise the
+          // memory would re-lock the old height on the next resolve and this
+          // button would be a lie.
+          qualityPrefRef.current = null;
+          void saveQualityPref(animeId, null);
+          /**
+           * ONLY A REAL RE-OPEN GETS A RESTORE TARGET (2 Dec).
+           *
+           * When the rung had been a ceiling over the master, Auto's target is
+           * the URL already playing: the media effect writes the ceiling and
+           * prepares NOTHING. Arming `pendingSeek` for that non-open left a
+           * restore target that fired on the next `readyToPlay` — a seek to
+           * the position the viewer was already at, on a stream that never
+           * moved. That is a stall with no cause the viewer can see.
+           */
+          const alreadyOnMaster =
+            committedEpRef.current === epNum &&
+            committedSrcRef.current === si &&
+            committedUrlRef.current === sourcesRef.current[si]?.url;
+          pendingSeek.current = alreadyOnMaster ? null : at;
+        } else {
+          const [src, v] = key.split(':').map(Number);
+          if (!Number.isFinite(src) || !Number.isFinite(v)) return;
+          const picked = variantsRef.current[src]?.[v];
+          if (!picked) {
+            // The ladder was rebuilt under the tap (a Refresh, a reconnect).
+            // Say it and leave the sheet open on the note rather than close it
+            // over a change that never happened.
+            setQualityNotice('That quality is no longer in the list.');
+            return;
+          }
+          qualitySelRef.current = { src, v };
+          setQualitySel({ src, v });
+          // The viewer's pick is the intent — remember it as the rung that works
+          // for this show, whether or not this attempt's source is the one that
+          // ends up rendering it.
+          qualityPrefRef.current = picked.label;
+          void saveQualityPref(animeId, picked.label);
+          if (src !== si) {
+            pendingSeek.current = at;
+            setSrcIndex(src);
+          } else if (picked.separateAudio) {
+            // 🎧 GAPLESS. The rung on this master is a ceiling, not a URL: the
+            // stream is never re-opened, so nothing buffers again and the audio
+            // rendition is never dropped. This is what a real player does when
+            // you pick a quality — the picture simply re-seats itself.
+            writeCap(capFor(picked));
+            pendingSeek.current = null;
+          } else if (committedUrlRef.current === picked.url) {
+            // The rung already playing. A re-pick is not a re-open: the media
+            // effect answers this with the ceiling write and no prepare.
+            writeCap(null);
+            pendingSeek.current = null;
+          } else {
+            pendingSeek.current = at;
+          }
+        }
+        setMenu(null);
+      } catch (e) {
+        if (__DEV__) console.warn('[player] quality pick failed:', e);
+        setQualityNotice('Could not change quality. Try again.');
+      }
     },
-    [player, gatherVariants, animeId, resetAutoRecovery, resumeAt]
+    [gatherVariants, animeId, resetAutoRecovery, resumeAt, writeCap, epNum]
   );
 
   /**
@@ -4229,15 +4408,42 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     const wanted: string[] = [];
     if (qualityPrefRef.current) wanted.push(qualityPrefRef.current);
     if (stated && stated !== 'auto' && !wanted.includes(stated)) wanted.push(stated);
-    if (!wanted.length) return;
+    if (!wanted.length) {
+      setMissingQuality(null);
+      return;
+    }
     const findLabel = (si: number, label: string): number => {
       const list = variantsBySource[si];
       if (!list) return -1;
       return list.findIndex((v) => v.label === label);
     };
+    /**
+     * A RUNG THAT ARRIVES LATE DOES NOT RE-OPEN A PLAYING ITEM (2 Dec).
+     *
+     * The gather that produces the ladder is a network read, so on a slow link
+     * it can land a second or two after the picture has already started. The
+     * old applier then seated the remembered rung, the media effect re-ran with
+     * a variant URL, and the episode re-buffered — mid-scene, without the
+     * viewer touching anything, and with a second native prepare in flight.
+     *
+     * The preference is not lost by standing down: `qualityPrefRef` keeps the
+     * label and the next open starts on it. What the viewer sees HERE is the
+     * honest answer — Auto, at the height the chip reports. The `seatWindowOpen`
+     * exception above is the one deliberate re-buffer: at the very top of an
+     * episode, the rung the viewer asked for is worth a second of cover.
+     */
+    const pictureUp = firstFrameRef.current || playbackProgressRef.current;
+    // …but the opening seconds are still fair game: a stated quality has to be
+    // honourable, and the item is a second old. See `QUALITY_SEAT_WINDOW_MS`.
+    const seatWindowOpen =
+      openedAtRef.current !== 0 &&
+      Date.now() - openedAtRef.current <= QUALITY_SEAT_WINDOW_MS;
+    const maySeat = !pictureUp || seatWindowOpen;
     for (const label of wanted) {
       const own = findLabel(srcIndexRef.current, label);
       if (own >= 0) {
+        setMissingQuality(null);
+        if (!maySeat) return;
         qualitySelRef.current = { src: srcIndexRef.current, v: own };
         setQualitySel(qualitySelRef.current);
         return;
@@ -4250,6 +4456,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       for (let si = 0; si < sourcesRef.current.length; si++) {
         const vi = findLabel(si, label);
         if (vi >= 0) {
+          setMissingQuality(null);
+          if (!maySeat) return;
           qualitySelRef.current = { src: si, v: vi };
           setQualitySel(qualitySelRef.current);
           // The source moves with the rung — the load effect below replaces
@@ -4259,6 +4467,22 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         }
       }
     }
+    /**
+     * NOTHING OFFERS IT — AND THAT IS SAID, ONCE IT IS KNOWN (2 Dec).
+     *
+     * "If 720p is not available anywhere then we can say it's not available."
+     * The claim needs EVERY source's ladder READ: `undefined` is "not asked"
+     * (this file reads only the active source eagerly) and `[]` is "asked, it
+     * has none". A master that timed out is unknown, never absent, so it must
+     * not produce a note that says the rung does not exist.
+     *
+     * The label named is the STATED setting — the last candidate — because that
+     * is the line the viewer typed in Settings and the one they can act on.
+     */
+    const list = sourcesRef.current;
+    const allRead =
+      list.length > 0 && list.every((_, i) => variantsRef.current[i] !== undefined);
+    setMissingQuality(allRead ? wanted[wanted.length - 1] : null);
   }, [variantsBySource, sources, srcIndex]);
 
   const onPickSource = useCallback(
@@ -5369,6 +5593,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       qualityPhase,
       liveHeight,
       variantsBySource,
+      qualityNotice,
+      missingQuality,
       tracks,
       trackIndex,
     });

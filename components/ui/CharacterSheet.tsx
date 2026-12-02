@@ -69,6 +69,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Image } from 'expo-image';
 import { openAnime, pushOnce } from '@/lib/nav/pushOnce';
+import { openIfWatchable } from '@/lib/media/open';
 import {
   Modal,
   PanResponder,
@@ -973,12 +974,16 @@ function Appearances({
             <Pressable
               key={m.id}
               onPress={() => {
-                // Close first, then navigate. A `Modal` is its own window, so
-                // pushing a route with one still open leaves it floating over the
-                // new screen until something clears it.
-                onOpen();
-                // Guarded — see `lib/nav/pushOnce.ts`.
-                openAnime(m.id);
+                // A manga role is not something this app can play: say so and
+                // leave the sheet open — see `lib/media/open.ts`.
+                openIfWatchable(m, () => {
+                  // Close first, then navigate. A `Modal` is its own window, so
+                  // pushing a route with one still open leaves it floating over
+                  // the new screen until something clears it.
+                  onOpen();
+                  // Guarded — see `lib/nav/pushOnce.ts`.
+                  openAnime(m.id);
+                });
               }}
               accessibilityRole="button"
               accessibilityLabel={isCurrent ? `${title}, the anime you are viewing` : title}

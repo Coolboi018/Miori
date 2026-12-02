@@ -227,6 +227,19 @@ export function useSearchResults(
     queryFn: () => searchAnime(query, page, SEARCH_PAGE_SIZE),
     enabled: enabled && key.length >= 3,
     placeholderData: keepPreviousData,
+    /**
+     * TYPING THE SAME THING AGAIN SHOULD BE FREE (2 Dec).
+     *
+     * The default 60s served most of this already, but search is the one screen
+     * whose result set is IDEMPOTENT: `"cowboy bebop"` page 1 is the same
+     * answer in an hour, and the omnibox and the tab share this key — so a
+     * prefix typed in the bar and then again in the tab was two requests across
+     * a minute's gap. Five minutes covers a session's worth of back-and-forth
+     * without keeping yesterday's query on offer. (`search` is still NOT
+     * restored from disk on launch — see `persister.ts` — so this window starts
+     * at the first request of the session, not at boot.)
+     */
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -326,6 +339,21 @@ export function useCharacters(
     queryKey: qk.characters(id),
     queryFn: () => fetchCharacters(id),
     enabled,
+    /**
+     * THE CAST IS THE LEAST MOVING THING ON THE DETAIL PAGE (2 Dec).
+     *
+     * It inherited the 60s default, which for a finished show is a request that
+     * cannot return anything new — a billing of two dozen voice actors does not
+     * change when you look at it, and a sequel's cast is announced once. Ten
+     * minutes matches `useCharacter`'s own window, so the cast tab and the sheet
+     * it opens age together, and a second visit in one sitting costs nothing.
+     *
+     * Not the seven-day window `mediaStaleTime` gives a FINISHED title, because
+     * an airing show genuinely does gain cast as it goes — the same reason that
+     * helper splits on status, applied to the one payload where carrying the
+     * status lookup would cost a second request.
+     */
+    staleTime: 10 * 60_000,
   });
 }
 

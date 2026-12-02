@@ -44,6 +44,22 @@ export const qk = {
     ['browse', filtersKey(filters), page] as const,
 
   /**
+   * One "see all" grid: explore's status / format / genre pages.
+   *
+   * Keyed on the KIND and the VALUE, not on the fetching function, so
+   * `['browsePage', 'genre', 'Action']` is one entry however many times the
+   * screen is entered — that is what makes leaving and coming back free, and it
+   * is why these pages can now be persisted and swept like everything else.
+   *
+   * NOT under `['browse', …]`: that key is the FILTERED explore grid, whose
+   * filter object already encodes a format or a genre. Sharing the prefix would
+   * make a pull-to-refresh on one invalidate the other, which is the per-key
+   * precision the rest of this file is careful about.
+   */
+  browsePage: (kind: 'status' | 'format' | 'genre', value: string) =>
+    ['browsePage', kind, value] as const,
+
+  /**
    * One local day of airing schedule, keyed on local midnight in seconds.
    *
    * Per day rather than per week on purpose, and not only for the request

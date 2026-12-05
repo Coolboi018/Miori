@@ -402,10 +402,54 @@ export async function gql<T>(
 }
 
 /**
- * How much of the minute's allowance is left. Read by the debug panel only.
+ * The budget as a snapshot, for the Diagnostics panel.
+ *
+ * THE OLD READOUT ANSWERED ONE QUESTION OUT OF THREE. `budgetRemaining` said how
+ * many slots were left and nothing else, so a screen that was waiting had no way
+ * to show WHY — "24 left" looks identical while a request is admitted
+ * immediately and while it sits behind a full window. `used` and `nextSlotMs` are
+ * the two numbers that tell those apart.
+ *
+ * `nextSlotMs` is 0 while there is room, and the exact wait when there is not:
+ * the window frees one slot when the OLDEST request ages out. It is the same
+ * arithmetic as `budgetDelay`, deliberately not a second copy of it.
+ *
+ * Read-only. The prune below is the same one `budgetDelay` does, and it is
+ * idempotent — dropping entries that have aged out of the window cannot change
+ * the answer for anyone else.
  */
-export function budgetRemaining(): number {
+export interface BudgetStatus {
+  /** The ceiling, i.e. `BUDGET_MAX`. */
+  limit: number;
+  /** How long the window is, in ms. */
+  windowMs: number;
+  /** Requests spent inside the current window. */
+  used: number;
+  /** Requests left before admission starts waiting. */
+  remaining: number;
+  /** How long until the oldest request ages out, or 0 when there is room. */
+  nextSlotMs: number;
+}
+
+export function budgetStatus(): BudgetStatus {
   const now = Date.now();
   while (sentAt.length > 0 && now - sentAt[0] >= BUDGET_WINDOW_MS) sentAt.shift();
-  return Math.max(0, BUDGET_MAX - sentAt.length);
+  const remaining = Math.max(0, BUDGET_MAX - sentAt.length);
+  return {
+    limit: BUDGET_MAX,
+    windowMs: BUDGET_WINDOW_MS,
+    used: sentAt.length,
+    remaining,
+    nextSlotMs: remaining > 0 ? 0 : Math.max(0, sentAt[0] + BUDGET_WINDOW_MS - now),
+  };
+}
+
+/**
+ * How much of the minute's allowance is left.
+ *
+ * Kept as the narrow read for callers that only ask that one question; the
+ * Diagnostics panel uses `budgetStatus` above.
+ */
+export function budgetRemaining(): number {
+  return budgetStatus().remaining;
 }

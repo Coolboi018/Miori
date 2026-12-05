@@ -3,11 +3,13 @@ import { Image } from 'expo-image';
 import {
   ActivityIndicator,
   Animated,
+  FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -15,18 +17,11 @@ import { useTheme } from '@/lib/ui/useTheme';
 import { font, radii, spacing } from '@/lib/ui/tokens';
 import { AppIcon } from '@/components/ui/AppIcon';
 
-import { getToken } from '@/lib/anilist/auth';
 import { updateBrowsing } from '@/lib/presence/discord';
 import { pushOnce, openAnime as openAnimeNav } from '@/lib/nav/pushOnce';
 import { openCharacterSheet } from '@/lib/anime/characterSheet';
-import {
-  fetchProfile,
-  fetchMediaList,
-  type ProfileData,
-  type MediaListEntry,
-  type FavouriteAnime,
-  type FavouriteCharacter,
-} from '@/lib/anilist/lists';
+import type { MediaListEntry, FavouriteAnime, FavouriteCharacter } from '@/lib/anilist/lists';
+import { useMediaList, useProfile } from '@/lib/query/profileLists';
 
 const TABS = [
   { key: 'overview', label: 'Overview' },
@@ -40,6 +35,15 @@ const TABS = [
 
 type TabKey = (typeof TABS)[number]['key'];
 
+/**
+ * A stable empty array for Overview, which draws no rows.
+ *
+ * `data={[]}` inline would be a NEW array every render, and FlatList compares
+ * `data` by identity — so a fresh literal turns every parent render into a full
+ * re-diff of a list that has nothing in it.
+ */
+const NO_ITEMS: MediaListEntry[] = [];
+
 export default function ProfileScreen() {
   const { color } = useTheme();
   const insets = useSafeAreaInsets();
@@ -47,31 +51,22 @@ export default function ProfileScreen() {
   const params = useLocalSearchParams<{ tab?: string }>();
   const initialTab = (params.tab as TabKey) ?? 'overview';
 
-  const [profile, setProfile] = useState<ProfileData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<TabKey>(initialTab);
-  const [list, setList] = useState<MediaListEntry[]>([]);
-  const [listLoading, setListLoading] = useState(false);
+  /**
+   * THE PROFILE IS A QUERY NOW, not an effect with its own loading flag.
+   *
+   * The effect version asked on every mount — come back from a title and the
+   * whole profile (stats, favourites, banner) crossed the wire again — showed a
+   * full-screen spinner while it did, and asked for `id`/`name`/`avatar` a
+   * second time while `useViewer` already held them. As a query it is one cache
+   * entry with the app's normal rules: five minutes of freshness, no retry on an
+   * auth failure, and a sign-out that clears it (see `ACCOUNT_SCOPED_KEYS`).
+   *
+   * `null` is signed out; `undefined` is still asking. The two are different
+   * screens below, which is why they are not collapsed.
+   */
+  const { profile, loading: profileLoading, error } = useProfile();
 
-  useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        const token = await getToken();
-        if (!token) throw new Error('Not logged in');
-        const p = await fetchProfile(token);
-        if (alive) setProfile(p);
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : 'Failed to load profile');
-      } finally {
-        if (alive) setLoading(false);
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, []);
+  const [tab, setTab] = useState<TabKey>(initialTab);
 
   // Fade-in for the profile content once it arrives.
   const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -87,14 +82,27 @@ export default function ProfileScreen() {
     }
   }, [profile, fadeAnim, avatarScale]);
 
-  // Discord presence: browsing the AniList profile. The focus callback runs while
-  // `profile` may still be null (first load), so a second effect re-fires when it
-  // arrives — same shape as the details page.
-  //
-  // When there is no logged-in account (or the fetch failed) we still assert a
-  // card of our own instead of leaving the previous screen's card on the profile
-  // — "Profile" with no artwork/button. A stale card lingering over a screen
-  // that has its own identity is worse than a generic one.
+  /**
+   * Discord presence: browsing the AniList profile, asserted ONCE per change.
+   *
+   * `useFocusEffect` re-runs its callback whenever THAT CALLBACK's identity
+   * changes while the screen is focused, and this one depends on `profile` and
+   * `loading` — so it already covers the case a second effect was here for:
+   * the screen focuses while `profile` is still null (first load), then the
+   * profile arrives and the callback is a new function, so presence re-asserts
+   * with the name and the avatar.
+   *
+   * A plain `useEffect` with the same body sat beside this one and was pure
+   * duplication: two identical presence writes on arrival and two more every
+   * time the screen regained focus. Removed — not a request AniList counts, but
+   * two frames into the gateway for one card is the same waste in the place the
+   * user is least likely to look for it.
+   *
+   * When there is no logged-in account (or the fetch failed) we still assert a
+   * card of our own instead of leaving the previous screen's card on the profile
+   * — "Profile" with no artwork/button. A stale card lingering over a screen
+   * that has its own identity is worse than a generic one.
+   */
   useFocusEffect(
     useCallback(() => {
       if (profile) {
@@ -104,48 +112,88 @@ export default function ProfileScreen() {
           pageUrl: `https://anilist.co/user/${profile.name}`,
           buttonLabel: 'View Profile',
         });
-      } else if (!loading) {
+      } else if (!profileLoading) {
         updateBrowsing('Profile');
       }
-    }, [profile, loading])
+    }, [profile, profileLoading])
   );
-  useEffect(() => {
-    if (profile) {
-      updateBrowsing(profile.name, {
-        artKey: `u${profile.id}`,
-        artUrl: profile.avatar ?? '',
-        pageUrl: `https://anilist.co/user/${profile.name}`,
-        buttonLabel: 'View Profile',
-      });
-    } else if (!loading) {
-      updateBrowsing('Profile');
-    }
-  }, [profile, loading]);
-  const loadList = useCallback(async (status: string) => {
-    if (!profile) return;
-    setListLoading(true);
-    try {
-      const token = await getToken();
-      if (!token) throw new Error('Not logged in');
-      const entries = await fetchMediaList(token, profile.id, status);
-      setList(entries);
-    } catch {
-      setList([]);
-    } finally {
-      setListLoading(false);
-    }
-  }, [profile]);
-
-  useEffect(() => {
-    if (tab === 'overview') return;
-    void loadList(tab);
-  }, [tab, loadList]);
+  /**
+   * ONE STATUS LIST, PAGED.
+   *
+   * This used to fetch the WHOLE status and draw it with `list.map(...)` inside a
+   * ScrollView. A 900-title Completed list was therefore one large response and
+   * 900 mounted tiles at once — the memory and image cost of the screen a heavy
+   * user opens first.
+   *
+   * Now the query asks for 50 entries (AniList's `chunk`/`perChunk`, the only
+   * paging that connection offers) and the FlatList appends the next page as the
+   * grid reaches the end. Two things follow for free: the cache keeps page 1 per
+   * tab (so a tab flick inside two minutes is a paint, not a request), and the
+   * screen can never outrun its own data — a rapid tab switch used to be able to
+   * apply Watching's answer under a Planning header, which is now impossible
+   * because each tab owns its own query key.
+   *
+   * `enabled` excludes Overview: that tab reads the profile payload (stats and
+   * favourites) and must not also ask for a status list.
+   */
+  const listQuery = useMediaList(profile?.id ?? null, tab, {
+    enabled: profile != null && tab !== 'overview',
+  });
+  const list = listQuery.entries;
 
   const openAnime = useCallback((id: number) => {
     openAnimeNav(id);
   }, []);
 
-  if (loading) {
+  /**
+   * The tile width, computed rather than a percentage.
+   *
+   * The old grid was `flexWrap` + `width: '30%'` inside a ScrollView. A
+   * FlatList with `numColumns` lays rows out itself, so each cell needs a real
+   * width — one that subtracts the two page insets and the two gaps from the
+   * screen, exactly like the wrapped version did with `space-between`.
+   */
+  const { width } = useWindowDimensions();
+  const cellWidth = Math.floor((width - spacing.lg * 2 - spacing.md * 2) / 3);
+
+  const renderItem = useCallback(
+    ({ item: e }: { item: MediaListEntry }) => {
+      const dotColor =
+        e.mediaStatus === 'RELEASING'
+          ? color.status.success
+          : e.mediaStatus === 'NOT_YET_RELEASED'
+            ? color.status.info
+            : color.text.muted;
+      return (
+        <Pressable
+          onPress={() => openAnime(e.id)}
+          style={({ pressed }) => [
+            styles.gridItem,
+            { width: cellWidth, opacity: pressed ? 0.7 : 1 },
+          ]}
+        >
+          {e.cover ? (
+            <Image source={{ uri: e.cover }} style={styles.gridCover} contentFit="cover" />
+          ) : (
+            <View style={[styles.gridCover, { backgroundColor: color.bg.surface }]} />
+          )}
+          <Text style={[styles.gridTitle, { color: color.text.primary }]} numberOfLines={1}>
+            {e.title}
+          </Text>
+          <View style={styles.gridMetaRow}>
+            <View style={[styles.gridDot, { backgroundColor: dotColor }]} />
+            <Text style={[styles.gridMeta, { color: color.text.muted }]}>
+              {e.progress}
+              {e.episodes ? `/${e.episodes}` : ''} · {e.score ? e.score.toFixed(1) : '—'}
+            </Text>
+          </View>
+        </Pressable>
+      );
+    },
+    [cellWidth, color, openAnime]
+  );
+
+  if (profileLoading) {
     return (
       <View
         style={[
@@ -220,7 +268,26 @@ export default function ProfileScreen() {
   return (
     <View style={[styles.root, { backgroundColor: color.bg.primary }]}>
       <Animated.View style={{ flex: 1, opacity: fadeAnim }}>
-      <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}>
+      <FlatList
+        key={tab}
+        data={tab === 'overview' ? NO_ITEMS : list}
+        keyExtractor={(e) => String(e.id)}
+        numColumns={3}
+        renderItem={renderItem}
+        columnWrapperStyle={styles.gridRow}
+        contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
+        onEndReached={listQuery.loadMore}
+        onEndReachedThreshold={0.6}
+        showsVerticalScrollIndicator={false}
+        ListFooterComponent={
+          listQuery.loadingMore ? (
+            <View style={{ paddingVertical: spacing.lg, alignItems: 'center' }}>
+              <ActivityIndicator size="small" color={color.accent.base} />
+            </View>
+          ) : undefined
+        }
+        ListHeaderComponent={
+          <>
         {/* Hero */}
         <View style={styles.hero}>
           {profile.banner ? (
@@ -285,6 +352,15 @@ export default function ProfileScreen() {
           })}
         </ScrollView>
 
+        {tab !== 'overview' ? <View style={{ height: spacing.md }} /> : null}
+
+        {/*
+          The header carries every non-grid block, and the grid itself is the
+          list: the rows are virtualised by FlatList, so a 900-entry Completed
+          list mounts only what is on screen instead of every tile at once.
+          Overview draws no rows at all — its content is favourites rails, which
+          belong in the header.
+        */}
         {tab === 'overview' ? (
           <View style={{ paddingHorizontal: spacing.lg }}>
             <Section title="Favourite anime" color={color}>
@@ -294,45 +370,21 @@ export default function ProfileScreen() {
               <CharacterList items={profile.favourites.characters} color={color} />
             </Section>
           </View>
-        ) : listLoading ? (
+        ) : listQuery.error && list.length === 0 ? (
+          <Text style={[styles.loading, { color: color.status.danger, marginTop: spacing.lg }]}>
+            {listQuery.error}
+          </Text>
+        ) : listQuery.loading ? (
           <View style={{ alignItems: 'center', marginTop: spacing.xl, gap: spacing.sm }}>
             <ActivityIndicator size="small" color={color.accent.base} />
             <Text style={[styles.loading, { color: color.text.muted }]}>Loading…</Text>
           </View>
         ) : list.length === 0 ? (
           <Text style={[styles.loading, { color: color.text.muted, marginTop: spacing.xl }]}>Nothing here yet.</Text>
-        ) : (
-          <View style={styles.grid}>
-            {list.map((e, i) => {
-              const dotColor =
-                e.mediaStatus === 'RELEASING'
-                  ? color.status.success
-                  : e.mediaStatus === 'NOT_YET_RELEASED'
-                    ? color.status.info
-                    : color.text.muted;
-              return (
-              <Pressable key={`${e.id}-${i}`} onPress={() => openAnime(e.id)} style={({ pressed }) => [styles.gridItem, { opacity: pressed ? 0.7 : 1 }]}>
-                {e.cover ? (
-                  <Image source={{ uri: e.cover }} style={styles.gridCover} contentFit="cover" />
-                ) : (
-                  <View style={[styles.gridCover, { backgroundColor: color.bg.surface }]} />
-                )}
-                <Text style={[styles.gridTitle, { color: color.text.primary }]} numberOfLines={1}>
-                  {e.title}
-                </Text>
-                <View style={styles.gridMetaRow}>
-                  <View style={[styles.gridDot, { backgroundColor: dotColor }]} />
-                  <Text style={[styles.gridMeta, { color: color.text.muted }]}>
-                    {e.progress}
-                    {e.episodes ? `/${e.episodes}` : ''} · {e.score ? e.score.toFixed(1) : '—'}
-                  </Text>
-                </View>
-              </Pressable>
-              );
-            })}
-          </View>
-        )}
-      </ScrollView>
+        ) : null}
+          </>
+        }
+      />
       </Animated.View>
     </View>
   );
@@ -476,7 +528,7 @@ const styles = StyleSheet.create({
   charCard: { width: 80, marginRight: spacing.md, alignItems: 'center' },
   charImg: { width: 72, height: 72, borderRadius: 36, marginBottom: spacing.xs },
   charName: { fontSize: 11, fontFamily: font.medium, textAlign: 'center', lineHeight: 14 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: spacing.lg, gap: spacing.md, marginTop: spacing.md },
+  gridRow: { gap: spacing.md, paddingHorizontal: spacing.lg },
   gridItem: { width: '30%' },
   gridCover: { width: '100%', aspectRatio: 2 / 3, borderRadius: radii.md, marginBottom: spacing.xs },
   gridTitle: { fontSize: 12, fontFamily: font.medium, lineHeight: 15 },

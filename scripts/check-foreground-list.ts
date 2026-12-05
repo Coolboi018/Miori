@@ -25,6 +25,17 @@
  * into "refetch everything" or "refetch nothing" without any type error or
  * lint complaint.
  *
+ * THE AGE FLOOR, added 29 Nov. This is no longer "fetched ALWAYS": the slice
+ * bypasses `staleTime` but not the resume floor. `refreshUserListOnForeground`
+ * only asks for a slice whose data is older than 90 seconds, so a glance at a
+ * notification — which returns to 'active' with everything a second old — costs
+ * nothing. The absence half of that rule is measured in `app/_layout.tsx`; the
+ * age half is this module's, and it is what the cases below pin.
+ *
+ * So each fixture that EXPECTS a fetch is backdated first, and the last case
+ * pins the floor: a second return moments later, with every slice fresh, must
+ * fetch nothing at all.
+ *
  * Run with:  npx tsx scripts/check-foreground-list.ts
  */
 import { QueryObserver } from '@tanstack/react-query';
@@ -42,6 +53,18 @@ function check(name: string, pass: boolean, detail = '') {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Backdate a query's data past the 90s list floor, without fetching it.
+ *
+ * The fixtures subscribe with `staleTime: Infinity` and answer immediately, so
+ * without this every one of them is "data from a moment ago" — which the force
+ * refresh now correctly leaves alone. `dataUpdatedAt` is the field it reads.
+ */
+function age(key: readonly unknown[], ms = 2 * 60_000) {
+  const q = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  q?.setState({ dataUpdatedAt: Date.now() - ms });
+}
 
 /** Zeroes the counters between the setup fetches and the decision under test. */
 const counts: Record<string, number> = {};
@@ -81,6 +104,12 @@ async function main() {
 
   await settle(); // absorbs the subscribe-time first fetches
   Object.keys(counts).forEach((k) => (counts[k] = 0));
+
+  // Past the age floor, so the force refresh is allowed to ask — the floor is
+  // what the LAST case below tests.
+  for (const key of [['home', 42, '10'], ['home', 'anon', '10'], ['media', 7], ['listEntry', 9], ['listEntry', 11], ['viewer']]) {
+    age(key);
+  }
 
   await refreshUserListOnForeground();
   await settle();
@@ -126,6 +155,24 @@ async function main() {
     'the stale sweep does not re-fetch what the list refresh just covered',
     counts.home === 1 && counts.entry === 1 && counts.viewer === 1,
     JSON.stringify(counts)
+  );
+
+  // ---- the age floor ------------------------------------------------------
+  // Every slice is fresh NOW, so a second return moments later must ask for
+  // nothing. This is the glance at a notification: without the floor it was a
+  // forced request per mounted list slice, which is where "a resume uses many
+  // requests" came from.
+  //
+  // Mutation-tested 29 Nov: replace the `olderThan(q, RESUME_LIST_MIN_AGE_MS)`
+  // filter in `lib/query/client.ts` with `() => true` and this case fails with
+  // `{"home":1,"entry":1,"viewer":1}` — the forced refresh, back.
+  Object.keys(counts).forEach((k) => (counts[k] = 0));
+  await refreshUserListOnForeground();
+  await settle();
+  check(
+    'a second return moments later force-fetches nothing',
+    Object.values(counts).every((n) => !n),
+    `fetched ${JSON.stringify(counts)} — the glance was treated as a resume`
   );
 
   home.destroy();

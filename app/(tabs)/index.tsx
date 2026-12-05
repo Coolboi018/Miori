@@ -110,12 +110,15 @@ export default function HomeScreen() {
   const { color } = useTheme();
 
   /**
-   * Build the other tabs while the app is idle, so tapping one is a z-index
-   * change rather than a mount. Lived here rather than inside `<Tabs>` because a
-   * navigator rejects any child that is not a Screen — and home is the initial
-   * route, so it is the one screen guaranteed to be mounted before a tap. See
-   * `lib/ui/usePreloadTabs.ts` for why the work is deferred rather than done at
-   * boot.
+   * Build the SEARCH tab while the app is idle, so tapping it is a z-index
+   * change rather than a mount. Explore and schedule are NOT built here: their
+   * mounts spend their own AniList requests, so they are paid when the user
+   * actually opens them (29 Nov). See `lib/ui/usePreloadTabs.ts` for why search
+   * is the only tab where this is free.
+   *
+   * Lived here rather than inside `<Tabs>` because a navigator rejects any
+   * child that is not a Screen — and home is the initial route, so it is the
+   * one screen guaranteed to be mounted before a tap.
    */
   usePreloadTabs();
 

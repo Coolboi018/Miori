@@ -120,6 +120,29 @@ export const qk = {
   genres: () => ['genres'] as const,
 
   /**
+   * The signed-in account's own profile: stats and favourites.
+   *
+   * ACCOUNT-SCOPED, and keyed with no id for the same reason `viewer` is: the
+   * only two transitions that can change whose profile this is (sign in, sign
+   * out) replace it explicitly, so a second key would only add a way for the
+   * copy and the account to disagree. `NO_RESTORE` keeps it off disk — stats
+   * and favourites are per-user, and a restored one would paint a previous
+   * account's numbers for a frame.
+   */
+  profile: () => ['profile'] as const,
+
+  /**
+   * ONE PAGE of one status list, for one account.
+   *
+   * `userId` is in the key because a list belongs to an account — the same
+   * `COMPLETED` for two accounts is two different answers. `page` is NOT: the
+   * pager appends pages under one key (`useInfiniteQuery`), which is what lets
+   * a second visit paint page 1 from cache instead of refetching it.
+   */
+  mediaList: (userId: number, status: string) =>
+    ['mediaList', userId, status] as const,
+
+  /**
    * The signed-in account's own name and avatar.
    *
    * Account-scoped, so it is written by `completeSignIn` (which has just fetched it

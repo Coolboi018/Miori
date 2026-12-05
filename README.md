@@ -16,6 +16,7 @@ Miori is a mobile anime streaming application with a **modular extension system*
 > **Miori Repo:** [https://github.com/Coolboi018/Miori](https://github.com/Coolboi018/Miori)  
 > **Miori-Extensions Repo:** [https://github.com/Coolboi018/Miori-Extensions](https://github.com/Coolboi018/Miori-Extensions)  
 > **License:** MIT  
+> **Current release:** v1.1.1  
 > **Platform:** Android (APK), Web (Expo)
 
 ---
@@ -90,11 +91,13 @@ If you want to add a custom extension to Miori:
 
 ## 📸 Screenshots
 
-| Light Mode                                                                  | Dark Mode                                                                   |
-| --------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| <img src="https://github.com/user-attachments/assets/example1" width="300"> | <img src="https://github.com/user-attachments/assets/example2" width="300"> |
+| Home | Details |
+| ---- | ------- |
+| <img src="assets/screenshots/home.jpg" width="260" alt="Home — discovery rails and continue watching"> | <img src="assets/screenshots/details.jpg" width="260" alt="Anime details — title, score, synopsis and tracking state"> |
 
-_(Add your own screenshots by replacing the URLs with actual image paths in your repo.)_
+| Search | Profile |
+| ------ | ------- |
+| <img src="assets/screenshots/search.jpg" width="260" alt="Search — popular searches and quick chips"> | <img src="assets/screenshots/profile.jpg" width="260" alt="AniList profile — stats, favourites and status lists"> |
 
 ---
 

@@ -69,6 +69,8 @@ import type { TileStyleKey } from '@/lib/settings/store';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { SectionLink } from '@/components/ui/SectionLink';
 import { openListSheet, LIST_LONG_PRESS_MS } from '@/lib/list/listSheet';
+import { ANIME_ONLY_NOTICE, isWatchable } from '@/lib/anime/watchable';
+import { showNotice } from '@/lib/ui/notice';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { formatLabel } from './format';
 
@@ -330,7 +332,16 @@ const ChartRow = memo(function ChartRow({
   // be fresh per render and re-render all fourteen rows on every section
   // update. `onSelect` is stable (see PosterCard's note), `media` is a
   // cached object — this useCallback holds.
-  const press = useCallback(() => onSelect(media), [onSelect, media]);
+  const press = useCallback(() => {
+    // Anime only — see `lib/anime/watchable.ts`. This row is the ranked chart,
+    // and a chart entry that cannot be opened must say so rather than land on a
+    // detail screen whose query answered `null`.
+    if (!isWatchable(media)) {
+      showNotice(ANIME_ONLY_NOTICE);
+      return;
+    }
+    onSelect(media);
+  }, [onSelect, media]);
 
   return (
     <RoundedPressable

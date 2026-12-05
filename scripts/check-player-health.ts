@@ -780,7 +780,8 @@ check(
 check(
   'a moving clock lifts the load stage even without the first-frame event',
   /const pictureUp = firstFrame \|\| playbackProgress;/.test(screen) &&
-    /const loadStageUp = \(!pictureUp \|\| switchPending \|\| resumeSeeking\)/.test(screen),
+    /const loadStageUp = transition === 'opening';/.test(screen) &&
+    /const transition = transitionPhase\(\{/.test(screen),
   'onFirstFrameRender can be missed (Expo Go, a VideoView remount), and the episode then plays behind a stage that never lifts'
 );
 check(
@@ -799,10 +800,11 @@ check(
   'a quality or source change is a FETCH of the item already loaded — three transport buttons over the cover describe the item being replaced'
 );
 check(
-  'a re-open waits out the resume seek before it shows any chrome',
+  'a re-open shows the RING for its resume seek, not the whole cover (5 Dec)',
   /resumeSeekIssuedAtRef\.current = now;[\s\S]{0,120}setResumeSeeking\(true\)/.test(screen) &&
-    /const loadStageUp = \(!pictureUp \|\| switchPending \|\| resumeSeeking\)/.test(screen),
-  'a replace renders the OPENING frame first and seeks back after it, so without this the transport appears over a player still jumping to where the viewer was'
+    /transitionPhase\(\{[\s\S]{0,260}?resumeSeeking,/.test(screen) &&
+    !/loadStageUp = \(!pictureUp \|\| switchPending \|\| resumeSeeking\)/.test(screen),
+  'a replace renders the OPENING frame first and seeks back after it; a cover over that rendered frame is what hid the centre spinner during every change'
 );
 check(
   'a source pick is not undone by the remembered rung',

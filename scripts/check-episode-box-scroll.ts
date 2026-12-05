@@ -1,35 +1,21 @@
 /**
- * The watch page's episode box must be reachable, and the page must be the only
- * thing that scrolls.
+ * The fullscreen episode panel must be its own scroller, and the player must
+ * not put a page scroller above it.
  *
- * WHY THIS NEEDS A CHECK. The box shipped broken and the symptom was invisible
- * to every tool in the repo — it types, lints and bundles, and the failure only
- * exists on Android, only on a drag, and only as "that part doesn't move".
- * Three fixes were tried in sequence and TWO OF THEM MADE IT WORSE:
+ * RE-ANCHORED 5 DEC. This file used to read `app/watch/[id]/[ep].tsx` and assert
+ * that the episode box was a plain View whose rows the PAGE carried. That page
+ * is now a six-line stub that renders `PlayerScreen`; the episode list is
+ * `EpisodePanel`'s own FlatList inside a full-height side panel. The old anchors
+ * matched nothing, so every check reported "not found" — a stale test, not a
+ * broken app.
  *
- *   1. `nestedScrollEnabled`. Never the answer. On RN 0.86 it maps only to
- *      `ViewCompat.setNestedScrollingEnabled`, and a plain ScrollView is not a
- *      NestedScrollingParent, so there is nothing to join.
- *   2. `FlatList` → `ScrollView`. Silenced RN's nesting error and deleted a
- *      `scrollToIndex` measure race. Did NOT make it scroll.
- *   3. `scrollEnabled={false}`. Silences the nesting error too — by turning the
- *      box into a non-scroller that clips rows off the bottom with no scrollbar.
- *      The bug wearing a disguise, and the reason this file exists.
- *
- * THE ACTUAL DEFECT IS THE NESTING, NOT THE SCROLL VIEW. The page already
- * scrolls. `ReactScrollView.onInterceptTouchEvent` is asked on the way DOWN
- * from the root and returns true the moment the drag passes touch slop, so the
- * OUTERMOST scroller wins every time and the inner one never starts. The drawer
- * was fixed by moving itself outside the page; this box cannot move outside — it
- * belongs inline, under its own heading — so it takes the other half of that
- * answer: ONE SCROLLER PER SCREEN. The box is a plain `View` sized by its rows
- * and the page carries them.
- *
- * WHY A MODEL AND NOT A COMPONENT TEST. There is no runner and no renderer
- * here, and the defect is not in rendering — it is in WHICH element wraps the
- * rows and in two numbers on two styles. Both are read out of the real source
- * below and fed to a model of the gesture rule. The old shape is run through the
- * same model, because a check that cannot come out false is worthless.
+ * WHY THIS STILL NEEDS A CHECK. Android's `ReactScrollView.onInterceptTouchEvent`
+ * runs from the root DOWN, so the OUTERMOST scroller wins. A nested vertical
+ * scroller never moves: the page eats the drag and its rows past the fold are
+ * unreachable, with no error and no scrollbar. The fullscreen player has no page
+ * scroll view at all, which is the arrangement that makes the panel safe; this
+ * file pins that arrangement, the panel's list configuration, and the measured
+ * open-scroll.
  *
  * Run with:  npx tsx scripts/check-episode-box-scroll.ts
  */
@@ -65,95 +51,63 @@ interface Verdict {
 /**
  * Who owns a vertical drag that starts inside the innermost scroller.
  *
- * Android's rule, and it is not "the deepest one wins": `onInterceptTouchEvent`
- * runs from the root DOWN, so the outermost scroller intercepts first and
- * cancels the child. Only when that outer one cannot move does the gesture
- * reach the next one down.
- *
  * ⚠️ THE `boxReachable` COLUMN IS THE WHOLE POINT. A chain of one scroller
- * always scrolls — that is the page, and it is correct. The defect is not "the
- * drag did nothing", it is "a second scroller existed and the page ate its
- * drags while its rows sat unreachable". So the question is not whether
- * something scrolled but whether the BOX'S OWN rows were ever in a scroller the
- * user could reach, and the only arrangement where they are is the one where
- * the box is not a scroller at all and its rows are simply page content.
+ * always scrolls — that is the panel, and it is correct. The defect is not "the
+ * drag did nothing", it is "a second scroller existed above and the outer one
+ * ate its drags while its rows sat unreachable".
  */
 function dragVerdict(chain: Scroller[]): Verdict & { boxReachable: boolean } {
+  const boxAt = chain.findIndex((c) => c.name === 'box');
+  // The box's rows are only reachable if nothing ABOVE it claims the drag.
+  // An outer scroller that cannot move is not a claimant.
+  const boxReachable =
+    boxAt !== -1 && !chain.slice(0, boxAt).some((c) => c.enabled && c.canScroll);
   for (let i = 0; i < chain.length; i++) {
     const s = chain[i];
     if (s.enabled && s.canScroll) {
       const outer = chain.slice(0, i).find((c) => c.enabled && c.canScroll);
-      return {
-        scrolls: s.name,
-        chainsInto: outer?.name ?? null,
-        // The box's rows are only reachable if the box is NOT a scroller of its
-        // own — otherwise every drag on it is claimed by whatever is above.
-        boxReachable: !chain.some((c) => c.name === 'box' && c.enabled),
-      };
+      return { scrolls: s.name, chainsInto: outer?.name ?? null, boxReachable };
     }
   }
   return { scrolls: null, chainsInto: null, boxReachable: false };
 }
 
 /**
- * Does the episode box actually overflow its 480pt cap?
- *
- * Modelled from the tokens rather than hard-coded: `numChip` is 64 wide at
- * `bannerRatio` 16/9 (36pt tall) and `body` carries `spacing.md` of vertical
- * padding around a 19pt title and 16pt synopsis lines, so a full row runs
- * ~65-80pt. Ten of them do not fit in 480. This is the arithmetic that made the
- * cap a bug rather than a constraint: rows were being clipped AND unreachable.
+ * Does a long episode list overflow the panel? 65-80pt rows in a landscape
+ * window easily pass the fold, which is why the list has to scroll at all.
  */
 function boxOverflows(rows: number): boolean {
   const ROW_MIN = 65;
   const ROW_MAX = 80;
-  const BOX_H = 480;
-  // The honest answer is "it might"; the check pins the case that matters, which
-  // is a FULL page, since that is what a long or fully-aired series shows.
-  return rows * ROW_MAX > BOX_H;
+  const VIEWPORT_H = 420;
+  return rows * ROW_MIN > VIEWPORT_H || rows * ROW_MAX > VIEWPORT_H;
 }
 
 // ---------------------------------------------------------------------------
-// What the source file actually says
+// What the source files actually say
 // ---------------------------------------------------------------------------
 
 const root = process.cwd();
-const watch = readFileSync(`${root}/app/watch/[id]/[ep].tsx`, 'utf8');
+const player = readFileSync(`${root}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8');
+const panel = readFileSync(`${root}/components/player/fullscreen/EpisodePanel.tsx`, 'utf8');
 
 /**
  * The source with its comments removed.
  *
  * ⚠️ NOT OPTIONAL. These rules are asserted against source text, and this file
- * *documents* the anti-patterns it forbids — `flex: 1`, `boxY.current = null`,
- * the word `ScrollView`. Matching the prose would mean a check that goes red
- * every time someone explains the bug well. Strip first, then match.
+ * *documents* the things it checks — `getItemLayout`, `scrollToIndex`, the word
+ * `FlatList`. Matching the prose would make the check red every time someone
+ * explains the code well. Strip first, then match.
  */
-const code = watch
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .replace(/^[ \t]*\/\/.*$/gm, '');
+const code = (src: string) =>
+  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
 
-/** The body of one style block from the watch screen's `StyleSheet`. */
+const playerCode = code(player);
+const panelCode = code(panel);
+
+/** The body of one style block from the panel's `StyleSheet`. */
 function styleBody(name: string): string {
-  const m = new RegExp(`\\b${name}:\\s*\\{([^}]*)\\}`).exec(code);
-  return m ? m[1] : '';
-}
-
-/**
- * The JSX element that wraps the episode rows — i.e. the one that decides
- * whether they live in a scroller.
- *
- * ⚠️ ANCHORED ON THE STYLE, NOT ON `paged.map(`. `paged.map(` appears TWICE in
- * this file: once in the JSX, and once in the `visibleNums` memo near the top,
- * which builds the Kitsu request key. An `indexOf` finds that one, finds no JSX
- * container anywhere near it, and reports "nothing found" forever — a check that
- * fails for a reason that has nothing to do with the code. `epBoxContent` is
- * applied to exactly the one element that wraps the rows and to nothing else,
- * so it is the unambiguous anchor.
- */
-function boxWrapper(): string {
-  const m = /<(ScrollView|FlatList|SectionList|VirtualizedList|View)\b[^>]*style=\{styles\.epBoxContent\}/.exec(
-    code
-  );
+  const m = new RegExp(`\\b${name}:\\s*\\{([^}]*)\\}`).exec(panelCode);
   return m ? m[1] : '';
 }
 
@@ -172,12 +126,10 @@ function check(name: string, pass: boolean, detail = '') {
 }
 
 function main() {
-  console.log('\nwatch page episode box');
+  console.log('\nfullscreen episode panel');
 
   // --- 1. gesture ownership, old shape vs the one on disk ------------------
-  // The OLD arrangement: a fixed-height scroller inside the page's scroller.
-  // Modelled so this check can come out false, and so the claim in progress.md
-  // is something this file would catch being quietly reintroduced.
+  // The OLD arrangement: the box's scroller inside the page's scroller.
   const oldChain = dragVerdict([
     { name: 'page', enabled: true, canScroll: true },
     { name: 'box', enabled: true, canScroll: boxOverflows(10) },
@@ -189,86 +141,80 @@ function main() {
   );
   check('…and left the rows past the fold unreachable', !oldChain.boxReachable);
 
-  // The shape on disk: the box is not a scroller, so its rows ARE page content.
-  // `enabled` means "is an intercepting scroller" — a plain `View` is neither
-  // that nor able to scroll, so on the fixed shape the box is simply absent
-  // from the chain rather than present and harmless.
-  const wrapper = boxWrapper();
-  const boxIsScroller = wrapper === 'ScrollView' || wrapper.endsWith('List');
+  check(
+    'the fullscreen player has no page scroller above the panel',
+    !/<ScrollView\b/.test(playerCode),
+    'a page ScrollView would intercept the panel drag on Android'
+  );
+
+  // The shape on disk: the panel's FlatList is the only scroller the drag meets.
+  const boxIsScroller = /<FlatList\b/.test(panelCode);
   const newChain = dragVerdict([
-    { name: 'page', enabled: true, canScroll: true },
-    { name: 'box', enabled: boxIsScroller, canScroll: boxIsScroller },
+    { name: 'box', enabled: boxIsScroller, canScroll: boxOverflows(10) },
   ]);
   check(
-    'a drag over the box scrolls the PAGE, which now carries the rows',
-    newChain.scrolls === 'page',
+    'a drag over the episode rows scrolls the PANEL LIST',
+    newChain.scrolls === 'box',
     JSON.stringify(newChain)
   );
   check('and every row in it is reachable', newChain.boxReachable);
-
-  // --- 2. the box is a plain View, not a scroller of any kind --------------
   check(
-    'the rows are wrapped in a plain View, not a scroll view',
-    wrapper === 'View',
-    `wrapping element is <${wrapper || 'nothing found'}>`
-  );
-  const boxAt = code.indexOf('<View style={styles.epBox');
-  const pagerAt = code.indexOf('<WatchPager', boxAt);
-  check(
-    'and no scroll view survived anywhere in the episode section',
-    boxAt !== -1 && pagerAt !== -1 && !/<(ScrollView|FlatList|SectionList)\b/.test(code.slice(boxAt, pagerAt)),
-    `episode section spans ${boxAt}..${pagerAt}`
+    'the rows are a FlatList, not a plain View',
+    boxIsScroller,
+    'ten rows do not fit the panel; a non-scroller would clip them'
   );
 
-  // --- 3. nothing may put the cap back -------------------------------------
-  // The cap is the only reason a second scroller was ever needed, and it was
-  // clipping ~200pt of rows. This is the assertion that outlives the person who
-  // remembers the 480 and thinks it is doing something useful.
+  // --- 2. the list is configured for a long series ------------------------
+  const listProps = [
+    ['getItemLayout', /getItemLayout=\{/],
+    ['initialScrollIndex', /initialScrollIndex=\{/],
+    ['initialNumToRender', /initialNumToRender=\{/],
+    ['windowSize', /windowSize=\{/],
+    ['removeClippedSubviews', /\bremoveClippedSubviews\b/],
+    ['onViewableItemsChanged', /onViewableItemsChanged=\{/],
+    ['viewabilityConfig', /viewabilityConfig=\{/],
+  ] as const;
+  for (const [name, re] of listProps) {
+    check(`the list carries ${name}`, re.test(panelCode));
+  }
+
+  // --- 3. the panel spans the window (nothing is clipped by a cap) --------
+  const panelStyle = styleBody('panel');
   check(
-    'the box style carries no height',
-    !/\bheight\s*:/.test(styleBody('epBox')),
-    styleBody('epBox').trim()
+    'the panel spans the full height (top: 0, bottom: 0)',
+    /\btop:\s*0\b/.test(panelStyle) && /\bbottom:\s*0\b/.test(panelStyle),
+    panelStyle.trim()
+  );
+  check(
+    'the panel does not block the video outside its width',
+    /pointerEvents="box-none"/.test(panelCode)
   );
 
-  // --- 4. the empty state did not die with the cap -------------------------
-  // `flex: 1` centred that text by filling the 480pt box. In an auto-sized
-  // parent it resolves to ZERO and the message renders at nothing — a silent
-  // regression with no error and no warning, which is exactly the kind this
-  // file is for.
+  // --- 4. the open-scroll measures instead of guessing --------------------
   check(
-    'the empty state does not use flex:1 (it would collapse to zero height)',
-    !/\bflex\s*:\s*1\b/.test(styleBody('epBoxEmpty')),
-    styleBody('epBoxEmpty').trim()
+    'rows report their own offset into the list',
+    /rowOffsets\.current\.set\(item\.number,\s*y\)/.test(panelCode)
+  );
+  check(
+    'the open-scroll prefers the measured offset',
+    /scrollToOffset\(\{\s*offset:\s*Math\.max\(0,\s*y\s*-\s*40\),\s*animated:\s*false\s*\}\)/.test(panelCode),
+    'a reveal that ignores measurements scrolls to the wrong row'
+  );
+  check(
+    'and falls back to scrollToIndex while rows are still measuring',
+    /scrollToIndex\(\{\s*index:\s*i,\s*viewPosition:\s*0\.3,\s*animated:\s*false\s*\}\)/.test(panelCode)
+  );
+  check(
+    'the offsets are cleared when the panel closes',
+    /if\s*\(!visible\)\s*\{[\s\S]{0,200}?rowOffsets\.current\.clear\(\)/.test(panelCode),
+    'stale offsets from a previous episode list would scroll to the wrong row'
   );
 
-  // --- 5. the reveal measures instead of guessing --------------------------
+  // --- 5. the panel unmounts only after its exit animation ----------------
   check(
-    'the box reports its own offset into the page',
-    /onLayout=\{\(e\)\s*=>\s*\{\s*boxY\.current = e\.nativeEvent\.layout\.y/.test(code)
-  );
-  check(
-    'the reveal scrolls the PAGE, summing the box offset with the row offset',
-    /pageRef\.current\?\.scrollTo\(\{\s*y:\s*base \+ row/.test(code),
-    'a reveal that scrolls anything but the page is scrolling a scroller that is gone'
-  );
-  check(
-    'a half-measured reveal waits instead of scrolling to the wrong place',
-    /if \(row === undefined \|\| base === null\) return;/.test(code)
-  );
-  check('the dead box ref is gone', !/\bboxRef\b/.test(code));
-
-  // The trap: clearing `boxY` would leave a reveal that can never complete,
-  // because a View whose height did not change is not guaranteed to fire
-  // `onLayout` again — so nothing would ever put the number back. Asserted over
-  // the whole file rather than one effect, which is the stronger claim and the
-  // one that is actually true: the box's offset in the page cannot move.
-  check(
-    'the box offset is never cleared anywhere (it cannot move, and may not re-fire)',
-    !/boxY\.current\s*=\s*null/.test(code)
-  );
-  check(
-    'the page/sort effect clears the ROW offsets, which do move',
-    /rowY\.current = \{\}/.test(code)
+    'the panel unmounts after the close spring finishes, not before',
+    /if \(finished && !visible\) setMounted\(false\)/.test(panelCode),
+    'unmounting mid-flight makes the close a hard cut'
   );
 
   console.log(failures ? `\n${failures} failed\n` : '\nall passed\n');

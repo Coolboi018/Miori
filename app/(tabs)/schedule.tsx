@@ -215,9 +215,9 @@ export default function ScheduleScreen() {
    * `lazy: false`, and those requests were eating the transport's entire
    * 24-per-minute budget before the user had tapped anything.
    *
-   * Today is always in the set, because today is what the tab is for and
-   * `startWarmup` has usually already paid for it. Everything else joins the set
-   * when the user goes near it.
+   * Today is always in the set, because today is what the tab is for: it is the
+   * day the tab shows first, and nothing warms it ahead of the tab being opened
+   * (29 Nov). Everything else joins the set when the user goes near it.
    *
    * `Set` rather than a "how many days" prefix because day view can legitimately
    * want a single day in the middle of the week: a prefix would ask for
@@ -377,10 +377,11 @@ export default function ScheduleScreen() {
    *      the first, which is worse than not having asked at all. Sequential means
    *      the week completes in the time seven round trips actually take.
    *   2. ONLY WHILE THE TAB IS VISIBLE. This is the term that makes the whole
-   *      thing free. The tab is mounted from boot (`lazy: false`) but not focused,
-   *      so without this the trickle would spend the first minute's budget on a
-   *      screen nobody is looking at — which is the original bug. A user who
-   *      never opens Schedule never pays for the days after today.
+   *      thing free. The tab keeps its state when a screen is pushed over it and
+   *      survives a tab switch, so without this the trickle would keep spending
+   *      the budget on a screen nobody is looking at — which is the original
+   *      bug. A user who never opens Schedule never pays for the days after
+   *      today.
    *   3. IT NEVER WAITS ON THE USER. Nothing here depends on scrolling, tapping
    *      or switching mode. The scroll and rail triggers below are still there
    *      and still useful — they ask sooner when the user has already told us

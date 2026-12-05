@@ -33,6 +33,8 @@ import { coverAccent, coverPlate } from '@/lib/ui/accent';
 import { font, radii, spacing } from '@/lib/ui/tokens';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { openListSheet, LIST_LONG_PRESS_MS } from '@/lib/list/listSheet';
+import { ANIME_ONLY_NOTICE, isWatchable } from '@/lib/anime/watchable';
+import { showNotice } from '@/lib/ui/notice';
 import { formatLabel, scoreDisplay } from './format';
 
 /** 16:9 key art. */
@@ -98,7 +100,14 @@ export const MediaBannerCard = memo(function MediaBannerCard({
 
   return (
     <RoundedPressable
-      onPress={() => onPress(media)}
+      onPress={() => {
+        // Anime only — see `lib/anime/watchable.ts`.
+        if (!isWatchable(media)) {
+          showNotice(ANIME_ONLY_NOTICE);
+          return;
+        }
+        onPress(media);
+      }}
       // Hold to edit the list — see PosterCard's note. `Pressability` suppresses
       // `onPress` once a long press has fired, so a held banner does not navigate.
       onLongPress={() => openListSheet(media)}

@@ -43,6 +43,14 @@ export interface MenuRow {
    * would strand a provider that has recovered but has not played a frame yet.
    */
   muted?: boolean;
+  /**
+   * WORK IS HAPPENING FOR THIS ROW.
+   *
+   * The trailing slot (check / chevron) becomes a spinner. Used by the source
+   * sheet's "Refresh sources…" while the providers are being re-asked: the wait
+   * belongs to the list the viewer is looking at, not to the video behind it.
+   */
+  busy?: boolean;
 }
 
 export const Trigger = memo(function Trigger({

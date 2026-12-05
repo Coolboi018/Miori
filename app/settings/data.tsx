@@ -10,20 +10,95 @@ import { SettingsPage } from '@/components/settings/SettingsPage';
 import { gatewayStatus, type GatewayStatus } from '@/lib/presence/discord';
 import { clearCache, queryClient } from '@/lib/query/client';
 import { removePersistedCache } from '@/lib/query/persister';
-import { clearKitsuEpisodeCache } from '@/lib/media/kitsuEpisodes';
+import {
+  clearKitsuEpisodeCache,
+  kitsuRateStatus,
+  type KitsuRateStatus,
+} from '@/lib/media/kitsuEpisodes';
+import {
+  clearCrashJournal,
+  readCrashJournal,
+  type CrashEntry,
+} from '@/lib/diagnostics/crashLog';
 
-import { budgetRemaining } from '@/lib/net/gql';
+import { budgetStatus, type BudgetStatus } from '@/lib/net/gql';
+
+/**
+ * One line describing a crash: when, which hook, where, and which build.
+ *
+ * The build is the part a report needs and the part a user cannot look up:
+ * "it crashed" on v1.1.0 and on a preview build are different bugs, and the
+ * runtime line is what separates a device-specific decoder failure from a
+ * logic error.
+ */
+const KIND_LABEL: Record<CrashEntry['kind'], string> = {
+  render: 'render',
+  fatal: 'fatal',
+  freeze: 'freeze',
+};
+
+function describeCrash(c: CrashEntry): string {
+  const at = new Date(c.at);
+  const when = `${at.toLocaleDateString()} ${at.toLocaleTimeString()}`;
+  const where = c.route ?? 'no route';
+  return `${KIND_LABEL[c.kind]} · ${when} · ${where} · v${c.version} · ${c.runtime}`;
+}
 
 export default function DataSettings() {
   const { color } = useTheme();
   const [gw, setGw] = useState<GatewayStatus | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
-  const [budget, setBudget] = useState<number | null>(null);
+  const [budget, setBudget] = useState<BudgetStatus | null>(null);
+  const [kitsu, setKitsu] = useState<KitsuRateStatus | null>(null);
+  const [crashes, setCrashes] = useState<CrashEntry[] | null>(null);
 
+  /**
+   * The crash journal, read once per focus rather than in the per-second tick
+   * beside it: it only changes when something has already gone wrong, and a
+   * disk read every second for a list that cannot move is exactly the kind of
+   * background cost this screen is written to avoid.
+   */
   useFocusEffect(
     useCallback(() => {
-      setGw(gatewayStatus());
-      setBudget(budgetRemaining());
+      let live = true;
+      void readCrashJournal().then((list) => {
+        if (live) setCrashes(list);
+      });
+      return () => {
+        live = false;
+      };
+    }, [])
+  );
+
+  const clearCrashes = useCallback(async () => {
+    await clearCrashJournal();
+    setCrashes([]);
+  }, []);
+
+  /**
+   * A TRACKER, NOT A SNAPSHOT — and the difference is the whole point of the
+   * panel. This used to read the budget once on focus, which meant "24 of 24
+   * left" still said 24 while four screens were fetching and one was waiting
+   * for a slot. A rolling minute is only meaningful if it moves, so it ticks
+   * once a second while the screen is focused and stops the moment it is not:
+   * a module-level interval would run in a backgrounded app forever, which is
+   * the exact kind of thing this codebase avoids everywhere else.
+   *
+   * One second is the resolution the window itself has. Both providers are
+   * rate-limited per minute, so a finer tick would only redraw the same
+   * numbers, and a coarser one would hide the wait that a screen is sitting
+   * in.
+   */
+  useFocusEffect(
+    useCallback(() => {
+      const tick = () => {
+        setGw(gatewayStatus());
+        setBudget(budgetStatus());
+        setKitsu(kitsuRateStatus());
+      };
+      tick();
+      const timer = setInterval(tick, 1000);
+      return () => clearInterval(timer);
     }, [])
   );
 
@@ -68,7 +143,8 @@ export default function DataSettings() {
       await clearKitsuEpisodeCache();
       await Promise.all([Image.clearMemoryCache(), Image.clearDiskCache()]);
       setMsg('All caches cleared. Next launch will fetch everything again.');
-      setBudget(budgetRemaining());
+      setBudget(budgetStatus());
+      setKitsu(kitsuRateStatus());
     } catch {
       setMsg('Failed to clear caches');
     }
@@ -117,14 +193,81 @@ export default function DataSettings() {
           label="AniList requests"
           hint={
             budget == null
-              ? 'Requests left in the current minute.'
-              : `${budget} of 24 left in this minute. The client queues rather than exceeding the limit, so a 429 should never be the reason a screen is empty.`
+              ? 'Requests spent in the last minute.'
+              : `${budget.used} of ${budget.limit} spent in the last minute · ` +
+                (budget.nextSlotMs > 0
+                  ? `next slot in ${Math.ceil(budget.nextSlotMs / 1000)}s.`
+                  : 'room to send now.') +
+                ` ${queryClient.getQueryCache().getAll().length} responses cached.`
           }
         >
           <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>
-            {queryClient.getQueryCache().getAll().length} cached
+            {budget == null ? '—' : `${budget.remaining} left`}
           </Text>
         </SettingRow>
+        <SettingRow
+          label="Kitsu requests"
+          hint={
+            kitsu == null
+              ? 'Episode artwork and titles, paced to Kitsu’s limit.'
+              : kitsu.pausedForMs > 0
+                ? `Rate limited. Paused for ${Math.ceil(kitsu.pausedForMs / 1000)}s — episode rows show the number chip until then, which is the same thing they show before any artwork arrives.`
+                : `${kitsu.usedInWindow} in the last minute, paced to ${kitsu.perSecond} a second. Only the rows on screen are ever asked for, so this should stay near zero while nothing is being scrolled.`
+          }
+        >
+          <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>
+            {kitsu == null ? '—' : kitsu.pausedForMs > 0 ? 'paused' : `${kitsu.usedInWindow}/min`}
+          </Text>
+        </SettingRow>
+        <SettingRow
+          label="Last crash"
+          hint={
+            crashes == null
+              ? 'Unexpected errors recorded on this phone.'
+              : crashes.length === 0
+                ? 'Nothing recorded. An error a screen threw, a freeze of the drawing thread, and a player call that never returned are all written here — a native crash or a hardware decoder failure is not JavaScript, so those only show in adb logcat.'
+                : `${describeCrash(crashes[0])}. Written by the app itself, so it is readable without a cable — and the stack is below.`
+          }
+        >
+          <Text
+            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
+            onPress={() => void clearCrashes()}
+            accessibilityRole="button"
+          >
+            {crashes && crashes.length > 0 ? 'Clear' : 'None'}
+          </Text>
+        </SettingRow>
+        {crashes && crashes.length > 0 ? (
+          <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.md }}>
+            {/* The newest failure only, and only its own message and stack:
+                a list of ten stacks is a wall of text, and the one that
+                matters is the one that just happened. */}
+            <Text
+              style={{ color: color.text.primary, fontSize: 12, fontFamily: font.medium, lineHeight: 16 }}
+            >
+              {`${crashes[0].kind === 'render' ? 'Render error' : crashes[0].kind === 'freeze' ? 'Freeze' : 'App error'}: ${crashes[0].message}`}
+            </Text>
+            {crashes[0].stack ? (
+              <Text
+                numberOfLines={12}
+                style={{
+                  color: color.text.muted,
+                  fontSize: 10,
+                  lineHeight: 14,
+                  fontFamily: font.mono,
+                  marginTop: spacing.xs,
+                }}
+              >
+                {crashes[0].stack}
+              </Text>
+            ) : null}
+            {crashes.length > 1 ? (
+              <Text style={{ color: color.text.muted, fontSize: 11, fontFamily: font.medium, marginTop: spacing.xs }}>
+                {`${crashes.length - 1} earlier ${crashes.length === 2 ? 'failure' : 'failures'} on this phone.`}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
         <SettingRow
           label={gw?.ready ? 'Socket online' : `Socket ${gw?.phase ?? 'idle'}`}
           hint={

@@ -18,9 +18,10 @@
 // internals, and the user's action ("try again" or "go home") does not change
 // based on it.
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { router, type ErrorBoundaryProps } from 'expo-router';
+import { recordCrash } from '@/lib/diagnostics/crashLog';
 import { AppIcon } from './AppIcon';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, radii } from '@/lib/ui/tokens';
@@ -28,6 +29,27 @@ import { font, radii } from '@/lib/ui/tokens';
 export function RootErrorBoundary({ error, retry }: ErrorBoundaryProps) {
   const { color } = useTheme();
   const [busy, setBusy] = useState(false);
+
+  /**
+   * RECORDED, BECAUSE THIS SCREEN IS THE ONLY THING A RELEASE BUILD SAYS.
+   *
+   * The message below is shown only in `__DEV__`, and that is deliberate — it
+   * is the one line most likely to contain internals. But it was also the ONLY
+   * copy: a release build showed "Something went wrong", the user tapped Go
+   * home, and nothing anywhere knew what had thrown. That is the whole of the
+   * "red error when leaving the player" report on the APK.
+   *
+   * One entry per mount of this boundary: `error` is the value expo-router
+   * handed over, and a re-render does not change it, so the dependency list
+   * is the error rather than an empty array.
+   *
+   * It also does not replace the message on screen: the journal is read in
+   * Settings → Storage & Data, so someone with a released app can get the
+   * stack off the phone without a cable.
+   */
+  useEffect(() => {
+    recordCrash(error, 'render');
+  }, [error]);
 
   const onRetry = () => {
     if (busy) return;

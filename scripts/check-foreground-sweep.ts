@@ -22,6 +22,23 @@
 // reports false for a never-asked query, so it never reaches `findAll`. Case 2
 // therefore pins the OUTCOME (never asked → never fetched), which is the thing
 // that must stay true, not the line that currently produces it.
+//
+// THE AGE FLOOR, added 29 Nov. The sweep no longer refreshes everything that
+// is stale: a resume has to be a real absence (measured in `app/_layout.tsx`,
+// not testable from here) AND the data has to be genuinely old
+// (`RESUME_MIN_AGE_MS`, 2 minutes). Against a 60s `staleTime` nothing is old
+// two minutes into a resume, so without that second test every mounted query
+// went to the wire for a user who had been gone for a minute.
+//
+// So each fixture below that EXPECTS a fetch is backdated past the floor
+// first. `age()` writes `dataUpdatedAt` rather than waiting two minutes — it is
+// the same field the sweep reads, and a fixture that changes it is testing the
+// real decision rather than a clock.
+//
+// Case 1b pins the floor itself: a query that is stale and mounted but whose
+// data answered a moment ago must NOT be re-fetched on resume. Mutation-tested
+// 29 Nov: remove the `olderThan` filter in `lib/query/client.ts` and it fails
+// with `calls=1`.
 
 import { QueryObserver } from '@tanstack/react-query';
 import { queryClient, refetchStaleOnForeground } from '../lib/query/client';
@@ -90,6 +107,19 @@ async function markStale(key: readonly unknown[]) {
   await queryClient.invalidateQueries({ queryKey: key, exact: true, refetchType: 'none' });
 }
 
+/**
+ * Backdate a query's data past the resume age floor, without fetching it.
+ *
+ * `dataUpdatedAt` is the field the sweep reads, so writing it is what makes
+ * "this answered three minutes ago" true for a fixture that just answered.
+ * Invalidation deliberately does not touch it — which is why the cases above
+ * could be stale and still be skipped, which is the point of the floor.
+ */
+function age(key: readonly unknown[], ms = 3 * 60_000) {
+  const q = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  q?.setState({ dataUpdatedAt: Date.now() - ms });
+}
+
 async function main() {
   queryClient.clear();
 
@@ -99,9 +129,20 @@ async function main() {
   check('a mounted query fetches once on its own mount', mounted.calls === 1, `calls=${mounted.calls}`);
 
   await markStale(['probe', 'mounted']);
+  age(['probe', 'mounted']);
   mounted.reset();
   await refetchStaleOnForeground();
   check('a mounted, stale query IS refreshed on resume', mounted.calls === 1, `calls=${mounted.calls}`);
+
+  // ---- 1b. the age floor: stale is not enough on its own -----------------
+  await markStale(['probe', 'mounted']);
+  mounted.reset();
+  await refetchStaleOnForeground();
+  check(
+    'a stale query whose data answered a moment ago is NOT refreshed',
+    mounted.calls === 0,
+    `calls=${mounted.calls} (a resume is not a re-ask; the mount path revalidates)`
+  );
 
   // ---- 2. the query nobody has asked for ----------------------------------
   // `enabled: false` is exactly what `useAiringDay(day, { enabled: asked.has(day) })`
@@ -166,7 +207,10 @@ async function main() {
   // The initial mounts fired together; only the sweep's shape is under test.
   peak = 0;
   inFlight = 0;
-  for (let i = 0; i < burst.length; i += 1) await markStale(['probe', 'burst', i]);
+  for (let i = 0; i < burst.length; i += 1) {
+    await markStale(['probe', 'burst', i]);
+    age(['probe', 'burst', i]);
+  }
   burst.forEach((p) => p.reset());
 
   await refetchStaleOnForeground();

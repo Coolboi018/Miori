@@ -1,39 +1,64 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    THE RIM: draws the mark, then settles into the halo that breathes while the
-    app finishes starting.
+    THE RIM: draws the mark, tightens into a travelling light, and then LAPS the
+    contour until the app is ready.
 
-    ⚠️ 25 Nov — ONE CONTINUOUS 960 ms MOVE, NOT A DRAW FOLLOWED BY A BUMP.
+    ⚠️ 5 Dec — THE IDLE IS MOTION ON THE OUTLINE, NOT A STATIC HALO.
 
-    The previous version finished the outline in 680 ms and then handed over to
-    a breathing SCALE pulse on the whole group. That pulse is the "breathing
-    looks wrong" report, and the reason is in the artwork: this mark is dense, so
-    a 2.5% bump on it reads as jitter rather than as breathing, and pairing it
-    with a fill that dimmed to 78% made the logo itself look like it was
-    flickering. Nothing on the artwork moves after it lands now. The only thing
-    that keeps moving is this thin rim light — a slow, shallow swell between 30%
-    and 55% white — which reads as a halo, not as the logo pulsing.
+    The reported fault: "the stroke fill animation looks good and smooth but it
+    is so small that it instantly ends; after that nothing animates on the filled
+    logo — it just sits there until we land on the home page". That was accurate
+    on three counts:
+      • the intro is over by 620 ms (the fill lands at 900);
+      • the idle was a thin outline breathing 30% ↔ 55% white around a mark that
+        never moved, which reads as a still frame with a faint glow;
+      • on a fast start the splash was hidden at 960 ms — the exact frame the
+        intro ends — so the idle was never seen at all. That is why
+        `SPLASH.idleMs` now holds the splash for one beat of this lap.
+
+    THE SHAPE OF THE LAP, AND WHY IT HAS NO SEAM. The mark's path is CLOSED
+    (both paths end in `Z` at their start point), so trim 0 and trim 1 are the
+    same place on the artwork. That is what makes a travelling segment possible
+    in a plain vector: `trimPathStart` and `trimPathEnd` both run 0 → 1 over one
+    lap, with the end held a fixed 15% ahead, so a comet of constant length
+    travels the whole contour. Near the end of the lap the head reaches 1 and
+    clamps, the tail catches up, and the segment shortens to nothing AT THE SEAM
+    POINT — then the loop restarts and the 15% stub regrows from that same
+    point. Nothing jumps across the artwork; the disappearance and reappearance
+    happen in the one place where the path's end and its beginning are the same
+    pixel. This is the same trick Material's indeterminate arc uses.
+
+    The 760–960 ms settle RETRACTS the finished outline (trimPathEnd 1 → 0.15)
+    while it dims, so the lap begins on a short bright stub instead of a full
+    outline that would have to pop into one. That retract is part of the intro
+    budget: its last frame is 960 ms, exactly `SPLASH.nativeAnimationMs`.
 
     THE INTRO IS A PEN, NOT A PROGRESS BAR. `trimPathEnd` draws the outline with
     `fast_out_slow_in` (fastest at the start, easing into the end) while
     `strokeWidth` thins from 7 to 4.5 over the same window: the stroke arrives
     thick and leaves a fine line behind, which is what makes the draw read as a
-    hand moving rather than a bar filling. The fill (see `miori_fill.xml`) starts
-    at 360 ms, well before the draw ends at 620 ms, so the silver is already
-    rising under the line instead of waiting for it — one move, no seam.
+    hand moving rather than a bar filling. The fill (`miori_fill.xml`) starts at
+    360 ms, well before the draw ends at 620 ms, so the silver is already rising
+    under the line instead of waiting for it — one move, no seam.
 
-    Every animator here ends at or before 960 ms, inside Android's ~1000 ms
-    guidance for a splash icon animation (a longer one is cut, and a cut leaves a
-    half-drawn logo on screen). The end of the intro is ALSO
+    Every animator that belongs to the intro ends at or before 960 ms, inside
+    Android's ~1000 ms guidance for a splash icon animation (a longer one is cut,
+    and a cut leaves a half-drawn logo on screen). The end of the intro is ALSO
     `SPLASH.nativeAnimationMs` and the plugin's
     `windowSplashScreenAnimationDuration` — `scripts/check-splash.ts` asserts all
-    three agree, and `app/_layout.tsx` refuses to hide the splash until that time
-    has elapsed, so a fast JS start can no longer truncate the draw.
+    three agree.
 
     THE FIRST ANIMATOR HOLDS strokeAlpha AT 1 FOR THE WHOLE DRAW. The drawable's
     static `strokeAlpha` is 0 (the finished mark has no outline), so without the
-    hold the "draw" would happen on an invisible stroke — the property would sit
-    at its static 0 until the settle animator claimed it at 760 ms.
+    hold the "draw" would happen on an invisible stroke.
+
+    ⚠️ NOTHING HERE TOUCHES THE ARTWORK ITSELF. The 25 Nov report ("breathing
+    looks wrong") removed the idle SCALE and the idle FILL dim from this
+    choreography: on a mark this dense a 2.5% bump reads as jitter, and dimming
+    the silver reads as a flicker. The lap is the answer to "it sits there" that
+    keeps that rule — the rim is a light travelling over a still object, and the
+    fill never changes brightness or position. `scripts/check-splash.ts` pins it:
+    no loop may target `fillAlpha` or the group.
 -->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
     android:ordering="together">
@@ -65,28 +90,80 @@
         android:duration="620"
         android:interpolator="@android:interpolator/fast_out_slow_in" />
 
-    <!-- 4) the rim relaxes into a halo as the fill lands: 760 - 960 ms -->
+    <!-- 4) the rim relaxes into the idle's base brightness: 760 - 960 ms -->
     <objectAnimator
         android:propertyName="strokeAlpha"
         android:valueFrom="1"
-        android:valueTo="0.3"
+        android:valueTo="0.35"
         android:valueType="floatType"
         android:startOffset="760"
         android:duration="200"
         android:interpolator="@android:interpolator/linear" />
 
     <!--
-        5) the halo breathes until the app is ready: 960 ms → forever.
+        5) the rim retracts to the lap's stub as it dims: 760 - 960 ms.
 
-        `valueFrom` is EXACTLY the settle's `valueTo`, so the loop starts on the
-        frame the intro ends at with no jump. 1800 ms per half is slow enough to
-        read as breathing (a 1100 ms cycle read as a pulse), and 0.55 is a halo:
-        the mark underneath is untouched, so nothing flickers.
+        `valueTo` is EXACTLY the lap's `trimPathEnd.valueFrom` below, so the
+        travelling light starts from the line that is already on screen instead
+        of snapping back from a full outline to a 15% arc at the seam.
+    -->
+    <objectAnimator
+        android:propertyName="trimPathEnd"
+        android:valueFrom="1"
+        android:valueTo="0.15"
+        android:valueType="floatType"
+        android:startOffset="760"
+        android:duration="200"
+        android:interpolator="@android:interpolator/fast_out_slow_in" />
+
+    <!--
+        6-7) THE LAP — a 15% comet travelling the closed contour, once every
+        1600 ms, from 960 ms forever.
+
+        Both trims start at 960 with `repeatMode="restart"`: a reversed lap would
+        run backwards every other pass, which reads as a stutter rather than as
+        progress. The restart is seamless because the path is closed — the tail
+        has already caught the head at the seam point, and the stub regrows from
+        the same pixel (see the header).
+
+        `linear` on both: an eased lap visibly changes speed every cycle and the
+        eye reads that as the app hesitating.
+    -->
+    <objectAnimator
+        android:propertyName="trimPathStart"
+        android:valueFrom="0"
+        android:valueTo="1"
+        android:valueType="floatType"
+        android:startOffset="960"
+        android:duration="1600"
+        android:repeatCount="-1"
+        android:repeatMode="restart"
+        android:interpolator="@android:interpolator/linear" />
+
+    <objectAnimator
+        android:propertyName="trimPathEnd"
+        android:valueFrom="0.15"
+        android:valueTo="1"
+        android:valueType="floatType"
+        android:startOffset="960"
+        android:duration="1600"
+        android:repeatCount="-1"
+        android:repeatMode="restart"
+        android:interpolator="@android:interpolator/linear" />
+
+    <!--
+        8) the comet breathes as it travels: 960 ms → forever.
+
+        `valueFrom` is EXACTLY the settle's `valueTo`, so the first frame of the
+        idle is the last frame of the intro. 1800 ms per half is slow enough to
+        read as breathing rather than as a pulse, and 0.7 white over a #DDE1EE
+        fill is a light on the edge — the mark underneath does not flicker, and
+        there is no scale or fill animation anywhere in this file.
     -->
     <objectAnimator
         android:propertyName="strokeAlpha"
-        android:valueFrom="0.3"
-        android:valueTo="0.55"
+        android:valueFrom="0.35"
+        android:valueTo="0.7"
         android:valueType="floatType"
         android:startOffset="960"
         android:duration="1800"

@@ -31,6 +31,8 @@ import { useTheme } from '@/lib/ui/useTheme';
 import { font, layout, radii, spacing } from '@/lib/ui/tokens';
 import { prefetchAnime, prefetchEpisodes } from '@/lib/query/prefetch';
 import { openListSheet, LIST_LONG_PRESS_MS } from '@/lib/list/listSheet';
+import { ANIME_ONLY_NOTICE, isWatchable } from '@/lib/anime/watchable';
+import { showNotice } from '@/lib/ui/notice';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { formatLabel, scoreDisplay } from './format';
 
@@ -84,13 +86,24 @@ export const MediaRow = memo(function MediaRow({
     .filter(Boolean)
     .join('  ·  ');
 
+  /** Anime only — see `lib/anime/watchable.ts`. A manga row would open the
+   *  detail screen onto its error card and spend a prefetch learning that. */
+  const openDetail = () => {
+    if (!isWatchable(media)) {
+      showNotice(ANIME_ONLY_NOTICE);
+      return;
+    }
+    onPress(media);
+  };
+
   return (
     <RoundedPressable
-      onPress={() => onPress(media)}
+      onPress={openDetail}
       // Warm the detail payload on touch-down — see PosterCard's note. The
       // finger lands ~80–150ms before the lift, and a row here is always on
       // its way to the detail screen.
       onPressIn={() => {
+        if (!isWatchable(media)) return;
         prefetchAnime(media.id);
         prefetchEpisodes(media.id);
       }}

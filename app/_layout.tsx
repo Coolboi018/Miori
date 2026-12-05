@@ -21,6 +21,7 @@ import { useColorScheme } from '@/components/useColorScheme';
 import { GatewayView } from '@/components/presence/GatewayView';
 import { ListSheetHost } from '@/components/ui/ListSheetHost';
 import { CharacterSheetHost } from '@/components/ui/CharacterSheetHost';
+import { NoticeHost } from '@/components/ui/Notice';
 import { NetworkBanner } from '@/components/ui/NetworkBanner';
 import { UpdatePrompt } from '@/components/updates/UpdatePrompt';
 import { AUTO_CHECK_DELAY_MS, checkForUpdate } from '@/lib/updates/store';
@@ -36,10 +37,11 @@ import {
   syncExtensions,
 } from '@/lib/extensions/registry';
 import { refreshUserId } from '@/lib/auth/session';
-import { dehydrateOptions, hydrateOptions, queryClient, bindQueryOnlineManager, refetchStaleOnForeground, refreshUserListOnForeground } from '@/lib/query/client';
+import { dehydrateOptions, hydrateOptions, queryClient, bindQueryOnlineManager, refetchStaleOnForeground, refreshUserListOnForeground, RESUME_MIN_AWAY_MS } from '@/lib/query/client';
 import { persister, flushPersistedCache } from '@/lib/query/persister';
-import { startWarmup } from '@/lib/query/prefetch';
 import { initNetworkStatus } from '@/lib/net/network';
+import { installCrashJournal, noteCrashRoute } from '@/lib/diagnostics/crashLog';
+import { notePhaseRoute, recoverUnfinishedPhase } from '@/lib/diagnostics/phaseLog';
 
 /**
  * DO NOT CALL `enableFreeze()`.
@@ -86,6 +88,32 @@ export const unstable_settings = {
 
 // Prevent the splash screen from auto-hiding before asset loading is complete.
 SplashScreen.preventAutoHideAsync();
+
+/**
+ * THE CRASH JOURNAL, BEFORE ANYTHING CAN THROW.
+ *
+ * Installed at module scope rather than in an effect, because an error thrown
+ * by the layout itself — or by a module it imports — happens before any effect
+ * runs, and that is one of the failures worth recording. A release build has
+ * no LogBox and the root boundary deliberately hides the message, so without
+ * this the APK's crashes left nothing anywhere. See `lib/diagnostics/crashLog`
+ * for what it can and cannot catch (an ANR kill still needs `adb logcat`).
+ */
+installCrashJournal();
+
+/**
+ * DID THE LAST SESSION DIE INSIDE A PLAYER CALL?
+ *
+ * A phase is written before a call that can block the UI thread and cleared
+ * after it, so a record still on disk is a call that never returned — the
+ * shape of the freeze that ends in an ANR kill (`lib/diagnostics/phaseLog`).
+ * Read once, before anything can open a new phase, so a leftover cannot be
+ * blamed on this launch.
+ *
+ * Fire-and-forget on purpose: it is a disk read and a journal append, and
+ * nothing about the launch should wait on either.
+ */
+void recoverUnfinishedPhase();
 
 /**
  * WHEN THIS MODULE STARTED EVALUATING — the reference point for the launch
@@ -347,7 +375,17 @@ export default function RootLayout() {
       void SplashScreen.hideAsync();
       return;
     }
-    const remaining = Math.max(0, SPLASH.nativeAnimationMs - (Date.now() - LAUNCH_AT));
+    // ⚠️ THE IDLE IS PART OF THE ANIMATION, NOT DEAD TIME AROUND IT (5 Dec).
+    //
+    // The hide used to be timed to exactly `nativeAnimationMs`, i.e. to the frame
+    // the intro ends — so on a fast start the rim's lap never appeared and the
+    // splash read as "the fill landed, then it just sat there". `idleMs` is the
+    // one beat of the lap the viewer is guaranteed to see; it is a MINIMUM, and
+    // the wait is only the remainder, so a slow start still pays nothing.
+    const remaining = Math.max(
+      0,
+      SPLASH.nativeAnimationMs + SPLASH.idleMs - (Date.now() - LAUNCH_AT)
+    );
     const timer = setTimeout(() => void SplashScreen.hideAsync(), remaining);
     return () => clearTimeout(timer);
   }, [fontsReady, settingsReady]);
@@ -388,11 +426,6 @@ export default function RootLayout() {
         ...dehydrateOptions,
         ...hydrateOptions,
       }}
-      onSuccess={() => {
-        // Restore is done, so the screens can mount against real data. This is
-        // also where warming the REST of the app starts — see `startWarmup`.
-        void startWarmup();
-      }}
     >
       {showApp ? <RootLayoutNav /> : null}
     </PersistQueryClientProvider>
@@ -414,6 +447,8 @@ function useForegroundRefresh(): void {
     // `string | null | undefined`, so `previous` holds the widened read while
     // the `change` events below are always real statuses.
     let previous: string | null | undefined = AppState.currentState;
+    /** When the app last left the foreground, so an absence can be measured. */
+    let leftAt = 0;
     const sub = AppState.addEventListener('change', (next) => {
       const returning = previous !== 'active' && next === 'active';
       const leaving = previous === 'active' && next !== 'active';
@@ -427,9 +462,28 @@ function useForegroundRefresh(): void {
       // Backgrounding is the ONE moment that has to be paid for, because the
       // process may never come back. A user who kills the app from the switcher a
       // second after a response landed should not lose it.
-      if (leaving) flushPersistedCache();
+      if (leaving) {
+        leftAt = Date.now();
+        flushPersistedCache();
+      }
 
       if (!returning) return;
+
+      /**
+       * A GLANCE IS NOT A RESUME, and this line is the difference between the
+       * two. Answering a notification, switching a keyboard or dismissing a
+       * permission dialog returns to 'active' in a couple of seconds, and the
+       * sweep below used to treat every one of those as a return from hours
+       * away: every mounted screen whose query was stale (which, against a 60s
+       * `staleTime`, is everything after a minute) went to the wire. A home
+       * rail, an explore section, a day of schedule and a detail payload is
+       * four requests for a user who never left. See `RESUME_MIN_AWAY_MS`.
+       *
+       * `leftAt === 0` means no departure was ever seen (the app started in
+       * the foreground), and there is nothing to measure — the mount path
+       * revalidates under its own rules, as it always did.
+       */
+      if (leftAt === 0 || Date.now() - leftAt < RESUME_MIN_AWAY_MS) return;
       // Two policies, one ring: the user's own list is FORCE-refreshed (it is
       // externally mutable — see `refreshUserListOnForeground`), everything
       // else is fetched only if stale. Parallel is safe: the sweep joins an
@@ -452,6 +506,14 @@ function RootLayoutNav() {
    */
   const pathname = usePathname();
   const inPlayer = pathname?.startsWith('/watch/') ?? false;
+
+  // The crash journal's "where was the app" — one module-level string, so a
+  // record can say the route rather than leaving the reader to guess. No
+  // request, no subscription: the value is read when a crash is recorded.
+  useEffect(() => {
+    noteCrashRoute(pathname ?? null);
+    notePhaseRoute(pathname ?? null);
+  }, [pathname]);
 
   /**
    * HAND THE NAVIGATION GUARD THE LIVE CONTAINER.
@@ -614,6 +676,11 @@ function RootLayoutNav() {
           modal. Above the Stack because it is a Modal — it has to survive a
           screen change underneath it. */}
       <UpdatePrompt />
+      {/* One sentence, over everything, for a tap this app will not act on —
+          see `lib/ui/notice.ts`. Above the Stack and LAST, so no screen, pill or
+          card can paint over it. It takes no touches, so it cannot swallow the
+          gesture that follows a refusal. */}
+      <NoticeHost />
     </ThemeProvider>
   );
 }

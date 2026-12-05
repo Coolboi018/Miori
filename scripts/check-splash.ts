@@ -31,7 +31,8 @@
  *      carry an infinitely repeating idle animation that begins exactly where
  *      the intro ends — the native loading indicator, with no in-app overlay and
  *      no second hand-off. (25 Nov: it is a rim-light halo, not a scale/fill
- *      pulse — see rule 5.)
+ *      pulse — see rule 5. 5 Dec: that halo now LAPS the contour, and the hide
+ *      waits `SPLASH.idleMs` past the intro so the lap is actually seen.)
  *
  *   5. "THE STROKE ANIMATION IS A BLINK, AND THE BREATHING LOOKS WRONG." Two
  *      separate faults, both pinned below. The draw was 680ms and then a 2.5%
@@ -294,7 +295,14 @@ check(
     );
   const span = (block: string) => numeric(block, 'startOffset') + numeric(block, 'duration');
 
-  const drawEnd = Math.max(...oneShot('Logo/miori_stroke.xml', 'trimPathEnd').map(span));
+  // THE DRAW, not the later retract: both are one-shot `trimPathEnd` animators
+  // now (the retract turns the finished outline into the lap's stub), and only
+  // the one that ends at 1 is the pen.
+  const drawEnd = Math.max(
+    ...oneShot('Logo/miori_stroke.xml', 'trimPathEnd')
+      .filter((block) => attr(block, 'valueTo') === '1')
+      .map(span)
+  );
   const fillBlocks = oneShot('Logo/miori_fill.xml', 'fillAlpha');
   const fillStart = Math.min(...fillBlocks.map((block) => numeric(block, 'startOffset')));
 
@@ -374,8 +382,21 @@ console.log('\n[native splash idle loop]');
 // dimming the fill to 78% made the logo itself look like it was flickering. Both
 // are gone. What loops is the OUTLINE's alpha — a thin halo around a mark that
 // never changes brightness and never moves.
-const loopTargetsArtwork = ({ file, block }: { file: string; block: string }) =>
-  !file.includes('miori_stroke') || attr(block, 'propertyName') !== 'strokeAlpha';
+/**
+ * Properties that belong to the ARTWORK: its fill brightness, and the group's
+ * position/scale. Every other property a loop can reach here is the rim's own
+ * (its alpha, its trim) — the outline is a light over the mark, not the mark.
+ */
+const ARTWORK_PROPERTIES = new Set([
+  'fillAlpha',
+  'scaleX',
+  'scaleY',
+  'rotation',
+  'translateX',
+  'translateY',
+]);
+const loopTargetsArtwork = ({ block }: { file: string; block: string }) =>
+  ARTWORK_PROPERTIES.has(attr(block, 'propertyName') ?? '');
 
 check(
   'there is an infinitely repeating idle animation',
@@ -387,12 +408,18 @@ check(
   looping.every(({ block }) => numeric(block, 'startOffset') === introEnd),
   looping.map(({ file, block }) => `${file}@${numeric(block, 'startOffset')}`).join(' ')
 );
+// ⚠️ THE REPEAT MODE IS PER PROPERTY, NOT PER FILE (5 Dec). The brightness
+// breath is a reverse loop (a restart would snap from 0.7 back to 0.35 every
+// cycle). The lap MUST restart: a reversed lap travels backwards every other
+// pass, which reads as a stutter rather than as progress.
+const isLap = (block: string) => /^trimPath(Start|End)$/.test(attr(block, 'propertyName') ?? '');
 check(
-  'every looping animator is a reverse loop, so the breath is seamless rather than a sawtooth',
-  looping.every(({ block }) => attr(block, 'repeatMode') === 'reverse')
+  'each idle loop repeats the way its property needs (breath reverses, lap restarts)',
+  looping.every(({ block }) => attr(block, 'repeatMode') === (isLap(block) ? 'restart' : 'reverse')),
+  looping.map(({ block }) => `${attr(block, 'propertyName')}:${attr(block, 'repeatMode')}`).join(' ')
 );
 check(
-  'the artwork itself never moves at rest: no loop targets the fill or the group',
+  'the artwork itself never moves at rest: no loop targets the fill or the group (the rim may lap)',
   looping.every((entry) => !loopTargetsArtwork(entry)),
   looping.map(({ file, block }) => `${file}:${attr(block, 'propertyName')}`).join(' ')
 );
@@ -409,13 +436,67 @@ check(
 );
 check(
   'the halo stays a halo: a shallow band, never off and never a flash',
-  looping.every(({ block }) => {
-    const from = numeric(block, 'valueFrom', 0);
-    const to = numeric(block, 'valueTo', 1);
-    return Math.min(from, to) >= 0.15 && Math.max(from, to) <= 0.6;
-  }),
-  looping.map(({ block }) => `${attr(block, 'valueFrom')}->${attr(block, 'valueTo')}`).join(' ')
+  looping
+    .filter(({ block }) => attr(block, 'propertyName') === 'strokeAlpha')
+    .every(({ block }) => {
+      const from = numeric(block, 'valueFrom', 0);
+      const to = numeric(block, 'valueTo', 1);
+      return Math.min(from, to) >= 0.2 && Math.max(from, to) <= 0.75;
+    }),
+  looping
+    .filter(({ block }) => attr(block, 'propertyName') === 'strokeAlpha')
+    .map(({ block }) => `${attr(block, 'valueFrom')}->${attr(block, 'valueTo')}`)
+    .join(' ')
 );
+
+// ═══ 5 DEC: THE IDLE IS A LAP, NOT A GLOW ═══
+//
+// "After the fill there is no animation on the logo, it just sits there." The
+// halo alone was true but too quiet to read as work. The rim now tightens into
+// a short bright segment that travels the (closed) contour forever, which is
+// cheap, seamless at the path's own seam, and — the load-bearing part — does not
+// touch the artwork's position, scale or fill, so the 25 Nov "breathing looks
+// wrong" verdict still holds.
+{
+  const laps = looping.filter(({ block }) => isLap(block));
+  const lapStart = laps.find(({ block }) => attr(block, 'propertyName') === 'trimPathStart');
+  const lapEnd = laps.find(({ block }) => attr(block, 'propertyName') === 'trimPathEnd');
+  const lapMs = lapStart ? numeric(lapStart.block, 'duration') : 0;
+  const head = lapEnd ? numeric(lapEnd.block, 'valueFrom', 0) : 0;
+  const tail = lapStart ? numeric(lapStart.block, 'valueFrom', 0) : 0;
+  check(
+    'the idle is a LAP: both trims travel together, so a segment moves instead of the whole rim glowing',
+    !!lapStart &&
+      !!lapEnd &&
+      lapStart.file === lapEnd.file &&
+      numeric(lapEnd.block, 'duration') === lapMs,
+    'one trim alone is either a static glow or a line that erases itself'
+  );
+  check(
+    '…the comet is a visible segment, not a hairline (5-30% of the contour)',
+    head - tail >= 0.05 && head - tail <= 0.3,
+    `${((head - tail) * 100).toFixed(0)}% of the path`
+  );
+  check(
+    '…both trims restart together, so the seam cannot drift',
+    !!lapStart &&
+      !!lapEnd &&
+      attr(lapStart.block, 'repeatMode') === 'restart' &&
+      attr(lapEnd.block, 'repeatMode') === 'restart' &&
+      numeric(lapStart.block, 'startOffset') === numeric(lapEnd.block, 'startOffset')
+  );
+  // The retract hands the intro's full outline over to the lap's stub. Without
+  // it the rim snaps from the finished contour to a short arc on one frame.
+  const retracts = animators('Logo/miori_stroke.xml')
+    .filter((b) => attr(b, 'propertyName') === 'trimPathEnd' && attr(b, 'repeatCount') !== '-1')
+    .sort((a, b) => numeric(a, 'startOffset') - numeric(b, 'startOffset'));
+  const lastRetract = retracts[retracts.length - 1] ?? '';
+  check(
+    'the rim RETRACTS into the lap: the last trim settles exactly where the lap begins',
+    !!lapEnd && attr(lastRetract, 'valueTo') === attr(lapEnd.block, 'valueFrom'),
+    `${attr(lastRetract, 'valueTo')} vs ${lapEnd ? attr(lapEnd.block, 'valueFrom') : '-'}`
+  );
+}
 {
   // The seam, not just its position: the loop's first frame must be the value
   // the settle left behind, or the halo snaps brighter/darker as it starts.
@@ -423,7 +504,13 @@ check(
     .filter((b) => attr(b, 'propertyName') === 'strokeAlpha' && attr(b, 'repeatCount') !== '-1')
     .sort((a, b) => numeric(a, 'startOffset') - numeric(b, 'startOffset'));
   const lastSettle = settles[settles.length - 1] ?? '';
-  const halo = animators('Logo/miori_stroke.xml').find((b) => attr(b, 'repeatCount') === '-1') ?? '';
+  // THE ALPHA LOOP, specifically: the first looping animator in the file is the
+  // lap's `trimPathStart` now, and its `valueFrom` is a trim fraction, not an
+  // opacity.
+  const halo =
+    animators('Logo/miori_stroke.xml').find(
+      (b) => attr(b, 'repeatCount') === '-1' && attr(b, 'propertyName') === 'strokeAlpha'
+    ) ?? '';
   check(
     'the halo begins on the value the intro ended at — no brightness jump',
     attr(lastSettle, 'valueTo') === attr(halo, 'valueFrom'),
@@ -467,8 +554,15 @@ console.log('\n[the intro cannot be truncated]');
   const layout = read('app/_layout.tsx');
   check(
     'the splash is not hidden before the intro has finished',
-    /SPLASH\.nativeAnimationMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(layout),
-    'hiding on readiness alone started the exit fade over a half-drawn mark'
+    /SPLASH\.nativeAnimationMs\s*\+\s*SPLASH\.idleMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(
+      layout
+    ),
+    'hiding on readiness alone started the exit fade over a half-drawn mark, and hiding exactly at the intro\'s end never showed the idle at all'
+  );
+  check(
+    '…and the idle it waits for is a real beat, not a frame',
+    SPLASH.idleMs >= 400 && SPLASH.idleMs < SPLASH.nativeAnimationMs,
+    `${SPLASH.idleMs}ms`
   );
   check(
     '…measured from a timestamp captured at module scope, not a re-render',
@@ -483,7 +577,9 @@ console.log('\n[the intro cannot be truncated]');
   const OLD = "useEffect(() => {\n  if (!fontsReady || !settingsReady) return;\n  if (Platform.OS === 'web') return;\n  void SplashScreen.hideAsync();\n}, [fontsReady, settingsReady]);";
   check(
     'MUTATION: the old hide-on-ready effect would FAIL the rule',
-    !/SPLASH\.nativeAnimationMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(OLD)
+    !/SPLASH\.nativeAnimationMs\s*\+\s*SPLASH\.idleMs\s*-\s*\(Date\.now\(\)\s*-\s*LAUNCH_AT\)/.test(
+      OLD
+    )
   );
 }
 

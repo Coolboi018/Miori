@@ -10,10 +10,12 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // The icon animation is an Android AnimatedVectorDrawable (`Logo/`), played by
 // the OS splash window itself: the outline draws as a thinning pen, the silver
-// fill rises under it, the mark unfurls a few degrees and lands — then a thin
-// rim light breathes until the app is ready. Nothing on the artwork itself
-// moves after it lands (the 25 Nov re-choreography: the old breathing SCALE
-// read as jitter on a mark this dense). There is no in-app splash overlay; the
+// fill rises under it, the mark unfurls a few degrees and lands — then the rim
+// retracts to a short bright segment that LAPS the contour (5 Dec) until the
+// app is ready. Nothing on the artwork itself moves after it lands (the 25 Nov
+// re-choreography: the old breathing SCALE read as jitter on a mark this dense;
+// the lap is a light travelling over a still mark, which is what "it just sits
+// there" asked for without reintroducing that jitter). There is no in-app splash overlay; the
 // constants below that describe one are the parked timeline of the overlay
 // this replaced (still used by `AnimatedSplash.tsx`, which is not mounted).
 //
@@ -98,6 +100,26 @@ export const SPLASH = {
    * fade covered a half-drawn mark).
    */
   nativeAnimationMs: 960,
+  /**
+   * ONE BEAT OF THE IDLE THAT THE VIEWER IS ACTUALLY ALLOWED TO SEE (5 Dec).
+   *
+   * The hide used to be timed to EXACTLY `nativeAnimationMs`, so on a fast start
+   * the splash began its exit fade on the frame the intro ended and the idle
+   * never played at all — the report was "after the fill there is no animation
+   * on the logo, it just sits there". A splash whose last act is designed and
+   * then never shown is a stall with extra steps.
+   *
+   * 700ms is a bit less than half of one lap (the lap is 1600ms, see
+   * `Logo/miori_stroke.xml`): long enough to read as "working", short enough
+   * that it costs less than a second of launch on every cold start. The exit
+   * fade (200ms) follows it, and the home screen is already mounted behind.
+   *
+   * This is a MINIMUM, not a delay: the wait is the REMAINDER of
+   * `nativeAnimationMs + idleMs`, so a genuinely slow start pays none of it.
+   * Lower it for a snappier launch; raise it for a longer show. It is the only
+   * number involved.
+   */
+  idleMs: 700,
   /**
    * The native splash's OWN exit fade, handed to `SplashScreen.setOptions`.
    *

@@ -58,6 +58,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {
+  ActivityIndicator,
   PanResponder,
   Pressable,
   ScrollView,
@@ -239,7 +240,13 @@ const SheetRow = memo(function SheetRow({
             {row.hint}
           </Text>
         ) : null}
-        {navigates ? (
+        {row.busy ? (
+          // THE ROW'S OWN PROGRESS — a refresh is a wait that happens IN this
+          // list, so the spinner sits on the row that started it rather than
+          // somewhere on the video. Native, so it costs no JS thread while the
+          // resolve is out. (5 Dec)
+          <ActivityIndicator size="small" color="rgba(255,255,255,0.66)" />
+        ) : navigates ? (
           <AppIcon name="chevron" size={16} color="rgba(255,255,255,0.4)" strokeWidth={2.25} />
         ) : row.selected ? (
           <Animated.View style={checkStyle}>

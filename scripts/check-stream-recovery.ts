@@ -292,7 +292,38 @@ section('5. a frame ends the stretch but keeps the reload it spent');
     actions: 0,
     reloads: 0,
     lastActionAt: 0,
+    // A new episode inherits NOTHING, including the hiccup memory (5 Dec).
+    advancedInStretch: false,
   });
+
+  /**
+   * A HICCUP IS A STRETCH, NOT A SAMPLE (5 Dec).
+   *
+   * The device report: "during a network hiccup it stays buffering, and when the
+   * hiccup ends it should just run from there — but sometimes it reloads the
+   * player instead (same position, but a black frame and the loading UI once)".
+   * A hiccup leaves one tick with no new bytes, so a per-sample judge re-opens
+   * a stream that is about to resume. Once the stretch has moved, patience is
+   * the downloading one; a stretch that never moved is still a dead source.
+   */
+  check(
+    'bytes that moved once keep the reload away at 15s',
+    decideRecovery(
+      { ...initialRecovery(), advancedInStretch: true },
+      { ahead: 0, frozenMs: 15_001, growing: false },
+      20_000
+    ).action,
+    { kind: 'wait', because: 'downloading' }
+  );
+  check(
+    'a stretch that never moved still fails over on time',
+    decideRecovery(
+      initialRecovery(),
+      { ahead: 0, frozenMs: 15_001, growing: false },
+      20_000
+    ).action,
+    { kind: 'reload' }
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -328,7 +359,7 @@ verify(
 );
 verify(
   'the ring covers a recovery window',
-  /resolving \|\| seekPending \|\| recovering \|\|/.test(screen),
+  /\(transition === 'seeking' \|\|[\s\S]{0,160}health\.kind === 'rebuffering'/.test(screen),
   'a hop leaves the screen with no source: that window must not be a silent frozen frame'
 );
 /** The ladder module's own source, for the invariant below. */
@@ -341,6 +372,31 @@ verify(
     !/qualityDrops/.test(recoverySrc) &&
     !/lower-quality/.test(screen),
   'a hiccup is not consent to lower the rung the viewer picked; the picker is the only lever'
+);
+const rowSrc = readFileSync(`${ROOT}/components/player/fullscreen/usePlayerMenuRows.ts`, 'utf8');
+verify(
+  'a source-list refresh reports its progress IN the sheet (5 Dec)',
+  /setRefreshingSources\(true\)/.test(screen) &&
+    /if \(!listOnly\) setMenu\(null\)/.test(screen) &&
+    /refreshingSources,\r?\n\s*qualitySel,/.test(screen) &&
+    /refreshingSources\s*\n\s*\?/.test(rowSrc) &&
+    /busy: true/.test(rowSrc) &&
+    /row\.busy \?/.test(readFileSync(`${ROOT}/components/player/fullscreen/SettingsPanel.tsx`, 'utf8')),
+  'the refresh closed the sheet and left no progress anywhere, so a re-read of the list looked like nothing happened'
+);
+verify(
+  'a source-list refresh adopts the list and leaves the item playing (5 Dec)',
+  /if \(listOnly\) \{[\s\S]{0,900}?adoptedListRef\.current = next;/.test(screen) &&
+    /if \(adoptedListRef\.current !== null && adoptedListRef\.current === sources\)/.test(screen) &&
+    /setResolving\(!listOnly && cached == null\)/.test(screen) &&
+    /if \(listOnly\) \{[\s\S]{0,300}?source list refresh failed/.test(screen),
+  'a list refresh re-picked the source and dropped the quality, so the item was replaced and the episode restarted behind a scraper stage'
+);
+verify(
+  'an error from an item whose replacement is in flight is NOT a verdict (5 Dec)',
+  /openInFlightRef\.current = true;[\s\S]{0,240}?replaceAsync/.test(screen) &&
+    /if \(mediaSwitchRef\.current \|\| openInFlightRef\.current\)/.test(screen),
+  'a source pick replaced the item while the old decoder was still tearing down; its error was logged against — and hopped away from — the server the viewer had just chosen'
 );
 verify(
   'a re-open refuses the cache while a stall is recent',
@@ -523,8 +579,9 @@ section('8. separate audio + the ABR ceiling');
   );
   verify(
     'a run with nothing new to open never re-opens the item',
-    /const sameAttempt =[\s\S]{0,700}?committedUrlRef\.current === targetUrl/.test(screen),
-    'the remembered rung arrived as a second `replaceAsync` a second after every switch — a visible re-buffer, and the last window in which two prepares could overlap'
+    /const sameAttempt =[\s\S]{0,900}?const sameSource = committedSourceRef\.current === s;/.test(screen) &&
+      /if \(sameAttempt && sameSource\)/.test(screen),
+    'the remembered rung (or a re-seated pick) arrived as a second `replaceAsync` after every switch — a second loading UI, a visible re-buffer, and the last window in which two prepares could overlap'
   );
   verify(
     'one resolve at a time, with a bounded handoff',

@@ -185,6 +185,7 @@ import {
   type RecoveryState,
 } from '@/lib/player/recovery';
 import { contentTypeFor, isPlayableRoute, labelDisagrees, paramNumber } from '@/lib/player/source';
+import { transitionPhase } from '@/lib/player/transition';
 import { InvalidLinkCard, PlaybackErrorCard } from './PlayerCards';
 import { Scrim, SkipButtonHost, UnlockAffordance } from './PlayerOverlays';
 import { ABOVE_BAR_GAP } from './playerLayout';
@@ -813,6 +814,20 @@ export default function LandscapePlayer() {
   const lockedRef = useRef(false);
   lockedRef.current = locked;
   const [menu, setMenu] = useState<MenuId>(null);
+  /**
+   * A LIST REFRESH IN FLIGHT, SHOWN IN THE SHEET (5 Dec).
+   *
+   * The report: "when I click refresh list of source it closes, i think it should
+   * just show loading etc there in list?" — right. The refresh row is a row of
+   * the sheet, so the sheet is where its progress belongs: closing it threw away
+   * the list the viewer was about to see updated, and left the refresh invisible
+   * (with `listOnly` there is no stage and no spinner anywhere).
+   *
+   * The ticket makes the LAST refresh own the flag: a load cancelled by a second
+   * tap cannot clear the spinner its successor still needs.
+   */
+  const [refreshingSources, setRefreshingSources] = useState(false);
+  const refreshTicketRef = useRef(0);
   const [panelOpen, setPanelOpen] = useState(false);
 
   // Seed the Kitsu fetch when the panel opens at the current episode, in case
@@ -1299,6 +1314,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       showCueAt(player.currentTime);
       return;
     }
+    // THE TARGET IS NO LONGER OWED: it is being issued below (or is close
+    // enough that nothing will be issued at all). `resumeSeeking`/`seekPending`
+    // take the ring from here, so the state never blinks between the two.
+    setSeekOwedTo(null);
     if (resumeAt > 10) {
       // The single most important seek in the player, and the one most likely
       // to stall: a resume position is by definition somewhere the viewer has
@@ -1306,7 +1325,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // this is the seek that would fail the episode over on a slow connection.
       const now = Date.now();
       healthRef.current = noteSeek(readHealth(now), now);
-      // THE COVER STAYS FOR THIS SEEK — see `resumeSeeking`.
+      // THE RING STAYS FOR THIS SEEK — see `resumeSeeking`.
       resumeSeekIssuedAtRef.current = now;
       setResumeSeeking(true);
       player.currentTime = resumeAt;
@@ -1757,6 +1776,42 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   const committedNonceRef = useRef(-1);
   const committedSrcRef = useRef(-1);
   /**
+   * THE SOURCE OBJECT the last open was issued for — the fifth fact the reopen
+   * guard needs, and the only one that can tell "the ladder changed" from "the
+   * list changed". `sources` is replaced by every fresh resolve, so object
+   * identity is exactly the difference between a same-item re-run (a quality
+   * rung arriving) and an item that genuinely has to be opened again. See the
+   * guard in the source effect.
+   */
+  const committedSourceRef = useRef<WatchSource | null>(null);
+  /**
+   * THE LIST A REFRESH JUST ADOPTED (5 Dec) — see the source effect's guard.
+   *
+   * Set by `applyResolve`'s list-only path, which is the one commit that changes
+   * `sources` (and usually `srcIndex`) WITHOUT anything to open. The effect
+   * reads it once, clears it, and leaves the player alone.
+   */
+  const adoptedListRef = useRef<WatchSource[] | null>(null);
+  /**
+   * A `replaceAsync` IS OUT AND HAS NOT SETTLED YET (5 Dec).
+   *
+   * The engine reports the OUTGOING item's teardown as a `statusChange` error:
+   * a decoder being released mid-decode throws "Unexpected runtime error", and
+   * an old segment still in flight can answer 403 as its connection is torn
+   * down. Those emissions arrive while the replacement is preparing, so at that
+   * moment `srcIndex`/`sources` already name the item the viewer just PICKED —
+   * which is how a perfectly good source got a failure line in its own name and,
+   * worse, had `failover` hop away from it a moment after the pick.
+   *
+   * A source or quality change had no fence at all (`mediaSwitchRef` covers an
+   * episode switch only), so this is the same 25 Nov rule applied to the other
+   * two ways of replacing an item: while a replacement is in flight, an error is
+   * about the item being left. The arriving item reports its own failure — by
+   * rejecting `replaceAsync` (handled at the `.catch`) or by emitting an error
+   * after this clears.
+   */
+  const openInFlightRef = useRef(false);
+  /**
    * THE SWITCH GATE — `mediaSwitchRef` fences WRITES, this fences TOUCHES.
    *
    * Between `goToEpisode` and the moment the new list reaches the player, this
@@ -1847,6 +1902,41 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    *  is 0.5s and the pipeline does not stop mid-interval) must not clear
    *  the ring before the seek has even reached `loading`. */
   const seekIssuedAtRef = useRef(0);
+  /**
+   * THE POSITION THIS ITEM OWES THE VIEWER, until a frame exists there (5 Dec).
+   *
+   * A quality or source pick arms `pendingSeek`, the new item renders its
+   * OPENING frame first, and only then does `readyToPlay` seek to where the
+   * viewer was. For that whole window the picture is black (or the wrong frame)
+   * and the screen used to show NOTHING: `seekPending` is armed by the replace's
+   * own `.then`, and `resumeSeeking` only when the seek is actually issued — so
+   * the black gap fell between the two and the transition read `'none'`.
+   *
+   * This is the missing input to the one state, not another surface flag: it is
+   * armed with the replace (from the target the effect was given), and cleared
+   * by the evidence that the target was reached — `applyResumePosition`, a tick
+   * within `TARGET_SETTLE_S` of it, the viewer taking the playhead over, or the
+   * error card. `> 10s` only, matching `applyResumePosition`: a shorter target is
+   * not seeked to at all, so waiting on it would leave a ring over a five-second
+   * wait for the playhead to walk there.
+   */
+  const TARGET_SETTLE_S = 3;
+  const [seekOwedTo, setSeekOwedTo] = useState<number | null>(null);
+  /** The same value for the `timeUpdate` listener, which is keyed on the item. */
+  const seekOwedToRef = useRef<number | null>(null);
+  seekOwedToRef.current = seekOwedTo;
+  useEffect(() => {
+    if (seekOwedTo == null) return;
+    /**
+     * A BOUND ON THE RING, NOT ON THE PATIENCE. The positional clear above is
+     * the real end; this covers the one case it cannot — a seek the engine
+     * accepted and silently ignored, which leaves the playhead somewhere else
+     * forever. A ring that never leaves a working picture is worse than a ring
+     * that leaves a stall early, so it goes after eight seconds regardless.
+     */
+    const id = setTimeout(() => setSeekOwedTo(null), 8000);
+    return () => clearTimeout(id);
+  }, [seekOwedTo]);
 
   /**
    * Whether a scrub drag is live, as STATE rather than as a player property.
@@ -2140,7 +2230,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // -------------------------------------------------------------------------
   // Loading
   // -------------------------------------------------------------------------
-  const load = useCallback(async (opts?: { fresh?: boolean; keepBudget?: boolean }) => {
+  const load = useCallback(async (opts?: { fresh?: boolean; keepBudget?: boolean; listOnly?: boolean }) => {
     if (!linkOk) return;
     /**
      * A FRESH attempt ignores the return-trip cache.
@@ -2159,6 +2249,22 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * instead of re-resolving forever.
      */
     const keepBudget = opts?.keepBudget === true;
+    /**
+     * A LIST REFRESH, NOT AN ATTEMPT (5 Dec).
+     *
+     * "Refresh sources" exists to re-ask the providers — a provider that failed
+     * is back on trial, a token dead at resolve time is re-minted — and that has
+     * nothing to do with the item playing. Treating it as a normal load did two
+     * things the viewer did not ask for: `resolving` rose, so the scraper stage
+     * covered a video that was still playing behind it, and `applyResolve`
+     * re-picked `srcIndex` and dropped `qualitySel`, so the source effect
+     * replaced the media item and the episode restarted.
+     *
+     * With this flag the resolve still runs in full (providers, metadata,
+     * episode list, resolve cache); only the parts that OWN THE PLAYER stand
+     * down. See `applyResolve` and the source effect's adopted-list guard.
+     */
+    const listOnly = opts?.listOnly === true;
     // EPOCH. Every await below is followed by a generation check, so a
     // superseded load (a Retry double-tap, a wrap-load over an in-flight
     // resolve) cannot write state that belongs to a dead attempt.
@@ -2268,7 +2374,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }
     // No ring for a list that is already loading: `resolving` is the RESOLVE
     // spinner, and the cached one went straight to the player.
-    setResolving(cached == null);
+    // A LIST REFRESH DOES NOT RAISE THE STAGE: there is a picture to keep.
+    setResolving(!listOnly && cached == null);
     budgetRef.current = budgetOnLoad(budgetRef.current, keepBudget);
     rateLimitRetryUsedRef.current = false;
     if (rateLimitRetryTimerRef.current) {
@@ -2296,6 +2403,46 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // block's binding.
       const applyResolve = (r: Awaited<ReturnType<typeof resolveEpisode>>) => {
         if (gen !== loadGenRef.current) return;
+        /**
+         * A REFRESH ADOPTS A LIST — IT DOES NOT RESTART THE EPISODE (5 Dec).
+         *
+         * The playing source is matched in the fresh list (URL first, then the
+         * same extension + label: an extension can answer with two rows) and its
+         * CURRENT object is kept instead of the freshly minted one. That object
+         * is what the source effect's `sameSource` test reads, so a rung that
+         * arrives later is a `maxResolution` ceiling rather than a second
+         * prepare of the item already on screen.
+         *
+         * The one commit this list causes still has a changed `srcIndex` (rows
+         * move between resolves), which the effect would read as a new attempt
+         * — `adoptedListRef` is how it knows the commit is the refresh and not a
+         * reason to open anything.
+         *
+         * When the playing server is NOT in the new list it has genuinely gone:
+         * fall through to the normal path and let it pick a row and open once.
+         */
+        if (listOnly) {
+          const cur = sourcesRef.current[srcIndexRef.current];
+          const at = cur
+            ? r.sources.findIndex(
+                (x) =>
+                  x.url === cur.url ||
+                  (!!cur.extId && x.extId === cur.extId && x.quality === cur.quality)
+              )
+            : -1;
+          if (cur && at >= 0) {
+            const next = r.sources.slice();
+            next[at] = cur;
+            adoptedListRef.current = next;
+            setSources(next);
+            setSrcIndex(at);
+            setFailedSources(r.failed ?? []);
+            // The fresh list IS the list a return trip should find.
+            writeResolveCache(animeId, epNum, next, r.failed ?? []);
+            refreshedRef.current = new Set();
+            return;
+          }
+        }
         setSources(r.sources);
         setFailedSources(r.failed ?? []);
         // A resolve failure is the cheapest place to learn a source is blocked
@@ -2504,6 +2651,18 @@ const applyResumePosition = useCallback((resumeAt: number) => {
        * ago are already loading in the player. Raising the card there would
        * stop a watchable episode for a title that is only decoration.
        */
+      // A FAILED LIST REFRESH IS NOT AN EPISODE FAILURE (5 Dec). The item on
+      // screen is still playing; an error card over it would blame the episode
+      // for a provider re-check that timed out.
+      if (listOnly) {
+        if (__DEV__) {
+          console.warn(
+            '[player] source list refresh failed:',
+            e instanceof Error ? e.message : e
+          );
+        }
+        return;
+      }
       if (cached) return;
       const wentOffline = isOffline() || isOfflineError(e);
       if (wentOffline) offlineBlockedRef.current = true;
@@ -2583,6 +2742,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // The card replaces the ring: a recovery that ended in a verdict is not
     // still recovering, and a ring behind the card would say otherwise.
     if (error) setRecovering(false);
+    // …and a target nobody will ever reach must not outlive the card either.
+    if (error) setSeekOwedTo(null);
     // A switch that FAILED owes the screen back. Retry and Change source are the
     // only live controls left on the card, and a gate that outlived its resolve
     // would keep them behind a spinner that is no longer loading anything.
@@ -2954,6 +3115,19 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   recoverStreamRef.current = recoverStream;
 
   useLayoutEffect(() => {
+    /**
+     * A REFRESHED LIST IS NOT A NEW ITEM (5 Dec).
+     *
+     * `applyResolve`'s list-only path has already matched the playing row and
+     * kept its object; this commit exists to publish the new rows and nothing
+     * else. Returning here skips the per-media resets below (first frame, cues,
+     * position, target) — which is the difference between "the list refreshed"
+     * and "the episode reloaded".
+     */
+    if (adoptedListRef.current !== null && adoptedListRef.current === sources) {
+      adoptedListRef.current = null;
+      return;
+    }
     const s = sources[srcIndex];
     if (!s) {
       /**
@@ -2979,7 +3153,52 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      */
     const sel = qualitySel;
     const list = sel ? variantsBySource[sel.src] : undefined;
-    const picked = sel && sel.src === srcIndex ? list?.[sel.v] : undefined;
+    /**
+     * THE PICK IS A HEIGHT, NOT AN INDEX INTO ONE SOURCE'S LADDER (5 Dec).
+     *
+     * The report: "I selected 720p, it shows 360p in small text beside it and it
+     * works like Auto — and even when another source has 720p it sticks with one
+     * source."
+     *
+     * `picked` used to be `sel.src === srcIndex ? list?.[sel.v] : undefined`, so
+     * the moment the picked rung's source was not the ACTIVE one — a pick made on
+     * another server, a source hop, a ladder rebuilt by a Refresh — `picked` was
+     * `undefined`. `targetUrl` then fell back to `s.url`, the MASTER, which is
+     * Auto, and the `maxResolution` write below cleared the ceiling to `null`.
+     * The chip kept reading the pick (it reads `qualitySel`'s LABEL, not the
+     * picture), the pipeline selected 360p by itself, and the row's small text
+     * said `now 360p` — a picker claiming a rung the player had abandoned,
+     * which is exactly why the pick read as "Auto".
+     *
+     * A height is what the viewer chose; the index is only how ONE source's
+     * ladder happened to order it. So the rung is resolved by LABEL against the
+     * ladder being loaded, and the picked source's own rung is used only while
+     * that ladder is not gathered yet (the mount opens directly at the proven
+     * height). Same height, same source, same headers — never another server's
+     * URL under this server's headers.
+     *
+     * ⚠️ This is NOT the whole fix for the report, and the difference matters:
+     * on a master that carries its audio in a SEPARATE rendition, a rung is still
+     * a `maxResolution` CEILING (loading the variant URL would drop the sound —
+     * see `rung.ts`), so the pipeline may still sit below the pick while the
+     * connection cannot carry it. That is honest, and the row says `now 360p`.
+     * Pinning a single track instead needs expo-video's track OVERRIDE, which
+     * version ~58.0.14 does not expose (`availableVideoTracks` and `videoTrack`
+     * are read-only there) — so a pick stays adaptive-below-ceiling on those
+     * masters until the SDK offers one.
+     */
+    const pickedLabel = sel ? (variantsBySource[sel.src]?.[sel.v]?.label ?? null) : null;
+    const ownList = variantsBySource[srcIndex];
+    const ownAt =
+      pickedLabel && ownList
+        ? ownList.findIndex((variant) => variant.label === pickedLabel)
+        : -1;
+    const picked =
+      ownAt >= 0
+        ? ownList?.[ownAt]
+        : sel && sel.src === srcIndex
+          ? list?.[sel.v]
+          : undefined;
     const separateAudio = !!list?.length && list[0]?.separateAudio === true;
     /**
      * IS THIS THE ITEM ALREADY PLAYING? Same episode, same source, same reload.
@@ -2990,6 +3209,15 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       committedEpRef.current === epNum &&
       committedNonceRef.current === reloadNonce &&
       committedSrcRef.current === srcIndex;
+    /**
+     * IS THIS THE VERY SOURCE OBJECT THE OPEN WAS ISSUED FOR?
+     *
+     * The discriminator the guard below needs. `sources` is REPLACED by every
+     * fresh resolve and by a failover's rebuilt list, so an identical object
+     * means nothing about the list changed — which leaves exactly one thing
+     * that can have changed since the open: the QUALITY LADDER.
+     */
+    const sameSource = committedSourceRef.current === s;
     /**
      * A RUNG THAT ARRIVES ON ITS OWN IS A CEILING, NOT A NEW URL (25 Nov).
      *
@@ -3010,6 +3238,43 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     const ceilingOnly = !!picked && (separateAudio || (sameAttempt && capFor(picked) != null));
     const variantUrl = picked && !ceilingOnly ? picked.url : undefined;
     const targetUrl = variantUrl ?? s.url;
+    /**
+     * 🚪 ONE OPEN PER TRANSITION (5 Dec).
+     *
+     * The report: a quality change showed the loading UI TWICE. The pick's own
+     * `replaceAsync` is open #1. Then the cross-source gather lands (the sheet
+     * read every source), the ladder is rebuilt and re-sorted, the pick's index
+     * is re-seated onto the same LABEL — `qualitySel` changes — and this effect
+     * re-runs. Under the old guard that run resolved `picked` again, the rung's
+     * ceiling turned it into `ceilingOnly`, `variantUrl` became undefined, and
+     * `targetUrl` became the MASTER: different from the variant URL now open, so
+     * the whole item was replaced a second time. The picture dropped, the stage
+     * came back, and the native prepare that costs the UI thread ran twice.
+     *
+     * A rung that arrives on its own is a CEILING, not a new URL — the rule this
+     * file already documents for a remembered height. Applied to the ATTEMPT
+     * rather than to the URL, it also covers the pick: once this attempt owns
+     * this source object, the only thing left to change is `maxResolution`.
+     *
+     * The one exception is a ladder with NO heights (`capFor` is `null`): there
+     * is nothing to cap, so the variant URL is the only way to honour the pick
+     * and the replace is genuinely needed.
+     */
+    if (sameAttempt && sameSource) {
+      const cap = picked ? capFor(picked) : null;
+      const heightlessPick =
+        !!picked && cap == null && committedUrlRef.current !== picked.url;
+      if (!heightlessPick) {
+        try {
+          // A pick that cannot be resolved THIS commit leaves the ceiling where
+          // it is; only Auto (`sel == null`) has a definite answer to write.
+          if (picked || sel == null) player.maxResolution = cap;
+        } catch {
+          /* the native player may already be released */
+        }
+        return;
+      }
+    }
     if (sameAttempt && committedUrlRef.current === targetUrl) {
       // Nothing to open. `maxResolution` is the whole answer — the cap for a
       // rung, `null` for Auto, which is the one write that makes the item the
@@ -3089,6 +3354,15 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     resumeSeekIssuedAtRef.current = 0;
     setScrubActive(false);
     seekIssuedAtRef.current = 0;
+    /**
+     * A TARGET CARRIED INTO THIS OPEN IS AN OWED POSITION, from this commit on.
+     * Read HERE rather than at the seek: the whole point is that the ring must
+     * cover the window before `readyToPlay` gets to seek (see `seekOwedTo`).
+     * `pendingSeek` is set by the pick, the hop, the reload and the reconnect
+     * before they change `srcIndex`/`reloadNonce`, so this sees every one.
+     */
+    const carriedTarget = pendingSeek.current;
+    setSeekOwedTo(carriedTarget != null && carriedTarget > 10 ? carriedTarget : null);
     frameRecoveryUsedRef.current = false;
     // A new media item owes us a new first frame. Leaving the old `true` in
     // place would let the spinner stay dismissed across a switch that is about
@@ -3236,9 +3510,16 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     committedUrlRef.current = source.uri ?? null;
     committedNonceRef.current = reloadNonce;
     committedSrcRef.current = srcIndex;
+    committedSourceRef.current = s;
+    // SEE `openInFlightRef`: from this instant the engine's errors belong to
+    // the item being replaced, not to this one.
+    openInFlightRef.current = true;
     void player
       .replaceAsync(source)
       .then(() => {
+        // NOT IF A NEWER OPEN HAS SUPERSEDED THIS ONE — the fence belongs to the
+        // open that is actually in flight, and `cancelled` is exactly that.
+        if (!cancelled) openInFlightRef.current = false;
         if (cancelled) return;
         if (sourcesRef.current[srcIndexRef.current]?.url !== s.url) return;
         // Re-assert speed: a replace is a NEW media item natively and the
@@ -3298,6 +3579,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         armFrameWatchdog();
       })
       .catch((e: unknown) => {
+        if (!cancelled) openInFlightRef.current = false;
         // Same device-visible line as the status-error path — `replaceAsync`
         // throwing is failover's other entry point.
         if (__DEV__) {
@@ -3510,6 +3792,21 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           setResumeSeeking(false);
         }
 
+        /**
+         * THE OWED TARGET'S END — THE BACKSTOP (5 Dec).
+         *
+         * The primary clear is `applyResumePosition`, which runs when the seek
+         * is ISSUED; this is the tick that proves a frame now exists AT the
+         * target. It has to be positional (`TARGET_SETTLE_S`) and not the plain
+         * 400ms issue window above: a new item emits ticks at 0:00 while it is
+         * still preparing, and clearing the ring on one of those is exactly the
+         * black gap with no spinner this state exists to remove.
+         */
+        const owed = seekOwedToRef.current;
+        if (owed != null && Math.abs(p.currentTime - owed) <= TARGET_SETTLE_S) {
+          setSeekOwedTo(null);
+        }
+
         // A TICK IS A MOVING PICTURE. `timeUpdate` only arrives while frames are
         // being produced, so it is the one event that proves a recovery worked —
         // and the ring must come down on it even when the recovery was a
@@ -3655,13 +3952,37 @@ const applyResumePosition = useCallback((resumeAt: number) => {
            * into error brings its hop; the re-emissions bring nothing.
            */
           if (p.oldStatus !== 'error') {
+            /**
+             * ⚠️ AN ERROR FROM THE ITEM BEING REPLACED IS NOT A VERDICT (5 Dec).
+             *
+             * The replacement is already out, so the refs below name the item
+             * ARRIVING while the engine is still tearing down the one leaving —
+             * a decoder release mid-decode ("Unexpected runtime error") or a
+             * dying segment answering 403. Acting on that was a source pick
+             * undoing itself: the log blamed "source N" for the server the
+             * viewer had just chosen, and `failover` hopped away from it. The
+             * arriving item reports its own failure, through the `.catch` or
+             * after this fence clears.
+             */
+            if (mediaSwitchRef.current || openInFlightRef.current) {
+              if (__DEV__) {
+                console.warn(
+                  '[player] ignoring an error from the item being replaced:',
+                  p.error?.message ?? p.error
+                );
+              }
+              return;
+            }
             setFailure(describeFailure(p.error?.message));
             // The one line the failover walk swallows: WHICH source failed and
             // WHY, on the device where the extension probe said it was alive
-            // seconds earlier. `adb logcat -s ReactNativeJS` reads this.
+            // seconds earlier. `adb logcat -s ReactNativeJS` reads this. The
+            // HOST only — never the query, which carries the signed token.
             if (__DEV__) {
+              const url = sourcesRef.current[srcIndexRef.current]?.url ?? '';
+              const host = /^[a-z]+:\/\/([^/?#]+)/i.exec(url)?.[1] ?? 'unknown-host';
               console.warn(
-                `[player] source ${srcIndexRef.current} (${sourcesRef.current[srcIndexRef.current]?.quality ?? '?'}) failed:`,
+                `[player] source ${srcIndexRef.current} (${sourcesRef.current[srcIndexRef.current]?.quality ?? '?'}) failed [${host}]:`,
                 p.error?.message ?? p.error
               );
             }
@@ -4274,8 +4595,22 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         bumpLedger();
         armResume();
         budgetRef.current = freshBudget();
-        void load({ fresh: true });
-        setMenu(null);
+        // LIST-ONLY WHILE THE EPISODE IS HEALTHY. A refresh with an error card
+        // up (or before a first frame) is a real retry and must open an item;
+        // a refresh over a playing one must not touch it.
+        const listOnly = firstFrameRef.current && !errorRef.current;
+        const ticket = ++refreshTicketRef.current;
+        setRefreshingSources(true);
+        void load({ fresh: true, listOnly }).finally(() => {
+          if (mountedRef.current && refreshTicketRef.current === ticket) {
+            setRefreshingSources(false);
+          }
+        });
+        // THE SHEET STAYS OPEN WHILE THE LIST REFRESHES — the rows are what is
+        // being re-read, and the refresh row turns into "Refreshing sources…"
+        // until they land. An error-card refresh is the one exception: it opens
+        // an item, so the stage takes over and the sheet has nothing to show.
+        if (!listOnly) setMenu(null);
         return;
       }
       const i = Number(key);
@@ -4930,8 +5265,30 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     const i = srcIndexRef.current;
     if (sourcesRef.current.length > 1) {
       armResume();
-      qualitySelRef.current = null;
-      setQualitySel(null);
+      /**
+       * "TRY ANOTHER SOURCE" MOVES THE SERVER, NOT THE QUALITY (5 Dec).
+       *
+       * This used to clear the pick here — `qualitySelRef.current = null` +
+       * `setQualitySel(null)` — so the one button whose entire job is "another
+       * server for this stream" also quietly switched the viewer to Auto. A
+       * viewer watching at 720p, hitting the error card's "Change source" and
+       * finding 360p had been told two things at once and asked for one: that
+       * is the "selected 720p, it works like Auto" report, from the one place
+       * that does it deliberately.
+       *
+       * So the pick is left EXACTLY where it is. The media effect resolves
+       * its LABEL against the source being loaded — the height travels to the
+       * new server, the source moves, the promise holds. A new server that
+       * does not carry the height can only fall through to Auto, which is the
+       * same preference rule the open uses; it must never take the pick out
+       * before that source has been given its chance to play it.
+       *
+       * The pick's `{src, v}` still names the PREVIOUS server's rung, and the
+       * chip keeps rendering that label — deliberately, because the label is
+       * what the viewer asked for and the row's `now Np` hint is what is
+       * actually decoding. Nothing reads the stale index as a URL: the effect
+       * resolves by label (see `pickedLabel`) before it builds a source.
+       */
       sourceChosenRef.current = true;
       setSrcIndex((i + 1) % sourcesRef.current.length);
     } else {
@@ -5206,6 +5563,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // restore must not jump them back to where the reconnect dropped them.
       resumeSeekAfterFrameRef.current = null;
       pendingSeek.current = null;
+      // A VIEWER'S SEEK REPLACES AN OWED TARGET TOO. Scrubbing away from the
+      // armed resume point while the ring waits on it would otherwise leave that
+      // ring up until the playhead walked back past the old target.
+      setSeekOwedTo(null);
       const now = Date.now();
       healthRef.current = noteSeek(readHealth(now), now);
       // The picture is about to freeze on its way to the target — show the
@@ -5363,6 +5724,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       failedSources,
       ledgerTick,
       resolving,
+      refreshingSources,
       qualitySel,
       qualityPhase,
       liveHeight,
@@ -5832,11 +6194,32 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * `loadStageUp` draws (and hides the bars that would describe nothing yet),
    * `stageUp` gates the controls.
    *
-   * `resumeSeeking` joins the cover (25 Nov): a re-open renders its opening
-   * frame and only then seeks to the position the viewer was at, so without
-   * it the chrome appears over a player that is still jumping backwards.
+   * `resumeSeeking` USED to join the cover (25 Nov), because a re-open renders
+   * its opening frame and only then seeks to where the viewer was. Since 5 Dec
+   * it is the RING's business instead — see `transitionPhase`: once a frame
+   * exists the frame is the thing worth looking at, and a cover over it is why
+   * the centre spinner never appeared during a change at all.
+   *
+   * ── AND IT IS ONE STATE NOW (5 Dec) ──
+   *
+   * The four flags below are still the screen's own facts; what changed is that
+   * ONE function reads them, and both surfaces read that function. `'opening'`
+   * is the cover, `'seeking'` is the centre ring, `'none'` is neither. The
+   * report this fixes — the loading UI twice, and no spinner — was two surfaces
+   * choosing different subsets of the same four flags.
    */
-  const loadStageUp = (!pictureUp || switchPending || resumeSeeking) && !error && !offline;
+  const transition = transitionPhase({
+    resolving,
+    switchPending,
+    pictureUp,
+    recovering,
+    resumeSeeking,
+    seekPending,
+    awaitingTarget: seekOwedTo != null,
+    error: error != null,
+    offline,
+  });
+  const loadStageUp = transition === 'opening';
   const stageUp = loadStageUp && desiredPlayingRef.current;
 
   /**
@@ -5971,7 +6354,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the card is up, and a ring over the last frame would claim a load that is
     // not happening (the countdown is waiting for the viewer, not the network).
     upNext == null &&
-    (resolving || seekPending || recovering || (!firstFrame && !playbackProgress) || health.kind === 'rebuffering' || health.kind === 'stalled') &&
+    // FROM THE ONE STATE (5 Dec). `'seeking'` covers the seek, the resume seek
+    // and the recovery window; the health monitor's two words are the rebuffer
+    // that happens between transitions. `'opening'` needs no term here because
+    // the stage owns the frame then (`buffering && !loadStageUp` at the call
+    // site) — the same masking the old expression relied on.
+    (transition === 'seeking' ||
+      health.kind === 'rebuffering' ||
+      health.kind === 'stalled') &&
     !error &&
     !offline;
 

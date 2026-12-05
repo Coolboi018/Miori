@@ -137,11 +137,56 @@ let pendingWrite: PersistedClient | null = null;
 /** Whether a write is currently in flight, so flushes can wait for it. */
 let writing: Promise<void> | null = null;
 
+/**
+ * THE WRITE HAS A BUDGET, AND IT TRIMS RATHER THAN OVERSPENDING IT.
+ *
+ * `MAX_CACHE_BYTES` was only ever checked on the way IN — `readEnvelope`
+ * deletes the whole store when the blob is bigger than it. So a session that
+ * browsed enough titles to pass that line did not lose its oldest entries: it
+ * lost the ENTIRE cache on the next launch, every time, for as long as the user
+ * kept browsing. That is exactly what "the cache is not being used for detail
+ * pages" looks like from the outside — a week of reading, and then a cold start
+ * with nothing on disk and a skeleton on every screen.
+ *
+ * So the newest entries are kept and the oldest quarter is dropped until the
+ * blob fits a budget set BELOW that guard, which turns the guard into a
+ * backstop rather than the thing that fires. `dataUpdatedAt` is the ordering
+ * because it is what "oldest" means for a cache: the entry least likely to be
+ * asked for again is the one written longest ago.
+ *
+ * Bounded at four passes: the first drop is normally enough, and a loop that
+ * cannot converge must not spend the write budget on repeated JSON.stringify of
+ * megabytes. `MIN_KEPT_QUERIES` is the floor, because a store trimmed to
+ * nothing is the same outage as an empty one.
+ *
+ * Dropping a query from the DEHYDRATED state does not touch the in-memory
+ * client, so nothing on screen notices: the trimmed entries are simply not on
+ * disk for the next launch to paint, and they refetch on mount like any other
+ * cache miss.
+ */
+const WRITE_BUDGET_BYTES = MAX_CACHE_BYTES - 1024 * 1024;
+const MIN_KEPT_QUERIES = 12;
+
+function serialise(client: PersistedClient): string {
+  const envelope = () => JSON.stringify({ v: CACHE_VERSION, at: Date.now(), client });
+  let current = client;
+  let json = envelope();
+  for (let pass = 0; pass < 4 && json.length > WRITE_BUDGET_BYTES; pass++) {
+    const queries = current.clientState.queries;
+    if (queries.length <= MIN_KEPT_QUERIES) break;
+    const kept = [...queries]
+      .sort((a, b) => (b.state?.dataUpdatedAt ?? 0) - (a.state?.dataUpdatedAt ?? 0))
+      .slice(0, Math.max(MIN_KEPT_QUERIES, Math.floor(queries.length * 0.75)));
+    current = { ...current, clientState: { ...current.clientState, queries: kept } };
+    json = envelope();
+  }
+  return json;
+}
+
 function writeNow(client: PersistedClient): Promise<void> {
-  const envelope: Envelope = { v: CACHE_VERSION, at: Date.now(), client };
   writing = (async () => {
     try {
-      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(envelope));
+      await AsyncStorage.setItem(STORAGE_KEY, serialise(client));
     } catch {
       // Storage full or unavailable. A cache that cannot be written is a cache
       // that does not exist this launch, which the app already handles — it is
@@ -253,7 +298,18 @@ export const cachePersister: Persister = {
  * throw away the instant cold start that is the entire reason this file exists, in
  * order to close an exposure that is not reachable through the app.
  */
-const NO_RESTORE = ['search', 'characterFavourite', 'characterMe', 'listEntry', 'viewer'];
+const NO_RESTORE = [
+  'search',
+  'characterFavourite',
+  'characterMe',
+  'listEntry',
+  'viewer',
+  // The profile's stats and favourites, and one page of any status list, are
+  // per-user in the same way: a restored copy would paint a previous account's
+  // numbers for a frame, and both are cheap to re-ask.
+  'profile',
+  'mediaList',
+];
 
 /**
  * Drop persisted queries that must not be rehydrated into a visible screen.

@@ -262,10 +262,54 @@ export interface MediaListEntry {
   createdAt?: number;
 }
 
-export async function fetchMediaList(token: string, userId: number, status: string): Promise<MediaListEntry[]> {
+/**
+ * ONE PAGE of a status list.
+ *
+ * THIS USED TO RETURN THE WHOLE STATUS. `MediaListCollection` without
+ * `chunk`/`perChunk` answers with every entry in the list, and the screen drew
+ * them with `list.map(...)` inside a ScrollView — so a 900-title Completed list
+ * was one large response, 900 mounted Pressables and 900 image requests at
+ * once, on the tab a heavy user opens first. Fine at 60 entries; not a phone at
+ * 900.
+ *
+ * `chunk` is 1-based and `perChunk` is the page size — the same pair the home
+ * rails already use (`lib/anilist.ts`), because that is the only paging this
+ * connection offers: it rejects `page`/`perPage` outright and ignores
+ * `perChunk` on its own.
+ *
+ * `hasNextPage` is INFERRED, not requested: the connection has no `pageInfo`,
+ * and no count. A full page means "possibly more", so a list of exactly 50
+ * costs one extra request that answers empty. That is the cheapest honest
+ * option available; the alternative would be a second count query per tab,
+ * which is strictly worse.
+ *
+ * The order is the server's. The client-side `createdAt` sort stays so a page
+ * reads newest-first, but pages are appended in server order — paging and a
+ * global re-sort are mutually exclusive without a sort argument whose enum
+ * values are not worth guessing at on the profile screen.
+ */
+export interface MediaListPage {
+  entries: MediaListEntry[];
+  page: number;
+  hasNextPage: boolean;
+}
+
+export async function fetchMediaList(
+  token: string,
+  userId: number,
+  status: string,
+  page = 1,
+  perPage = 50
+): Promise<MediaListPage> {
   const q = `
-    query ($userId: Int, $status: MediaListStatus) {
-      MediaListCollection(userId: $userId, type: ANIME, status: $status) {
+    query ($userId: Int, $status: MediaListStatus, $chunk: Int, $perChunk: Int) {
+      MediaListCollection(
+        userId: $userId
+        type: ANIME
+        status: $status
+        chunk: $chunk
+        perChunk: $perChunk
+      ) {
         lists {
           entries {
             id
@@ -284,7 +328,12 @@ export async function fetchMediaList(token: string, userId: number, status: stri
       }
     }
   `;
-  const data = await authedQuery<any>(token, q, { userId, status });
+  const data = await authedQuery<any>(token, q, {
+    userId,
+    status,
+    chunk: page,
+    perChunk: perPage,
+  });
   const lists = data.MediaListCollection?.lists ?? [];
   const out: MediaListEntry[] = [];
   for (const l of lists) {
@@ -302,10 +351,10 @@ export async function fetchMediaList(token: string, userId: number, status: stri
       });
     }
   }
-  // Newest first: people want what they added recently on top, not the oldest
-  // entry. Fall back to id descending when createdAt is missing.
+  // Newest first WITHIN THE PAGE: people want what they added recently on top,
+  // not the oldest entry. Fall back to id descending when createdAt is missing.
   out.sort((a, b) => (b.createdAt ?? b.id) - (a.createdAt ?? a.id));
-  return out;
+  return { entries: out, page, hasNextPage: out.length >= perPage };
 }
 
 // Continue Watching and Planning are no longer fetched here. They are aliased

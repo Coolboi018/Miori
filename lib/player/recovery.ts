@@ -84,6 +84,31 @@ export interface RecoveryState {
   reloads: number;
   /** When the last remedy ran, ms. 0 = none yet. */
   lastActionAt: number;
+  /**
+   * Has the buffer advanced AT ANY POINT in this frozen stretch? (5 Dec)
+   *
+   * THE REPORT: "during a network hiccup it stays buffering, and when the
+   * hiccup ends it should just run from there — but sometimes it reloads the
+   * player instead (same position, but the loading UI and a black frame once)."
+   *
+   * That reload was this ladder's one soft re-open, and the judgement behind
+   * it only ever looked at ONE sample: `growing` compares `bufferedPosition`
+   * with the previous tick. A hiccup stops the byte flow for a moment, so the
+   * buffer sits perfectly still, the sample answers "not downloading", and at
+   * 15s the source is re-opened — a second or two before the native player
+   * would have resumed by itself. That is exactly the reload that looked like
+   * a source switch (and, because the pick was carried, like a silent Auto).
+   *
+   * A slow-but-alive pipe and a dead one are IDENTICAL in a single sample and
+   * only differ across the stretch, so the memory is part of the state: once
+   * bytes have moved in this stretch, the connection is alive and the patience
+   * is the downloading one (`DOWNLOADING_PATIENCE_MS`). A stretch that never
+   * moved still fails over on time — a wedged pipeline is still a wedged
+   * pipeline.
+   *
+   * Optional so a check can build a state without it; read only as `=== true`.
+   */
+  advancedInStretch?: boolean;
 }
 
 /**
@@ -122,7 +147,7 @@ export const RECOVERY_EXHAUSTED_MESSAGE =
 
 /** A fresh ladder for a new episode. */
 export function initialRecovery(): RecoveryState {
-  return { actions: 0, reloads: 0, lastActionAt: 0 };
+  return { actions: 0, reloads: 0, lastActionAt: 0, advancedInStretch: false };
 }
 
 /**
@@ -145,7 +170,7 @@ export function initialRecovery(): RecoveryState {
  * event whose cheap remedies deserve to be weighed again.
  */
 export function noteRecovered(state: RecoveryState): RecoveryState {
-  return { ...state, actions: 0, lastActionAt: 0 };
+  return { ...state, actions: 0, lastActionAt: 0, advancedInStretch: false };
 }
 
 /**
@@ -160,7 +185,7 @@ export function noteRecovered(state: RecoveryState): RecoveryState {
  * A new EPISODE still starts completely over (`initialRecovery`).
  */
 export function noteStable(state: RecoveryState): RecoveryState {
-  return { ...state, actions: 0, reloads: 0, lastActionAt: 0 };
+  return { ...state, actions: 0, reloads: 0, lastActionAt: 0, advancedInStretch: false };
 }
 
 export interface StallEvidence {
@@ -178,7 +203,16 @@ export interface RecoveryDecision {
 }
 
 function spend(state: RecoveryState, now: number, patch: Partial<RecoveryState>): RecoveryState {
-  return { ...state, ...patch, actions: state.actions + 1, lastActionAt: now };
+  // A remedy starts a NEW stretch: the bytes that moved before the re-open
+  // describe a connection that no longer exists, so the next stall is judged on
+  // its own evidence rather than inheriting this one's progress.
+  return {
+    ...state,
+    ...patch,
+    actions: state.actions + 1,
+    lastActionAt: now,
+    advancedInStretch: false,
+  };
 }
 
 /**
@@ -208,8 +242,23 @@ export function decideRecovery(
   // below either discards the bytes already received (reload, failover) or
   // re-opens the same item (bitrate step). Waiting is the only answer that
   // keeps the progress.
-  if (ev.growing && ev.frozenMs < DOWNLOADING_PATIENCE_MS) {
-    return { action: { kind: 'wait', because: 'downloading' }, state };
+  /**
+   * ALIVE IS A STRETCH, NOT A SAMPLE (5 Dec).
+   *
+   * `ev.growing` is the newest tick's own reading; this ladder keeps what the
+   * whole stretch has seen. A hiccup that pauses the bytes for a tick is not a
+   * dead source, and the native player resumes by itself when the connection
+   * returns — so once the buffer has moved, the reload waits for the
+   * downloading patience instead of firing at 15s. See `advancedInStretch`.
+   */
+  const alive = state.advancedInStretch === true || ev.growing;
+  if (alive && ev.frozenMs < DOWNLOADING_PATIENCE_MS) {
+    return {
+      action: { kind: 'wait', because: 'downloading' },
+      // Remembered, so a tick that happens to see no new bytes does not
+      // shorten the window the stretch already earned.
+      state: alive && state.advancedInStretch !== true ? { ...state, advancedInStretch: true } : state,
+    };
   }
 
   // ── Rule 2: soft repair. ────────────────────────────────────────────────

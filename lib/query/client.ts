@@ -180,6 +180,56 @@ export function refetchIfStale(
  */
 const FOREGROUND_BATCH = 3;
 
+/**
+ * A GLANCE IS NOT A RESUME.
+ *
+ * The sweep used to run on EVERY return to 'active' — a notification peek, a
+ * keyboard switch, a permission dialog — and every mounted screen's stale query
+ * went to the wire for a user who had been gone for two seconds. That is the
+ * "going out of the app and coming back uses many requests" report: the cost of
+ * a resume has to be paid by an ABSENCE, not by a focus change.
+ *
+ * Forty-five seconds is the line, and it is chosen against what a genuine
+ * interruption looks like rather than against a clock: answering a message or
+ * checking a notification is under it, having a conversation, eating, or
+ * watching something on another app is over it. Below the line the screens keep
+ * what they have, and the next mount path revalidates under its own rules.
+ * Exported because the root layout is what can measure the absence.
+ */
+export const RESUME_MIN_AWAY_MS = 45_000;
+
+/**
+ * HOW OLD the data has to be for a resume to be worth a request.
+ *
+ * This is the second half of the same fix, and it is the half the absence test
+ * alone cannot do: come back after a minute and the 60s `staleTime` has expired
+ * on everything, so the sweep would refetch every mounted query even though
+ * nothing the user is looking at is older than a minute. Two minutes is chosen
+ * against `DEFAULT_STALE_TIME_MS`: a resume inside a fresh-enough window is a
+ * no-op, so a five-minute absence costs one request rather than seven.
+ */
+const RESUME_MIN_AGE_MS = 2 * 60_000;
+
+/**
+ * The same floor for the ONE cache slice other devices write: the account's own
+ * list.
+ *
+ * Ninety seconds rather than two minutes, because this data genuinely moves
+ * while the app is closed (an episode marked on the website, a score edited on
+ * another phone) and because a stale Continue Watching rail is the one thing a
+ * resume is FOR. It is still a floor: a resume a second after a list write
+ * costs nothing.
+ */
+const RESUME_LIST_MIN_AGE_MS = 90_000;
+
+/** Whether this query's data is old enough for a resume to re-ask for it. */
+function olderThan(q: { state: { dataUpdatedAt: number } }, minAgeMs: number): boolean {
+  const at = q.state.dataUpdatedAt;
+  // A never-fetched query has no timestamp; the `pending` filter below is what
+  // excludes it, and counting it as old here can only ever agree with that.
+  return !at || Date.now() - at >= minAgeMs;
+}
+
 export async function refetchStaleOnForeground(): Promise<void> {
   await queryClient.resumePausedMutations();
 
@@ -216,7 +266,8 @@ export async function refetchStaleOnForeground(): Promise<void> {
     .getQueryCache()
     .findAll({ stale: true })
     .filter((q) => q.getObserversCount() > 0)
-    .filter((q) => !(q.state.status === 'pending' && q.state.fetchStatus === 'idle'));
+    .filter((q) => !(q.state.status === 'pending' && q.state.fetchStatus === 'idle'))
+    .filter((q) => olderThan(q, RESUME_MIN_AGE_MS));
 
   for (let i = 0; i < eligible.length; i += FOREGROUND_BATCH) {
     await Promise.all(
@@ -267,6 +318,11 @@ export async function refreshUserListOnForeground(): Promise<void> {
     cache
       .getAll()
       .filter((q) => q.getObserversCount() > 0 && isListSlice(q))
+      // The same age floor the sweep uses, and for the same reason: a home rail
+      // that answered a minute ago is not worth a forced request because the app
+      // went to the background. This is the line that used to spend a request per
+      // mounted list entry on every glance at a notification.
+      .filter((q) => olderThan(q, RESUME_LIST_MIN_AGE_MS))
       .map((q) => q.fetch().catch(() => undefined))
   );
 }

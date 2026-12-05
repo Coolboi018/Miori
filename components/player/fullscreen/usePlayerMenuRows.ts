@@ -31,6 +31,8 @@ export interface PlayerMenuRowsInput {
   /** Bumped when the session ledger changes; read so the memo re-runs. */
   ledgerTick: number;
   resolving: boolean;
+  /** A source-list refresh is in flight (5 Dec) — see the refresh row. */
+  refreshingSources: boolean;
   qualitySel: { src: number; v: number } | null;
   qualityPhase: QualityPhase;
   liveHeight: number | null;
@@ -46,6 +48,7 @@ export function usePlayerMenuRows({
   failedSources,
   ledgerTick,
   resolving,
+  refreshingSources,
   qualitySel,
   qualityPhase,
   liveHeight,
@@ -256,14 +259,35 @@ export function usePlayerMenuRows({
       });
     }
     if (sources.length > 0) {
-      rows.push({
-        key: '__refresh',
-        label: 'Refresh sources',
-        hint: 'Re-check failed providers',
-      });
+      /**
+       * A REFRESH IS A ROW, SO ITS WAIT IS A ROW (5 Dec).
+       *
+       * The report: "when I click refresh list of source it closes, i think it
+       * should just show loading etc there in list?" The sheet now stays open
+       * and this row becomes the progress indicator — disabled, labelled, with
+       * the panel's trailing spinner — so a refresh reads as "the list is being
+       * re-read" instead of "the sheet vanished". The rows below stay tappable
+       * at their OLD values until the new list lands, which is what makes the
+       * change visible when it does.
+       */
+      rows.push(
+        refreshingSources
+          ? {
+              key: '__refresh',
+              label: 'Refreshing sources…',
+              hint: 'Re-checking providers',
+              disabled: true,
+              busy: true,
+            }
+          : {
+              key: '__refresh',
+              label: 'Refresh sources',
+              hint: 'Re-check failed providers',
+            }
+      );
     }
     return rows;
-  }, [sources, srcIndex, failedSources, ledgerTick, resolving]);
+  }, [sources, srcIndex, failedSources, ledgerTick, resolving, refreshingSources]);
 
   const subRows: MenuRow[] = useMemo(() => {
     const rows: MenuRow[] = [

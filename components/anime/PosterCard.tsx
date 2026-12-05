@@ -64,6 +64,8 @@ import type { TileStyleKey } from '@/lib/settings/store';
 import { scoreDisplay, formatLabel } from './format';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { openListSheet, LIST_LONG_PRESS_MS } from '@/lib/list/listSheet';
+import { ANIME_ONLY_NOTICE, isWatchable } from '@/lib/anime/watchable';
+import { showNotice } from '@/lib/ui/notice';
 
 export const PosterCard = memo(function PosterCard({
   media,
@@ -94,6 +96,30 @@ export const PosterCard = memo(function PosterCard({
   const { color } = useTheme();
   const framed = variant === 'framed';
   const title = mediaTitle(media.title);
+  /**
+   * ANIME ONLY. A recommendation or relation can be a manga — and a light novel
+   * is a manga with `format: NOVEL` — and the detail query is
+   * `Media(id:, type: ANIME)`, which answers `null` for those. So the tap used
+   * to land on the detail screen's "Anime not found" card, and `onPressIn`
+   * would already have spent a request learning that. Refused here, before
+   * either: one sentence instead of a dead page and a wasted fetch.
+   *
+   * Unknown type is allowed (see `lib/anime/watchable.ts`) — every rail this
+   * card renders is server-filtered to ANIME, so a missing field means a payload
+   * older than the guard, not a manga.
+   */
+  const openDetail = () => {
+    if (!isWatchable(media)) {
+      showNotice(ANIME_ONLY_NOTICE);
+      return;
+    }
+    onPress(media);
+  };
+  const warmDetail = () => {
+    if (!isWatchable(media)) return;
+    prefetchAnime(media.id);
+    prefetchEpisodes(media.id);
+  };
   /**
    * `coverImage.large` — 230x320, ~137KB. Measured on AniList's CDN against the
    * `extraLarge` this used to ask for: 460x640, ~478KB.
@@ -145,7 +171,7 @@ export const PosterCard = memo(function PosterCard({
     return (
       <View style={{ width }}>
         <RoundedPressable
-          onPress={() => onPress(media)}
+          onPress={openDetail}
           // WARM ON TOUCH-DOWN, not on press. Every card here opens the detail
           // screen, and the finger lands ~80–150ms before the lift — which is
           // a head start on the payload's round-trip, not a speculative one:
@@ -153,10 +179,7 @@ export const PosterCard = memo(function PosterCard({
           // screen's own `prefetchAnime` (same key), so a clean lift costs
           // nothing extra; a cancelled touch costs one warm request for the
           // screen the thumb was on its way to.
-          onPressIn={() => {
-            prefetchAnime(media.id);
-            prefetchEpisodes(media.id);
-          }}
+          onPressIn={warmDetail}
           // HOLD TO EDIT THE LIST. Long-press is the gesture every media app uses
           // for "add to list" precisely because tap is already spoken for: it
           // costs no horizontal space, cannot be hit by accident on the way to
@@ -233,12 +256,9 @@ export const PosterCard = memo(function PosterCard({
   // ------------------------------------------------------------------
   return (
     <RoundedPressable
-      onPress={() => onPress(media)}
+      onPress={openDetail}
       // Warm the detail payload on touch-down — see the clean variant's note.
-      onPressIn={() => {
-            prefetchAnime(media.id);
-            prefetchEpisodes(media.id);
-          }}
+      onPressIn={warmDetail}
           // HOLD TO EDIT THE LIST. Long-press is the gesture every media app uses
           // for "add to list" precisely because tap is already spoken for: it
           // costs no horizontal space, cannot be hit by accident on the way to

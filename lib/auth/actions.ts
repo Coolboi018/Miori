@@ -37,7 +37,16 @@ import { seedViewer } from './queries';
  * NOT `['media']` and friends. Those are public and identical for every account, so
  * dropping them would throw away a warm cache to fix nothing.
  */
-const ACCOUNT_SCOPED_KEYS = [['home'], ['listEntry'], ['viewer']] as const;
+const ACCOUNT_SCOPED_KEYS = [
+  ['home'],
+  ['listEntry'],
+  ['viewer'],
+  // The profile page's own payload and its status lists are the same kind of
+  // thing: one account's stats, favourites and viewing history. Leaving them
+  // in memory after a sign-out is the state this list exists to prevent.
+  ['profile'],
+  ['mediaList'],
+] as const;
 
 async function dropAccountCache(): Promise<void> {
   await Promise.all(

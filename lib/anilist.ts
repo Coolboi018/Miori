@@ -40,6 +40,14 @@ export interface MediaItem {
   format?: string | null;
   episodes?: number | null;
   status?: string | null;
+  /**
+   * ANIME or MANGA. Absent on most payloads (the rails are server-filtered to
+   * ANIME, so asking for it there would be bytes spent on a foregone answer).
+   * It matters on the two places an anime page can lead to something this app
+   * does not play — RECOMMENDATIONS and RELATIONS — which is what
+   * `lib/anime/watchable.ts` refuses on. Unknown is allowed, by design.
+   */
+  type?: string | null;
 }
 
 function title(t: MediaTitle): string {
@@ -278,6 +286,7 @@ const DETAIL_QUERY = `
           rating
           mediaRecommendation {
             id
+            type
             title { english romaji }
             coverImage { large extraLarge }
             averageScore

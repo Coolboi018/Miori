@@ -701,25 +701,28 @@ const BASE_OPTIONS = {
   tabBarItemStyle: styles.item,
 
   /**
-   * `lazy` IS NOT SET — every tab is built during the idle window after launch
-   * instead, by `usePreloadTabs`.
+   * `lazy` IS NOT SET — only the search tab is preloaded, by `usePreloadTabs`.
    *
-   * The default `lazy: true` would leave a tab unmounted until it is first
-   * tapped, and React commits before the navigator animates, so that tab's tap
-   * would be: build the whole screen, THEN slide. The pause is unavoidable from
-   * the navigator's side — the scene has to exist before there is anything to
+   * The default `lazy: true` leaves a tab unmounted until it is first tapped,
+   * and React commits before the navigator animates, so that tab's tap is: build
+   * the whole screen, THEN slide. The pause is unavoidable from the
+   * navigator's side — the scene has to exist before there is anything to
    * animate.
    *
-   * The previous answer was `lazy: false`, which builds every tab up front and
-   * does fix the tap. It pays for it in the wrong place: five heavy screens in
-   * front of the first paint, on every cold launch, including for tabs the user
-   * never opens. On a low-end phone that is the whole cost of the launch, and
-   * it is paid before the user has seen anything.
+   * Explore and schedule were preloaded into the idle window to remove that
+   * pause, and they are not any more (29 Nov). A preload is a MOUNT, and a
+   * mount is the screen plus whatever it fetches on it: those two fetch their
+   * sections and their week, so preloading them spent their AniList requests
+   * before the user had opened the tab — the same mistake the launch warm-up in
+   * `lib/query/prefetch.ts` was deleted for. They now mount on tap and show
+   * their own skeleton, which is a slower switch and zero wasted requests.
    *
-   * `navigation.preload()` moves the identical work to the moment the JS thread
-   * is idle — after the launch, one tab at a time, so no single frame carries
-   * four mounts. The end state before a tap is the same, which is what makes the
-   * tap the z-index change it was meant to be. See `lib/ui/usePreloadTabs.ts`.
+   * Search stays, because it is the one tab a preload is free on: its landing
+   * state is recent searches and a curated set, and it fetches nothing until a
+   * query is typed. See `lib/ui/usePreloadTabs.ts`.
+   *
+   * `lazy: false` is still not the answer: it builds every tab in front of the
+   * first paint, on every cold launch, including tabs the user never opens.
    */
 
   /**

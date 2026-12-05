@@ -62,6 +62,82 @@ const COOLDOWN_MS = 90_000;
 /** anilistId -> timestamp until which requests are suspended. */
 const cooldownUntil = new Map<number, number>();
 
+/**
+ * ONE BREAKER FOR THE WHOLE PROVIDER, NOT ONE PER TITLE.
+ *
+ * Kitsu's limit is per IP ADDRESS, so a 429 for one title is a statement about
+ * every title: the same address just spent too much, and the next request — for a
+ * different anime — is refused for the same reason. The per-title cooldown above
+ * was the only stand-down, so opening five detail pages in a row after a 429
+ * asked five more times and earned five more 429s.
+ *
+ * This is the one that stops the provider: while it is set, nothing leaves this
+ * module at all, whatever title it would have been for. Checked inside the gate
+ * as well as at the call sites, because a pause can begin while a task is queued
+ * behind another — and the queued one must not go out when its turn comes.
+ */
+let pausedUntil = 0;
+
+/** How long a 429 pauses the provider when it carries no `Retry-After`. */
+const GLOBAL_PAUSE_MS = 60_000;
+
+/** When the requests that actually went out were sent, for the readout. */
+const sentAt: number[] = [];
+
+/** The readout's window: the same minute the pacing is measured over. */
+const RATE_WINDOW_MS = 60_000;
+
+/** How long the whole provider is paused for, or 0. */
+function pauseRemaining(): number {
+  return Math.max(0, pausedUntil - Date.now());
+}
+
+/** Record a request that is about to go on the wire, for the readout. */
+function noteSent(): void {
+  const now = Date.now();
+  sentAt.push(now);
+  const cutoff = now - RATE_WINDOW_MS;
+  while (sentAt.length > 0 && sentAt[0] < cutoff) sentAt.shift();
+}
+
+/**
+ * `Retry-After`, when Kitsu sends one.
+ *
+ * Kitsu does not document one, so this is best-effort — and it is worth reading
+ * because the alternative is a guess. A 60s guess on a response that asked for 5
+ * throws away a minute of the user's session, and a 60s guess on one that asked
+ * for 300 earns another 429 the moment the pause ends. Capped at two minutes:
+ * an app that freezes its own artwork for longer than that has stopped working
+ * as far as the person using it is concerned.
+ */
+function retryAfterOf(res: Response): number {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return 0;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 120_000);
+  const when = Date.parse(raw);
+  return Number.isFinite(when) ? Math.max(0, Math.min(when - Date.now(), 120_000)) : 0;
+}
+
+/** A 429: stand the whole provider down, on the response's terms when it gives any. */
+function pauseAll(res: Response): void {
+  const pause = retryAfterOf(res) || GLOBAL_PAUSE_MS;
+  pausedUntil = Math.max(pausedUntil, Date.now() + pause);
+}
+
+/**
+ * Thrown by the gate while the provider is paused, and caught by every caller.
+ *
+ * Never reaches a screen: a paused Kitsu means the number chip, which is exactly
+ * what the row shows before any artwork arrives.
+ */
+class KitsuPaused extends Error {
+  constructor(ms: number) {
+    super(`Kitsu paused for ${Math.ceil(ms / 1000)}s`);
+    this.name = 'KitsuPaused';
+  }
+}
+
 /** Kitsu rejects `page[limit]` above 20 (HTTP 400, code 118 — verified). */
 const PAGE_LIMIT = 20;
 
@@ -155,12 +231,38 @@ const POLL_MS = 40;
  */
 const MIN_GAP_MS = 340;
 
+/**
+ * ONE REQUEST'S HARD DEADLINE, headers AND body.
+ *
+ * The gate below is a serial chain: each task is awaited before the next one
+ * runs, so a request that never settles holds every later Kitsu call behind it
+ * forever. `fetch(url, { signal })` alone would not be enough — the signal is
+ * consulted while the headers are in flight, not while the body is being read —
+ * so the caller reads `res.json()` inside `run` and the abort covers both.
+ *
+ * A timeout rejects like any other failure: the callers already resolve to the
+ * number-chip fallback, and `pendingPages`/`pendingIds` are released in their
+ * `finally`, so the page is retryable rather than wedged.
+ */
+const REQUEST_TIMEOUT_MS = 8_000;
+
 /** Serialises every fetch in this module through one gate. */
 let chain: Promise<unknown> = Promise.resolve();
 let lastAt = 0;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** Run one request — and the body read — under a hard deadline. */
+async function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await run(ctrl.signal);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -172,8 +274,15 @@ function sleep(ms: number): Promise<void> {
  */
 function gated<T>(task: () => Promise<T>): Promise<T> {
   const run = chain.then(async () => {
+    // THE PAUSE IS CHECKED HERE, not only before the call site enqueues. A
+    // 429 can land while this task is already queued behind another one, and
+    // the queued task would otherwise go out the moment its turn came — which
+    // is precisely the request the pause exists to stop.
+    const pause = pauseRemaining();
+    if (pause > 0) throw new KitsuPaused(pause);
     const wait = MIN_GAP_MS - (Date.now() - lastAt);
     if (wait > 0) await sleep(wait);
+    noteSent();
     try {
       return await task();
     } finally {
@@ -222,10 +331,35 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
     'filter[externalId]': String(anilistId),
   });
   try {
-    const res = await fetch(`${KITSU}/mappings?${q}&include=item`, { headers: HEADERS });
+    // GATED LIKE EVERY OTHER REQUEST, and that is a fix rather than tidying:
+    // this one went straight to the socket, so it was the one path in this module
+    // that ignored `MIN_GAP_MS`. Five detail pages opened in a row were five
+    // mapping requests in a burst — before a single page of artwork was even
+    // asked for. A 429 from one of them then stood down only that title, while
+    // the other four carried on spending the same address's allowance.
+    const { res, json } = await gated(() =>
+      withDeadline(async (signal) => {
+        const res = await fetch(`${KITSU}/mappings?${q}&include=item`, {
+          headers: HEADERS,
+          signal,
+        });
+        // Read the body under the SAME deadline. A fetch that resolves its
+        // headers and then stalls mid-body would otherwise sit in the serial
+        // gate with nothing to time it out.
+        const json = res.ok
+          ? ((await res.json()) as {
+              data?: Array<{ relationships?: { item?: { data?: { id?: string } | null } } }>;
+            })
+          : null;
+        return { res, json };
+      })
+    );
     if (res.status === 429) {
-      // Rate-limited: cool down the title, do NOT record a permanent "no mapping"
-      // (that would make the title unreachable for the whole session).
+      // Rate-limited: stand down the whole provider AND this title. The title's
+      // own cooldown is kept because it stops one title being re-asked every
+      // time its rows mount; do NOT record a permanent "no mapping" (that would
+      // make the title unreachable for the whole session).
+      pauseAll(res);
       cooldownUntil.set(anilistId, Date.now() + COOLDOWN_MS);
       return null;
     }
@@ -233,9 +367,6 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
       kitsuIds.set(anilistId, null);
       return null;
     }
-    const json = (await res.json()) as {
-      data?: Array<{ relationships?: { item?: { data?: { id?: string } | null } } }>;
-    };
     const id = json?.data?.[0]?.relationships?.item?.data?.id ?? null;
     kitsuIds.set(anilistId, id);
     return id;
@@ -304,6 +435,9 @@ async function fetchPage(
   kitsuId: string,
   page: number
 ): Promise<void> {
+  // The provider-wide pause first: a paused module must not claim a page, and it
+  // must not record one as failed either — the page is simply still wanted.
+  if (pauseRemaining() > 0) return;
   const cool = cooldownUntil.get(anilistId) ?? 0;
   if (cool > Date.now()) return;
 
@@ -332,19 +466,35 @@ async function fetchPage(
 
   try {
     let res: Response;
+    let json: { data?: Array<{ attributes?: Record<string, unknown> }> } | null = null;
     try {
-      res = await gated(() =>
-        fetch(`${KITSU}/anime/${kitsuId}/episodes?${q}`, { headers: HEADERS })
+      const result = await gated(() =>
+        withDeadline(async (signal) => {
+          const res = await fetch(`${KITSU}/anime/${kitsuId}/episodes?${q}`, {
+            headers: HEADERS,
+            signal,
+          });
+          // Body inside the deadline — see `withDeadline`.
+          const json = res.ok
+            ? ((await res.json()) as { data?: Array<{ attributes?: Record<string, unknown> }> })
+            : null;
+          return { res, json };
+        })
       );
+      res = result.res;
+      json = result.json;
     } catch {
       return;
     }
     if (res.status === 429) {
+      pauseAll(res);
       cooldownUntil.set(anilistId, Date.now() + COOLDOWN_MS);
+      // The page is RELEASED rather than claimed-and-failed. `finally` does that
+      // anyway; returning here only says "nothing landed", which the caller
+      // already reads as the number chip.
       return;
     }
     if (!res.ok) return;
-    const json = (await res.json()) as { data?: Array<{ attributes?: Record<string, unknown> }> };
     const rows = json?.data ?? [];
     if (!rows.length) return;
 
@@ -398,6 +548,7 @@ export async function resolveKitsuEpisodes(
 ): Promise<void> {
   await ensureLoaded();
   if (!episodeNumbers.length) return;
+  if (pauseRemaining() > 0) return;
   const cool = cooldownUntil.get(anilistId) ?? 0;
   if (cool > Date.now()) return;
 
@@ -508,7 +659,43 @@ export async function clearKitsuEpisodeCache(): Promise<void> {
   pendingPages.clear();
   pendingIds.clear();
   cooldownUntil.clear();
+  // The breaker and the readout's window are part of the cache's state, so
+  // "clear everything" has to clear them too — otherwise a paused module would
+  // still be paused after the button that promises it is not.
+  pausedUntil = 0;
+  sentAt.length = 0;
   await AsyncStorage.removeItem(STORE_KEY).catch(() => {});
+}
+
+/**
+ * What this module's pacing is doing, for the Diagnostics panel.
+ *
+ * The numbers are the ones that explain a symptom rather than a log line:
+ * `usedInWindow` is what the minute has cost, `nextSlotMs` is why a single row's
+ * artwork is a moment late, and `pausedForMs` is why a whole list is showing
+ * number chips — the one case where nothing is wrong with the app.
+ */
+export interface KitsuRateStatus {
+  /** Requests that went out in the last minute. */
+  usedInWindow: number;
+  /** What the gate paces them at, i.e. `1000 / MIN_GAP_MS`, rounded down. */
+  perSecond: number;
+  /** How long until the gate lets the next one out, or 0 when it is open. */
+  nextSlotMs: number;
+  /** How long the whole provider is paused for, or 0. */
+  pausedForMs: number;
+}
+
+export function kitsuRateStatus(): KitsuRateStatus {
+  const now = Date.now();
+  const cutoff = now - RATE_WINDOW_MS;
+  while (sentAt.length > 0 && sentAt[0] < cutoff) sentAt.shift();
+  return {
+    usedInWindow: sentAt.length,
+    perSecond: Math.floor(1000 / MIN_GAP_MS),
+    nextSlotMs: Math.max(0, MIN_GAP_MS - (now - lastAt)),
+    pausedForMs: pauseRemaining(),
+  };
 }
 
 /**

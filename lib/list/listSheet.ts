@@ -21,6 +21,8 @@
 // Deciding it here would mean this module needed to know about auth.
 
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
+import { ANIME_ONLY_NOTICE, isWatchable } from '@/lib/anime/watchable';
+import { showNotice } from '@/lib/ui/notice';
 
 /**
  * HOW LONG A TILE MUST BE HELD, in milliseconds.
@@ -69,7 +71,18 @@ export function getListSheetTarget(): ListSheetTarget | null {
 }
 
 /** Open the editor for a media item. The id is what matters; the rest is display. */
-export function openListSheet(media: Pick<MediaItem, 'id' | 'title' | 'episodes'>): void {
+export function openListSheet(
+  media: Pick<MediaItem, 'id' | 'title' | 'episodes' | 'type' | 'format'>
+): void {
+  // THE BACKSTOP. Every card guards its own press, but this is the one function
+  // that can write to the user's AniList list from ANY tile in the app, so the
+  // rule lives here too: a manga id must never reach the editor, whatever the
+  // caller remembered. A light novel is a MANGA whose format is NOVEL, and
+  // `isWatchable` refuses both.
+  if (!isWatchable(media)) {
+    showNotice(ANIME_ONLY_NOTICE);
+    return;
+  }
   const next: ListSheetTarget = {
     id: media.id,
     title: mediaTitle(media.title),

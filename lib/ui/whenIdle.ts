@@ -1,11 +1,14 @@
 // Run work when the JS thread has nothing queued.
 //
-// ONE SCHEDULER, TWO CALLERS. `lib/query/prefetch.ts` warms the DATA and
-// `lib/ui/usePreloadTabs.ts` warms the VIEW TREES, and both of them want the
-// same thing: a moment that costs the launch nothing. That was worth extracting
-// rather than writing twice, because the reasoning below is the part that must
-// not drift — two copies of "why `requestIdleCallback` and not a timeout" is how
-// one of them ends up on a `setTimeout(0)` six months from now.
+// ONE SCHEDULER, ONE CALLER. `lib/ui/usePreloadTabs.ts` builds the search tab's
+// view tree from here, and it wants exactly one thing: a moment that costs the
+// launch nothing. That was worth extracting rather than writing inline, because
+// the reasoning below is the part that must not drift — a copy of "why
+// `requestIdleCallback` and not a timeout" is how it ends up on a
+// `setTimeout(0)` six months from now.
+//
+// The data warmer it used to share with (`lib/query/prefetch.ts`) is gone: it
+// spent AniList requests on screens nobody had opened.
 //
 // WHY `requestIdleCallback` AND NOT `setTimeout(0)`. A timeout fires whether or
 // not the app is busy, so it can steal a frame from the launch the user is

@@ -71,11 +71,16 @@ import type {
   SubtitleTrack,
   WatchSource,
 } from '../types';
-import { fetchJson, fetchText, fetchTimed, probeSource } from '../fetch';
+import { fetchJson, fetchText, probeSource } from '../fetch';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const API = 'https://api.bingr.one/api';
-const SITE = 'https://bingr.one';
+// 10 Dec: the brand domain now 301s every watch path to `bingr.st` (canonical
+// host). Keeping `bingr.one` cost an extra round trip on the coldest hop of the
+// resolve and added a redirect that some RN fetch stacks handle differently, so
+// the watch page and the same-origin `/api/sources` route are read from `.st`
+// directly. The JSON API still lives on `api.bingr.one` (verified).
+const SITE = 'https://bingr.st';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 /** The `/v/` VTT routes 404 to ANY fetch without this Referer, 200 with it. */
@@ -366,22 +371,24 @@ export function createFilmuExtension(): Extension {
    * is `id.random` (contains a dot), the beacon's is bare hex.
    */
   async function watchPageData(anilistId: number, ep: number): Promise<WatchPageData> {
-    const r = await fetchTimed(
+    // `fetchText`, not `fetchTimed`: bingr resets the FIRST connection from a
+    // cold socket often enough that a single-attempt fetch showed up as
+    // "flimu timed out" in the app while curl and the SECOND request were fine.
+    // `fetchText` retries transient resets inside this same 25s budget and
+    // still throws the labelled status error that the 404 verdict relies on.
+    const html = await fetchText(
       `${SITE}/watch/anime/${anilistId}/${ep}`,
       25000,
       { headers: { 'User-Agent': UA, Accept: 'text/html' } },
       'Bingr watch page'
     );
-    // A non-2xx page is a verdict the caller must see: 404 = the title is not
-    // on bingr at all (unknown/unmapped), 5xx = their SSR is down.
-    if (!r.ok) throw new Error(`Bingr watch page HTTP ${r.status}`);
-    const sane = r.text.replace(/\\/g, '');
+    const sane = html.replace(/\\/g, '');
     const session =
       /"token":"([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"/.exec(sane)?.[1] ?? null;
     const skip =
       /"skip":\{"opening":\[([\d.]+),([\d.]+)\],"ending":\[([\d.]+),([\d.]+)\]\}/.exec(sane);
     return {
-      html: r.text,
+      html,
       session,
       intro:
         skip

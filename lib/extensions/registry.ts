@@ -18,8 +18,11 @@
 import type { Extension, ExtensionCapabilities, ResolveHint, WatchSource } from './types';
 import { fetchRepo, normalizeRepoUrl, type RepoBundle } from './loader';
 import { manifestToExtensionSafe } from './loader/engine';
+import { missingTools } from './loader/tools';
+import { BUILTIN_MANIFESTS } from './builtin';
 import { readLegacyCache, readRepos, writeRepos, type StoredRepo } from './loader/repoStore';
 import { readSetting, setSetting } from '../settings/store';
+import { unreachableMessage } from '../player/failure';
 
 /**
  * How long after launch the automatic check waits.
@@ -113,6 +116,10 @@ function rebuild(): void {
     for (const [id, raw] of Object.entries(repo.manifests)) {
       if (seen.has(id)) continue;
       if (allow && !allow.includes(id)) continue;
+      // This build cannot run it — a source newer than the app. Skipped with a
+      // reason in the loader; skipped here too, because a cached manifest never
+      // passes through the loader again.
+      if (missingTools(raw).length) continue;
       const ext = manifestToExtensionSafe(raw, url);
       if (!ext) continue;
       // Dedupe on the PROVIDER id the extension reports, not only the map key.
@@ -125,6 +132,21 @@ function rebuild(): void {
       next.push(ext);
       nextOrigins.set(ext.id, url);
     }
+  }
+  // Last resort: the two sources the app always ships (see `builtin.ts`).
+  // Skipped when any CACHED repository lists that id, so an uninstall from a
+  // repository is respected instead of being undone here on every rebuild.
+  const known = new Set<string>();
+  for (const repo of Object.values(repos)) {
+    for (const id of Object.keys(repo.manifests)) known.add(id);
+  }
+  for (const [id, raw] of Object.entries(BUILTIN_MANIFESTS)) {
+    if (seen.has(id) || known.has(id)) continue;
+    if (missingTools(raw).length) continue;
+    const ext = manifestToExtensionSafe(raw, '');
+    if (!ext || seen.has(ext.id)) continue;
+    seen.add(ext.id);
+    next.push(ext);
   }
   installed = next;
   origins = nextOrigins;
@@ -160,6 +182,9 @@ export function getInstalledSources(): InstalledSourceInfo[] {
 export interface RepoSourceState extends SourceMeta {
   /** In this repo's allowlist (or the repo has none, so everything is). */
   installed: boolean;
+  /** Tools this manifest wants that this APP does not have. Non-empty means
+   *  the source needs a newer build — the row says so instead of a switch. */
+  missing: string[];
   /** A repository earlier in the list already provides this id, so this copy
    *  cannot take effect. Shown as a hint rather than hidden — the toggle still
    *  records the user's intent for the day the other repo is removed. */
@@ -204,6 +229,7 @@ export function getRepoStates(): RepoState[] {
         return {
           ...meta,
           installed: enabled,
+          missing: missingTools(raw),
           shadowedBy: enabled && owner && owner !== url ? repoName(repos[owner]?.base ?? owner) : null,
         };
       })
@@ -276,6 +302,66 @@ export function setRepoSources(url: string, ids: string[]): void {
     : ids;
   writeAllowlist(url, allowed);
   rebuild();
+}
+
+export interface RepoRefreshResult {
+  url: string;
+  /** `owner/repo` (or host) for the message the page shows. */
+  name: string;
+  version: number;
+  fetchedAt: number;
+  /** Manifest ids the fresh catalogue added. */
+  added: string[];
+  /** Manifest ids whose version string changed. */
+  updated: string[];
+  /** Manifest files the repo listed but could not serve/validate. */
+  skipped: Array<{ file: string; reason: string }>;
+}
+
+/**
+ * Re-fetch ONE repository and write its manifests now.
+ *
+ * This is the manual refresh: unlike `checkForUpdates` (which only stages a
+ * diff in `pending` for the user to review) it commits in the same call, so a
+ * source the owner just added to the repo appears on the Extensions page
+ * immediately. Install state is untouched — `rebuild()` applies the repo's
+ * allowlist, so a new manifest shows up as available, not silently enabled.
+ *
+ * Returns `null` when the address answered no readable `index.json`; a caller
+ * should report that as "could not reach", not as "up to date".
+ */
+export async function refreshRepo(url: string): Promise<RepoRefreshResult | null> {
+  const knownBase = repos[url]?.base || undefined;
+  let bundle = await fetchRepo(url, knownBase);
+  // A moved index is rare, but a stale cached base must not turn a working repo
+  // into "could not reach" — fall back to the probe walk once.
+  if (!bundle && knownBase) bundle = await fetchRepo(url);
+  if (!bundle) return null;
+
+  const before = repos[url]?.manifests ?? {};
+  const added: string[] = [];
+  const updated: string[] = [];
+  for (const [id, raw] of Object.entries(bundle.manifests)) {
+    if (before[id] === undefined) {
+      added.push(id);
+    } else if (sourceMeta(id, before[id]).version !== sourceMeta(id, raw).version) {
+      updated.push(id);
+    }
+  }
+
+  repos[url] = storedFrom(bundle);
+  await writeRepos(repos);
+  rebuild();
+
+  return {
+    url,
+    name: repoName(bundle.base),
+    version: bundle.version,
+    fetchedAt: repos[url].fetchedAt,
+    added,
+    updated,
+    skipped: bundle.skipped,
+  };
 }
 
 export async function removeRepo(url: string): Promise<void> {
@@ -507,7 +593,10 @@ export async function resolveEpisode(
   });
 
   if (!sources.length) {
-    throw new Error('No extension could resolve this episode');
+    // Not always "no source has it". When every request was refused or never
+    // landed, the network is the suspect and the viewer has one real lever —
+    // see `unreachableMessage`.
+    throw new Error(unreachableMessage(failed.map((f) => f.reason)));
   }
   return { sources, available, failed };
 }

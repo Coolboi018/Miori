@@ -15,9 +15,11 @@ import { anikotoVrf } from '../../crypto/anikoto-crypto';
 import { decodeSourcesPayload } from '../filmu';
 import { decodeZokoBlob } from '../zoko';
 import { megaFlow, megaMatch } from './mega';
+import { megaEmbed } from './embed';
 import { filmuFlow, filmuMatch } from './filmu';
 import { anikotoFlow, anikotoMatch, anikotoEpisodes } from './anikoto';
 import { zokoFlow, zokoMatch, zokoEpisodes } from './zoko';
+import { anipmFlow, anipmMatch, anipmEpisodes } from './anipm';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -92,6 +94,8 @@ export const cryptoTools: Record<string, ToolFn> = {
   'zoko-xor': (blob: string) => decodeZokoBlob(blob),
   'mega-flow': (anilistId: number, ep: number, idMal?: number | null) => megaFlow(anilistId, ep, idMal),
   'mega-match': (anilistId: number, idMal?: number | null) => megaMatch(anilistId, idMal),
+  // Resolve ends at an embed page; this expands it (megaplay / vidtube).
+  'mega-embed': (embedUrl: string) => megaEmbed(embedUrl),
   'filmu-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => filmuFlow(anilistId, ep, idMal, hint),
   'filmu-match': (anilistId: number, idMal?: number | null, hint?: any) => filmuMatch(anilistId, idMal, hint),
   'anikoto-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => anikotoFlow(anilistId, ep, idMal, hint),
@@ -100,6 +104,9 @@ export const cryptoTools: Record<string, ToolFn> = {
   'zoko-flow': (anilistId: number, ep: number, idMal?: number | null) => zokoFlow(anilistId, ep, idMal),
   'zoko-match': (anilistId: number, idMal?: number | null) => zokoMatch(anilistId, idMal),
   'zoko-episodes': (anilistId: number, idMal?: number | null) => zokoEpisodes(anilistId, idMal),
+  'anipm-flow': (anilistId: number, ep: number, idMal?: number | null) => anipmFlow(anilistId, ep, idMal),
+  'anipm-match': (anilistId: number, idMal?: number | null) => anipmMatch(anilistId, idMal),
+  'anipm-episodes': (anilistId: number, idMal?: number | null) => anipmEpisodes(anilistId, idMal),
 };
 
 export const TOOLS: Record<string, ToolFn> = {

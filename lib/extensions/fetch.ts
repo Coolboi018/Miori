@@ -138,7 +138,12 @@ export async function fetchText(
     if (res.ok) return res.text;
 
     const httpError = new Error(`${name} HTTP ${res.status}`);
-    if (attempt === RETRY_ATTEMPTS || !transientStatus(res.status)) throw httpError;
+    // A 403 is usually a verdict, not a blip — but a Cloudflare-fronted host
+    // often refuses the FIRST request from a new address (a VPN exit, a fresh
+    // mobile IP) and accepts the same request a moment later. So 403 is worth
+    // exactly ONE more try; a real block answers 403 again and is reported.
+    const retryable = transientStatus(res.status) || (res.status === 403 && attempt === 1);
+    if (attempt === RETRY_ATTEMPTS || !retryable) throw httpError;
     lastError = httpError;
     await retryPause(attempt, deadline);
   }

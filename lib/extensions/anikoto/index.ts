@@ -1,5 +1,16 @@
-// Anikoto extension — anikoto.cz (the whole jQuery-template family:
-// animesogo.to / anichi.cz / anisuge.tv share the shape; domain-swap ports).
+// Anikoto extension — the anikoto jQuery-template family, MIRRORED.
+//
+// These sites rotate domains constantly (anikoto.cz died while anikototv.se
+// stayed up — the reason "no mapping" appeared). The catalog API publishes an
+// `anikoto_domains` list in every response; that is the authoritative live
+// mirror set, and it is now adopted instead of the compiled-in host being
+// treated as the only address. A dead host is cooled down after one attempt, so
+// a stale domain costs a single timeout rather than one per request.
+//
+// NOTE: anichi.cz / anichi.bz / anichi.moe are the same OPERATOR but a
+// DIFFERENT front-end (`/anime/{slug}` + `kuanime` assets, not `/watch/` +
+// `/ajax`). They must not be swapped in as mirrors; they need their own
+// extension. Only the `/watch/` template belongs here.
 //
 // Verified contract 12 Nov (scrapper.md Source 4):
 //   match   : search (keyword, no vrf) -> /watch/{slug} page `data-id`
@@ -35,28 +46,277 @@ import type {
 import { fetchJson, fetchText, probeSource } from '../fetch';
 import { fetchMegaSources, MEGA_REFERER, MEGA_ORIGIN, MEGA_UA } from '../mega';
 
-const SITE = 'https://anikoto.cz';
-const CATALOG = 'https://anikotoapi.site';
-
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-const AJAX_HEADERS: Record<string, string> = {
-  'User-Agent': UA,
-  Accept: 'application/json, text/javascript, */*; q=0.01',
-  'X-Requested-With': 'XMLHttpRequest',
-  Referer: `${SITE}/`,
-  'Sec-Fetch-Dest': 'empty',
-  'Sec-Fetch-Mode': 'cors',
-  'Sec-Fetch-Site': 'same-origin',
-};
+/**
+ * The official `/watch/`-template domains, in the operator's own order
+ * (`anikoto.rest`, the brand index): `anikototv.bz` is primary, `.se` was
+ * verified live, then the `.cz` / `.me` / `.net` backups. `anikototv.to` is
+ * deliberately absent — it was suspended, which is what surfaced as "no
+ * mapping". The catalog's `anikoto_domains` is appended (not prepended) because
+ * it can lag behind a suspension; the verified list leads.
+ */
+const DEFAULT_SITE_BASES = [
+  'https://anikototv.bz',
+  'https://anikototv.se',
+  'https://anikoto.cz',
+  'https://anikoto.me',
+  'https://anikoto.net',
+];
 
-const PAGE_HEADERS: Record<string, string> = {
-  'User-Agent': UA,
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.9',
-  Referer: `${SITE}/`,
-};
+/** Catalog API. One host — the response carries the mirror set for the sites. */
+const CATALOG_BASES = ['https://anikotoapi.site'];
+
+/** Budget for one host attempt (applies to the first and to hedged hosts). */
+const MIRROR_PRIMARY_MS = 12000;
+/** Backup hosts get the same slice; concurrency, not budget, bounds the total. */
+const MIRROR_FALLBACK_MS = 12000;
+/**
+ * How long the active host gets alone before the next mirror is started too.
+ *
+ * Walking the list SEQUENTIALLY was the actual "it still fails" bug: a
+ * stall-prone primary (12s) plus the next host equalled the entire mapping
+ * deadline, so a healthy third mirror was never tried even though it answered
+ * in ~2.5s. Hedging starts the next host after this delay and lets the first
+ * success win, so a dead/slow domain cannot block a live one.
+ */
+const MIRROR_HEDGE_MS = 3000;
+/** Whole failover budget, so one slow host cannot eat the caller's deadline. */
+const MIRROR_TOTAL_MS = 28000;
+/** A host that just failed is skipped for this long. */
+const MIRROR_COOLDOWN_MS = 90 * 1000;
+/**
+ * Hard cap for one mapping (search → watch pages → series/id). Without it the
+ * per-call budgets chain across every keyword and candidate slug, so a fully
+ * degraded network can hold `match()` for minutes; on a healthy network this
+ * never binds (the whole mapping is a couple of round-trips).
+ */
+const MAPPING_BUDGET_MS = 25000;
+/**
+ * The catalog is a single host. Give it only this long before the site-only
+ * `data-mal` fallback runs, otherwise a dead catalog consumes the whole mapping
+ * deadline and the fallback never gets a chance.
+ */
+const CATALOG_ATTEMPT_MS = 7000;
+
+let siteBases: string[] = [...DEFAULT_SITE_BASES];
+let activeSite: string | null = null;
+const siteDownUntil = new Map<string, number>();
+
+/** `anikoto.cz`, `https://anikoto.cz/`, `anikoto.cz/path` -> `https://anikoto.cz`. */
+function normalizeBase(raw: string): string | null {
+  try {
+    const u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    return u.host ? `${u.protocol}//${u.host}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Add the catalog's mirror list. It is APPENDED, not prepended: the catalog can
+ * lag a suspension (it still advertised the dead `anikototv.to` after the
+ * operator dropped it), so a stale entry must not outrank the verified seed. A
+ * genuinely new catalog domain is still tried once the seed's dead hosts have
+ * cooled down.
+ */
+function adoptDomains(domains: unknown): void {
+  if (!Array.isArray(domains)) return;
+  const fresh: string[] = [];
+  for (const d of domains) {
+    if (typeof d !== 'string') continue;
+    const base = normalizeBase(d);
+    if (base && !fresh.includes(base)) fresh.push(base);
+  }
+  if (!fresh.length) return;
+  siteBases = [...siteBases, ...fresh].filter((b, i, a) => a.indexOf(b) === i);
+}
+
+function headersFor(base: string, kind: 'ajax' | 'page'): Record<string, string> {
+  if (kind === 'page') {
+    return {
+      'User-Agent': UA,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Referer: `${base}/`,
+    };
+  }
+  return {
+    'User-Agent': UA,
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    'X-Requested-With': 'XMLHttpRequest',
+    Referer: `${base}/`,
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+  };
+}
+
+/**
+ * A 4xx (other than 408/429) is the RESOURCE failing on a healthy host — e.g. a
+ * slug that simply is not on this mirror. It must not cool the host down, or one
+ * missing show would blacklist a working domain for every other show.
+ */
+function isHardClientError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? '');
+  const m = msg.match(/HTTP (\d{3})/);
+  if (!m) return false;
+  const status = Number(m[1]);
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
+ * Hedged mirror race. The active host starts immediately; if it has not settled
+ * after `MIRROR_HEDGE_MS`, the next host is started too, and so on. The first
+ * success wins, so a host that is merely slow no longer costs the healthy ones
+ * their turn. Losers that settle after a winner are ignored (and simply cool
+ * down if they actually failed). A host that just failed is skipped during its
+ * cooldown; if EVERY host is cooling down the full list is tried anyway, because
+ * an user retry with nothing to lose should not fail instantly.
+ */
+interface MirrorOpts {
+  coolDownOnClientError?: boolean;
+  /** Absolute epoch ms shared by every sub-call of one mapping. */
+  deadline?: number;
+}
+
+async function tryMirrors<T>(
+  attempt: (base: string, ms: number) => Promise<T>,
+  label: string,
+  opts: MirrorOpts = {}
+): Promise<T> {
+  const deadline = opts.deadline ?? Date.now() + MIRROR_TOTAL_MS;
+  const ordered = activeSite ? [activeSite, ...siteBases] : [...siteBases];
+  const unique = ordered.filter((b, i, a) => a.indexOf(b) === i);
+  const fresh = unique.filter((b) => (siteDownUntil.get(b) ?? 0) <= Date.now());
+  const candidates = fresh.length ? fresh : unique;
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let launched = 0;
+    let finished = 0;
+    let lastErr: unknown = null;
+    let hedge: ReturnType<typeof setTimeout> | null = null;
+
+    const clearHedge = () => {
+      if (hedge) {
+        clearTimeout(hedge);
+        hedge = null;
+      }
+    };
+
+    const fail = () => {
+      if (settled) return;
+      settled = true;
+      clearHedge();
+      reject(
+        new Error(
+          `${label}: every Anikoto mirror failed` +
+            (lastErr instanceof Error ? ` — ${lastErr.message}` : '')
+        )
+      );
+    };
+
+    /** Reject only when nothing is in flight and nothing more can start. */
+    const maybeFail = () => {
+      if (settled) return;
+      const moreCanLaunch = launched < candidates.length && Date.now() < deadline;
+      if (!moreCanLaunch && finished >= launched) fail();
+    };
+
+    const launchNext = () => {
+      hedge = null;
+      if (settled) return;
+      if (launched >= candidates.length || Date.now() >= deadline) {
+        maybeFail();
+        return;
+      }
+      const base = candidates[launched];
+      const budget = launched === 0 ? MIRROR_PRIMARY_MS : MIRROR_FALLBACK_MS;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        maybeFail();
+        return;
+      }
+      launched += 1;
+      attempt(base, Math.min(budget, remaining)).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearHedge();
+          activeSite = base;
+          resolve(value);
+        },
+        (e) => {
+          if (opts.coolDownOnClientError !== false || !isHardClientError(e)) {
+            siteDownUntil.set(base, Date.now() + MIRROR_COOLDOWN_MS);
+          }
+          if (activeSite === base) activeSite = null;
+          lastErr = e;
+          finished += 1;
+          if (!settled && launched < candidates.length && Date.now() < deadline) {
+            // A definitive failure should not sit out the hedge delay.
+            clearHedge();
+            launchNext();
+          } else {
+            maybeFail();
+          }
+        }
+      );
+      // Do not wait for this one to fail before giving the next a chance.
+      if (launched < candidates.length && Date.now() < deadline) {
+        hedge = setTimeout(launchNext, MIRROR_HEDGE_MS);
+      }
+    };
+
+    launchNext();
+  });
+}
+
+function siteText(
+  path: string,
+  kind: 'ajax' | 'page',
+  label: string,
+  opts: MirrorOpts = {}
+): Promise<string> {
+  return tryMirrors(
+    (base, ms) => fetchText(`${base}${path}`, ms, { headers: headersFor(base, kind) }, label),
+    label,
+    opts
+  );
+}
+
+function siteJson<T>(
+  path: string,
+  kind: 'ajax' | 'page',
+  label: string,
+  opts: MirrorOpts = {}
+): Promise<T> {
+  return tryMirrors(async (base, ms) => {
+    const text = await fetchText(`${base}${path}`, ms, { headers: headersFor(base, kind) }, label);
+    return JSON.parse(text) as T;
+  }, label, opts);
+}
+
+async function catalogJson<T>(path: string, label: string, deadline?: number): Promise<T> {
+  let lastErr: unknown = null;
+  for (const base of CATALOG_BASES) {
+    const budget = deadline ? deadline - Date.now() : 15000;
+    if (budget <= 0) break;
+    try {
+      return await fetchJson<T>(
+        `${base}${path}`,
+        Math.min(15000, budget),
+        { headers: { 'User-Agent': UA, Accept: 'application/json' } },
+        label
+      );
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`${label} failed`);
+}
 
 const STREAM_HEADERS: Record<string, string> = {
   Referer: MEGA_REFERER,
@@ -104,18 +364,55 @@ const SERVER_URL_TTL = 10 * 60 * 1000;
 
 // ---- mapping: anilist id -> anikoto show id ----
 
-async function fetchSeries(showId: number): Promise<AnikotoSeries> {
+async function fetchSeries(showId: number, deadline?: number): Promise<AnikotoSeries> {
   const hit = seriesCache.get(showId);
   if (hit && Date.now() - hit.at < SERIES_TTL) return hit.series;
-  const j = await fetchJson<{ ok: boolean; data: AnikotoSeries }>(
-    `${CATALOG}/series/${showId}`,
-    15000,
-    { headers: { 'User-Agent': UA, Accept: 'application/json' } },
-    'Anikoto catalog'
-  );
+  const j = await catalogJson<{
+    ok: boolean;
+    data: AnikotoSeries;
+    /** The family's current `/watch/` domains — authoritative, not a guess. */
+    anikoto_domains?: unknown;
+  }>(`/series/${showId}`, 'Anikoto catalog', deadline);
   if (!j?.ok || !j?.data?.anime) throw new Error('Anikoto catalog: bad shape');
+  adoptDomains(j.anikoto_domains);
   seriesCache.set(showId, { at: Date.now(), series: j.data });
   return j.data;
+}
+
+/**
+ * Series metadata, with a site-only fallback.
+ *
+ * The catalog is a SINGLE host while the site has mirrors, so a catalog outage
+ * used to surface as "no mapping" even when every mirror was healthy. The
+ * episode list already carries `data-mal` on each row, so a candidate can be
+ * verified against the MAL id without the catalog; titles are lost on that path,
+ * which is why it is the fallback and not the primary read.
+ */
+async function seriesFor(
+  showId: number,
+  idMal?: number | null,
+  deadline?: number
+): Promise<AnikotoSeries> {
+  // Give the catalog only a bounded slice of the mapping budget, keeping a
+  // reserve for the site-only fallback. A dead catalog (it is one host) would
+  // otherwise burn the whole deadline and the fallback would never run.
+  const now = Date.now();
+  const remaining = deadline ? deadline - now : Number.POSITIVE_INFINITY;
+  const catalogSlice = Math.min(CATALOG_ATTEMPT_MS, Math.max(0, remaining - 3000));
+  if (catalogSlice > 0) {
+    try {
+      return await fetchSeries(showId, now + catalogSlice);
+    } catch {
+      /* fall through to the site-only mapping */
+    }
+  }
+  const rows = await fetchEpisodeRows(showId, deadline);
+  const mal = rows[0]?.mal;
+  if (!mal && idMal == null) throw new Error('Anikoto: catalog unreachable');
+  return {
+    anime: { id: showId, title: '', slug: '', mal_id: mal || (idMal != null ? String(idMal) : undefined) },
+    episodes: rows.map((r) => ({ id: 0, title: '', number: r.num })),
+  };
 }
 
 function slugFromHref(href: string): string | null {
@@ -123,10 +420,21 @@ function slugFromHref(href: string): string | null {
   return m ? m[1] : null;
 }
 
-async function showIdFromSlug(slug: string): Promise<number | null> {
+async function showIdFromSlug(slug: string, deadline?: number): Promise<number | null> {
   const hit = slugShowCache.get(slug);
   if (hit && Date.now() - hit.at < SHOW_TTL) return hit.showId;
-  const html = await fetchText(`${SITE}/watch/${slug}`, 15000, { headers: PAGE_HEADERS }, 'Anikoto watch page');
+  let html: string;
+  try {
+    // A 404 for THIS slug is not a broken mirror — return null so the caller
+    // tries the next candidate instead of cooling the host down.
+    html = await siteText(`/watch/${slug}`, 'page', 'Anikoto watch page', {
+      coolDownOnClientError: false,
+      deadline,
+    });
+  } catch (e) {
+    if (isHardClientError(e)) return null;
+    throw e;
+  }
   const m = html.match(/data-id="(\d+)"/);
   if (!m) return null;
   const showId = Number(m[1]);
@@ -138,17 +446,19 @@ async function showIdFromSlug(slug: string): Promise<number | null> {
  * anilist id -> anikoto show id. Search keywords come from the caller's
  * ResolveHint (additive contract) — the catalog has no ani/mal-keyed lookup
  * route (verified 404s), so keyword search + catalog-id equality is the only
- * mapping. Candidate slugs are verified against the CATALOG ids, never the
- * search order alone (season variants share title text).
+ * mapping. Candidate slugs are verified against the catalog ids (or, when the
+ * catalog is down, the site's own `data-mal`), never the search order alone:
+ * season variants share title text.
  */
 async function ensureShowId(
   anilistId: number,
   idMal: number | null | undefined,
   hint?: ResolveHint
 ): Promise<{ showId: number; series: AnikotoSeries }> {
+  const deadline = Date.now() + MAPPING_BUDGET_MS;
   const hit = showIdCache.get(anilistId);
   if (hit && Date.now() - hit.at < SHOW_TTL) {
-    return { showId: hit.showId, series: await fetchSeries(hit.showId) };
+    return { showId: hit.showId, series: await seriesFor(hit.showId, idMal, deadline) };
   }
 
   const titles = (hint?.titles ?? [])
@@ -157,15 +467,22 @@ async function ensureShowId(
     .filter((t, i, a) => a.indexOf(t) === i)
     .slice(0, 3);
 
+  // Distinguishes "the search never ran" (mirrors unreachable) from "the search
+  // ran and nothing matched" (a real no-mapping), so the two are not conflated
+  // in the error the user sees again.
+  let searchWorked = false;
+
   for (const kw of titles) {
+    if (Date.now() >= deadline) break;
     let slugs: string[] = [];
     try {
-      const j = await fetchJson<{ status: number; result?: { html?: string } }>(
-        `${SITE}/ajax/anime/search?keyword=${encodeURIComponent(kw)}`,
-        15000,
-        { headers: AJAX_HEADERS },
-        'Anikoto search'
+      const j = await siteJson<{ status: number; result?: { html?: string } }>(
+        `/ajax/anime/search?keyword=${encodeURIComponent(kw)}`,
+        'ajax',
+        'Anikoto search',
+        { deadline }
       );
+      searchWorked = true;
       const html = j?.result?.html ?? '';
       const hrefs = html.match(/href="[^"]*\/watch\/[a-z0-9-]+/gi) ?? [];
       slugs = hrefs
@@ -177,13 +494,14 @@ async function ensureShowId(
       continue;
     }
     for (const slug of slugs) {
+      if (Date.now() >= deadline) break;
       try {
-        const showId = await showIdFromSlug(slug);
+        const showId = await showIdFromSlug(slug, deadline);
         if (!showId) continue;
-        const series = await fetchSeries(showId);
+        const series = await seriesFor(showId, idMal, deadline);
         const ani = String(series.anime.ani_id ?? '');
         const mal = String(series.anime.mal_id ?? '');
-        if (ani === String(anilistId) || (idMal && mal === String(idMal))) {
+        if ((ani && ani === String(anilistId)) || (idMal != null && mal === String(idMal))) {
           showIdCache.set(anilistId, { at: Date.now(), showId });
           return { showId, series };
         }
@@ -192,6 +510,7 @@ async function ensureShowId(
       }
     }
   }
+  if (!searchWorked) throw new Error('Anikoto: all mirrors unreachable — try again');
   throw new Error('Anikoto: no mapping for this title');
 }
 
@@ -206,14 +525,14 @@ interface EpisodeRow {
   dub: boolean;
 }
 
-async function fetchEpisodeRows(showId: number): Promise<EpisodeRow[]> {
+async function fetchEpisodeRows(showId: number, deadline?: number): Promise<EpisodeRow[]> {
   const hit = epListCache.get(showId);
   if (hit && Date.now() - hit.at < EP_LIST_TTL) return hit.rows;
-  const j = await fetchJson<{ status: number; result?: string }>(
-    `${SITE}/ajax/episode/list/${showId}?vrf=${encodeURIComponent(anikotoVrf(String(showId)))}`,
-    15000,
-    { headers: AJAX_HEADERS },
-    'Anikoto episode list'
+  const j = await siteJson<{ status: number; result?: string }>(
+    `/ajax/episode/list/${showId}?vrf=${encodeURIComponent(anikotoVrf(String(showId)))}`,
+    'ajax',
+    'Anikoto episode list',
+    { deadline }
   );
   if (j?.status !== 200 || !j?.result) throw new Error(`Anikoto episode list HTTP ${j?.status}`);
   const html = j.result;
@@ -249,10 +568,9 @@ async function fetchProviderRows(showId: number, ep: number, ids: string): Promi
   if (hit && Date.now() - hit.at < SERVER_LIST_TTL) {
     html = hit.html;
   } else {
-    const j = await fetchJson<{ status: number; result?: string }>(
-      `${SITE}/ajax/server/list?servers=${encodeURIComponent(ids)}&vrf=${encodeURIComponent(anikotoVrf(ids))}`,
-      15000,
-      { headers: AJAX_HEADERS },
+    const j = await siteJson<{ status: number; result?: string }>(
+      `/ajax/server/list?servers=${encodeURIComponent(ids)}&vrf=${encodeURIComponent(anikotoVrf(ids))}`,
+      'ajax',
       'Anikoto server list'
     );
     if (j?.status !== 200 || !j?.result) throw new Error(`Anikoto server list HTTP ${j?.status}`);
@@ -278,10 +596,9 @@ async function fetchProviderRows(showId: number, ep: number, ids: string): Promi
 async function fetchServerUrl(linkId: string): Promise<string> {
   const hit = serverUrlCache.get(linkId);
   if (hit && Date.now() - hit.at < SERVER_URL_TTL) return hit.url;
-  const j = await fetchJson<{ status: number; result?: { url?: string } }>(
-    `${SITE}/ajax/server?get=${encodeURIComponent(linkId)}`,
-    15000,
-    { headers: AJAX_HEADERS },
+  const j = await siteJson<{ status: number; result?: { url?: string } }>(
+    `/ajax/server?get=${encodeURIComponent(linkId)}`,
+    'ajax',
     'Anikoto server url'
   );
   const url = j?.result?.url;

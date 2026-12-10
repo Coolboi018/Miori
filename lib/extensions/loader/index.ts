@@ -13,6 +13,7 @@
 
 import { fetchTimed } from '../fetch';
 import { validateIndex, validateManifest } from './schema';
+import { missingTools, newerAppReason } from './tools';
 
 export interface RepoBundle {
   /** The base URL that actually served `index.json` (may be a subfolder). */
@@ -82,9 +83,14 @@ export async function fetchIndex(
  * Download a whole repository. Parallel per manifest — the manifests are
  * independent files, and a serial walk made a five-source repo cost five
  * round-trips of latency in a row.
+ *
+ * `knownBase` skips the `resolveBase` probe walk. A cached record already holds
+ * the exact base that served its index, and re-probing five candidate folders
+ * on every manual refresh is up to five deadlines spent on a repo we already
+ * know the address of.
  */
-export async function fetchRepo(repoUrl: string): Promise<RepoBundle | null> {
-  const base = await resolveBase(repoUrl);
+export async function fetchRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle | null> {
+  const base = knownBase ?? (await resolveBase(repoUrl));
   if (!base) return null;
   const index = validateIndex(await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index'));
   if (!index) return null;
@@ -101,6 +107,13 @@ export async function fetchRepo(repoUrl: string): Promise<RepoBundle | null> {
       const v = validateManifest(json);
       if (!v.ok || !v.manifest) {
         skipped.push({ file, reason: v.reason ?? 'invalid' });
+        return;
+      }
+      // The manifest is fine, this BUILD is too old for it. Skip it here rather
+      // than let every call throw at runtime.
+      const missing = missingTools(json);
+      if (missing.length) {
+        skipped.push({ file, reason: newerAppReason(missing) });
         return;
       }
       manifests[v.manifest.id] = json;

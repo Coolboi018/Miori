@@ -6,6 +6,14 @@
 // a URL, everything appears" behaviour, which made adding a repo an all-or-
 // nothing act and left the user unable to see what they had just added.
 //
+// REFRESH IS FIRST-CLASS. A catalogue changes on someone else's GitHub without
+// telling the phone, and the launch sweep is deliberately quiet (auto-update is
+// a preference). So the page owns a manual refresh in two places — the header
+// plate and the hero button — plus pull-to-refresh on both tabs. All three run
+// `refreshRepo`, which fetches AND commits, so a source added upstream is on
+// this page when the spinner stops. Install state is not touched: a new
+// manifest arrives as available, never silently enabled.
+//
 // WHY THIS SCREEN DOES NOT USE `SettingsPage`. That wrapper owns one ScrollView,
 // which cannot carry a pinned tab strip without leaning on
 // `stickyHeaderIndices` (index-fragile, and it shares one scroll offset between
@@ -20,32 +28,40 @@
 // scroller inside a vertical scroller and does not scroll at all
 // (`nestedScrollEnabled` is not the fix — see progress.md). Repo cards and the
 // preview list are plain maps; the tab's own ScrollView carries them.
+//
+// THE LOOK IS STATIC STACKING, NOT ANIMATION. One gradient wash behind the
+// header, cards with a real hairline and a larger radius, a lit icon tile, and
+// a type scale with three clearly different sizes — the same treatment the
+// settings index uses (and for the same reason: a page people open often should
+// paint on the first frame). Only the refresh spinner animates.
 
 import { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect } from 'expo-router';
-import { goBack } from '@/lib/nav/back';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/lib/ui/useTheme';
-import { font, radii, spacing } from '@/lib/ui/tokens';
+import { font, layout, radii, shadows, spacing } from '@/lib/ui/tokens';
 import { SettingRow, SettingSection, SettingSwitch } from '@/components/ui/settings';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { BackPlate } from '@/components/settings/BackPlate';
+import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
 import {
-  applyUpdates,
-  checkForUpdates,
   getInstalledSources,
   getRepoStates,
   installPreview,
   previewRepo,
+  refreshRepo,
   removeRepo,
   repoName,
   setRepoSources,
@@ -53,7 +69,6 @@ import {
   type RepoPreview,
   type RepoSourceState,
   type RepoState,
-  type UpdateReport,
 } from '@/lib/extensions/registry';
 
 type TabKey = 'installed' | 'sources';
@@ -81,23 +96,40 @@ function initialFor(label: string): string {
   return ch ? ch.toUpperCase() : '?';
 }
 
+/** Short, non-ticking relative time. The page re-renders on every action, which
+ *  is often enough — a date that updates itself would be a timer on a settings
+ *  page for no decision it changes. */
+function timeAgo(ts: number): string {
+  if (!ts) return 'never';
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 45) return 'just now';
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
 function SectionTitle({ children }: { children: string }) {
   const { color } = useTheme();
   return <Text style={[styles.sectionTitle, { color: color.text.muted }]}>{children.toUpperCase()}</Text>;
 }
 
-function CapabilityChips({
-  capabilities,
-}: {
-  capabilities: RepoSourceState['capabilities'];
-}) {
+function CapabilityChips({ capabilities }: { capabilities: RepoSourceState['capabilities'] }) {
   const { color } = useTheme();
   const on = CAPS.filter((c) => capabilities?.[c.key]);
   if (!on.length) return null;
   return (
     <View style={styles.chipRow}>
       {on.map((c) => (
-        <View key={c.key} style={[styles.chip, { backgroundColor: color.bg.elevated }]}>
+        <View
+          key={c.key}
+          style={[styles.chip, { backgroundColor: color.bg.elevated, borderColor: color.border.muted }]}
+        >
           <Text style={[styles.chipText, { color: color.text.secondary }]}>{c.label}</Text>
         </View>
       ))}
@@ -105,11 +137,66 @@ function CapabilityChips({
   );
 }
 
-function SourceAvatar({ id, label }: { id: string; label: string }) {
+/** A rounded, tinted source tile with the same top-left light wash the settings
+ *  index gives its category tiles. `size` is 34 in a row, 32 in a repo header. */
+function SourceAvatar({ id, label, size = 34 }: { id: string; label: string; size?: number }) {
   return (
-    <View style={[styles.avatar, { backgroundColor: tintFor(id) }]}>
-      <Text style={styles.avatarText}>{initialFor(label)}</Text>
+    <View
+      style={[
+        styles.avatar,
+        { width: size, height: size, borderRadius: size / 3.4, backgroundColor: tintFor(id) },
+      ]}
+    >
+      <LinearGradient
+        pointerEvents="none"
+        colors={['rgba(255,255,255,0.30)', 'rgba(255,255,255,0)']}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 0.75, y: 1 }}
+        style={StyleSheet.absoluteFill}
+      />
+      <Text style={[styles.avatarText, { fontSize: size * 0.44 }]}>{initialFor(label)}</Text>
     </View>
+  );
+}
+
+/** The 40pt refresh plate shared by the header. `busy` swaps the glyph for the
+ *  page's only animation; the plate does not grow, so the header never shifts. */
+function RefreshPlate({
+  busy,
+  disabled,
+  onPress,
+}: {
+  busy: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const { color } = useTheme();
+  return (
+    <RoundedPressable
+      onPress={onPress}
+      disabled={disabled || busy}
+      accessibilityRole="button"
+      accessibilityLabel="Refresh source catalogue"
+      accessibilityState={{ busy, disabled: disabled || busy }}
+      radius={20}
+      pressScale={0.06}
+      tint="rgba(255,255,255,0.16)"
+      hitSlop={8}
+      style={[
+        styles.refreshPlate,
+        {
+          backgroundColor: color.accent.muted,
+          borderColor: color.border.muted,
+          opacity: disabled ? 0.4 : 1,
+        },
+      ]}
+    >
+      {busy ? (
+        <ActivityIndicator size="small" color={color.text.primary} />
+      ) : (
+        <AppIcon name="refresh" size={18} color={color.text.primary} strokeWidth={2.25} />
+      )}
+    </RoundedPressable>
   );
 }
 
@@ -127,7 +214,7 @@ export default function ExtensionsSettings() {
   const [draft, setDraft] = useState('');
   const [preview, setPreview] = useState<RepoPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
-  const [updates, setUpdates] = useState<UpdateReport | null>(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [msgIsError, setMsgIsError] = useState(false);
@@ -163,6 +250,74 @@ export default function ExtensionsSettings() {
     }
   }
 
+  // --- Refresh -------------------------------------------------------------
+
+  /** Fetch every repository and COMMIT what came back. Repos are walked one at a
+   *  time on purpose: each step writes the cache, and two concurrent writers on
+   *  one file is a race for no gain at two or three repositories. */
+  async function onRefresh() {
+    if (busy) return;
+    if (!repoUrls.length) {
+      say('Add a repository first — there is nothing to fetch.', true);
+      return;
+    }
+    await run('refresh', async () => {
+      let added = 0;
+      let updated = 0;
+      const failed: string[] = [];
+      for (const url of repoUrls) {
+        try {
+          const result = await refreshRepo(url);
+          if (!result) {
+            failed.push(repoName(url));
+            continue;
+          }
+          added += result.added.length;
+          updated += result.updated.length;
+          setLastCheckedAt(Date.now());
+        } catch {
+          failed.push(repoName(url));
+        }
+      }
+      if (failed.length) {
+        say(
+          `Could not reach ${failed.join(', ')}.` +
+            (added || updated ? ` Saved ${plural(added + updated, 'change')}.` : ''),
+          true
+        );
+      } else if (added) {
+        say(
+          `${plural(added, 'new source')} added` +
+            (updated ? `, ${updated} updated` : '') +
+            ' — open Sources to turn it on.'
+        );
+      } else if (updated) {
+        say(`${plural(updated, 'source')} updated.`);
+      } else {
+        say('Catalogue is already up to date.');
+      }
+    });
+  }
+
+  async function onRefreshRepo(repo: RepoState) {
+    if (busy) return;
+    await run(`refresh:${repo.url}`, async () => {
+      const result = await refreshRepo(repo.url);
+      if (result) setLastCheckedAt(Date.now());
+      if (!result) {
+        say(`Could not reach ${repo.name} — no readable catalogue at that address.`, true);
+      } else if (result.skipped.length) {
+        say(skippedMessage(result.skipped, repo.name), true);
+      } else if (result.added.length) {
+        say(`${result.added.length} new source${result.added.length === 1 ? '' : 's'} in ${repo.name}.`);
+      } else if (result.updated.length) {
+        say(`${plural(result.updated.length, 'source')} updated in ${repo.name}.`);
+      } else {
+        say(`${repo.name} is up to date.`);
+      }
+    });
+  }
+
   // --- Add flow ------------------------------------------------------------
 
   async function onPreview() {
@@ -177,7 +332,7 @@ export default function ExtensionsSettings() {
       setPreview(p);
       setSelected(p.sources.map((s) => s.id));
       if (!p.sources.length) say('That repository has no readable sources yet.', true);
-      else if (p.skipped.length) say(`${p.skipped.length} manifest(s) could not be read.`, true);
+      else if (p.skipped.length) say(skippedMessage(p.skipped), true);
     });
   }
 
@@ -189,7 +344,7 @@ export default function ExtensionsSettings() {
       say(
         ids.length === 0
           ? `Added ${name} with no sources installed.`
-          : `Installed ${ids.length} source${ids.length === 1 ? '' : 's'} from ${name}.`
+          : `Installed ${plural(ids.length, 'source')} from ${name}.`
       );
       setPreview(null);
       setSelected([]);
@@ -227,41 +382,8 @@ export default function ExtensionsSettings() {
     applyInstalled(repo.url, repo, source.id, false);
   }
 
-  // --- Updates -------------------------------------------------------------
-
-  async function onCheck() {
-    await run('check', async () => {
-      const report = await checkForUpdates();
-      setUpdates(report);
-      if (report.errors.length) {
-        say(`Could not reach ${report.errors.map((e) => repoName(e.url)).join(', ')}.`, true);
-      } else if (!report.updates.length) {
-        say('Every source is up to date.');
-      } else {
-        say(`${report.updates.length} update${report.updates.length === 1 ? '' : 's'} available.`);
-      }
-    });
-  }
-
-  async function onApplyAll() {
-    await run('apply', async () => {
-      const { applied } = await applyUpdates();
-      setUpdates(null);
-      say(applied.length ? `Updated ${applied.length} source${applied.length === 1 ? '' : 's'}.` : 'Nothing to update.');
-    });
-  }
-
-  async function onApplyOne(id: string) {
-    await run(`apply:${id}`, async () => {
-      await applyUpdates([id]);
-      setUpdates((prev) =>
-        prev ? { ...prev, updates: prev.updates.filter((u) => u.id !== id) } : prev
-      );
-    });
-  }
-
   const busyAny = busy !== null;
-  const updatesCount = updates?.updates.length ?? 0;
+  const refreshing = busy === 'refresh';
   const totalAvailable = repos.reduce((n, r) => n + r.sources.length, 0);
 
   const tabs: { key: TabKey; label: string; count: number }[] = [
@@ -269,28 +391,54 @@ export default function ExtensionsSettings() {
     { key: 'sources', label: 'Sources', count: totalAvailable },
   ];
 
+  const refreshControl = (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={() => {
+        void onRefresh();
+      }}
+      enabled={!busyAny}
+      tintColor={color.text.secondary}
+      colors={[color.accent.base]}
+      progressBackgroundColor={color.bg.surface}
+    />
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: color.bg.primary }]}>
-      {/* Header — same shape as SettingsPage's, kept local because this page
-          owns its scroll areas (see the file header). */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.md }]}>
-        <Pressable
-          onPress={() => goBack()}
-          accessibilityRole="button"
-          accessibilityLabel="Back to settings"
-          hitSlop={10}
-          style={styles.backHit}
-        >
-          <AppIcon name="back" size={22} color={color.accent.base} />
-        </Pressable>
-        <Text style={[styles.title, { color: color.text.primary }]}>Extensions</Text>
-        <View style={styles.backSpacer} />
+      {/* One static wash behind the header and hero — depth without a blur (the
+          tint path of `expo-blur` is the low-end killer; see NavBar). */}
+      <LinearGradient
+        pointerEvents="none"
+        colors={[color.accent.muted, 'transparent']}
+        start={{ x: 0.1, y: 0 }}
+        end={{ x: 0.9, y: 1 }}
+        style={styles.glow}
+      />
+
+      <View style={[styles.header, { paddingTop: insets.top + spacing.lg }]}>
+        <BackPlate label="Back to settings" />
+        <View style={styles.headerText}>
+          <Text style={[styles.title, { color: color.text.primary }]}>Extensions</Text>
+          <Text style={[styles.subtitle, { color: color.text.muted }]} numberOfLines={1}>
+            {installed.length} running · {totalAvailable} in catalogue
+          </Text>
+        </View>
+        <RefreshPlate
+          busy={refreshing}
+          disabled={busyAny || repoUrls.length === 0}
+          onPress={() => {
+            void onRefresh();
+          }}
+        />
       </View>
 
       {/* The strip. Counts ride the segments so the page answers "how many do I
           run, how many exist" before a single tap. */}
       <View style={styles.tabWrap}>
-        <View style={[styles.tabs, { backgroundColor: color.bg.surface }]}>
+        <View
+          style={[styles.tabs, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
+        >
           {tabs.map((t) => {
             const active = t.key === tab;
             return (
@@ -306,10 +454,7 @@ export default function ExtensionsSettings() {
                 ]}
               >
                 <Text
-                  style={[
-                    styles.tabLabel,
-                    { color: active ? color.bg.primary : color.text.secondary },
-                  ]}
+                  style={[styles.tabLabel, { color: active ? color.bg.primary : color.text.secondary }]}
                 >
                   {t.label}
                 </Text>
@@ -322,10 +467,7 @@ export default function ExtensionsSettings() {
                   ]}
                 >
                   <Text
-                    style={[
-                      styles.tabBadgeText,
-                      { color: active ? color.bg.primary : color.text.muted },
-                    ]}
+                    style={[styles.tabBadgeText, { color: active ? color.bg.primary : color.text.muted }]}
                   >
                     {t.count}
                   </Text>
@@ -337,34 +479,66 @@ export default function ExtensionsSettings() {
       </View>
 
       {msg ? (
-        <Text
-          style={[styles.message, { color: msgIsError ? color.status.danger : color.text.muted }]}
+        <View
+          style={[
+            styles.notice,
+            {
+              backgroundColor: color.bg.surface,
+              borderColor: msgIsError ? color.status.danger : color.border.muted,
+            },
+          ]}
         >
-          {msg}
-        </Text>
+          <View
+            style={[
+              styles.noticeDot,
+              { backgroundColor: msgIsError ? color.status.danger : color.status.success },
+            ]}
+          />
+          <Text
+            style={[styles.noticeText, { color: msgIsError ? color.status.danger : color.text.secondary }]}
+          >
+            {msg}
+          </Text>
+        </View>
       ) : null}
 
       {tab === 'installed' ? (
-        <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}>
-          {/* Hero — the one number this tab is about, plus the action that keeps
-              it honest. */}
-          <View style={[styles.hero, { backgroundColor: color.bg.surface }]}>
+        <ScrollView
+          contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
+          refreshControl={refreshControl}
+        >
+          {/* Hero — what the tab is about, plus the action that keeps it honest. */}
+          <View style={[styles.hero, { borderColor: color.border.muted }]}>
+            <LinearGradient
+              colors={[color.bg.surfaceHover, color.bg.surface]}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 0.85, y: 1 }}
+              style={StyleSheet.absoluteFill}
+            />
             <View style={styles.heroRow}>
-              <View style={styles.heroText}>
+              <View style={styles.heroCopy}>
+                <Text style={[styles.kicker, { color: color.text.muted }]}>SOURCE LIBRARY</Text>
                 <Text style={[styles.heroCount, { color: color.text.primary }]}>
                   {installed.length}
+                  <Text style={[styles.heroUnit, { color: color.text.muted }]}> running</Text>
                 </Text>
-                <Text style={[styles.heroLabel, { color: color.text.muted }]}>
-                  {installed.length === 1 ? 'source installed' : 'sources installed'}
-                  {' · '}
-                  {repoUrls.length} {repoUrls.length === 1 ? 'repository' : 'repositories'}
+                <Text style={[styles.heroMeta, { color: color.text.secondary }]}>
+                  {plural(totalAvailable, 'source')} across {plural(repoUrls.length, 'repository', 'repositories')}
                 </Text>
               </View>
+              <View style={[styles.heroTile, { backgroundColor: color.accent.muted }]}>
+                <AppIcon name="database" size={26} color={color.text.primary} strokeWidth={1.75} />
+              </View>
+            </View>
+
+            <View style={[styles.heroFoot, { borderTopColor: color.border.muted }]}>
               <Pressable
-                onPress={onCheck}
+                onPress={() => {
+                  void onRefresh();
+                }}
                 disabled={busyAny || repoUrls.length === 0}
                 accessibilityRole="button"
-                accessibilityLabel="Check for source updates"
+                accessibilityLabel="Refresh catalogue"
                 style={({ pressed }) => [
                   styles.primaryBtn,
                   {
@@ -373,33 +547,26 @@ export default function ExtensionsSettings() {
                   },
                 ]}
               >
-                {busy === 'check' ? (
+                {refreshing ? (
                   <ActivityIndicator size="small" color={color.bg.primary} />
                 ) : (
-                  <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>Check</Text>
+                  <AppIcon name="refresh" size={14} color={color.bg.primary} strokeWidth={2.6} />
                 )}
+                <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>
+                  {refreshing ? 'Refreshing…' : 'Refresh catalogue'}
+                </Text>
               </Pressable>
+              <Text style={[styles.heroStamp, { color: color.text.muted }]}>
+                {lastCheckedAt ? `Checked ${timeAgo(lastCheckedAt)}` : 'Not checked yet'}
+              </Text>
             </View>
-            {updatesCount > 0 ? (
-              <Pressable
-                onPress={onApplyAll}
-                disabled={busyAny}
-                accessibilityRole="button"
-                style={({ pressed }) => [styles.updateBanner, { opacity: pressed ? 0.7 : 1 }]}
-              >
-                <View style={styles.updateDot} />
-                <Text style={[styles.updateBannerText, { color: color.text.primary }]}>
-                  {updatesCount} update{updatesCount === 1 ? '' : 's'} available
-                </Text>
-                <Text style={[styles.updateBannerAction, { color: color.text.secondary }]}>
-                  {busy === 'apply' ? 'Updating…' : 'Update all'}
-                </Text>
-              </Pressable>
-            ) : null}
           </View>
 
           {installed.length === 0 ? (
-            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface }]}>
+            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
+              <View style={[styles.emptyIcon, { backgroundColor: color.accent.muted }]}>
+                <AppIcon name="database" size={22} color={color.text.secondary} />
+              </View>
               <Text style={[styles.emptyTitle, { color: color.text.primary }]}>
                 No sources installed
               </Text>
@@ -410,7 +577,10 @@ export default function ExtensionsSettings() {
               <Pressable
                 onPress={() => setTab('sources')}
                 accessibilityRole="button"
-                style={({ pressed }) => [styles.outlineBtn, { opacity: pressed ? 0.6 : 1 }]}
+                style={({ pressed }) => [
+                  styles.outlineBtn,
+                  { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
+                ]}
               >
                 <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
                   Browse sources
@@ -418,27 +588,24 @@ export default function ExtensionsSettings() {
               </Pressable>
             </View>
           ) : (
-            <View style={[styles.card, { backgroundColor: color.bg.surface }]}>
+            <View style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
               {installed.map((s, i) => (
                 <View key={s.id} style={[styles.sourceRow, i > 0 && styles.rowBorder]}>
                   <SourceAvatar id={s.id} label={s.label} />
                   <View style={styles.sourceText}>
-                    <Text
-                      style={[styles.sourceLabel, { color: color.text.primary }]}
-                      numberOfLines={1}
-                    >
+                    <Text style={[styles.sourceLabel, { color: color.text.primary }]} numberOfLines={1}>
                       {s.label}
                     </Text>
-                    <Text
-                      style={[styles.sourceMeta, { color: color.text.muted }]}
-                      numberOfLines={1}
-                    >
+                    <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
                       v{s.version}
-                      {s.repoUrl ? ` · ${repoName(s.repoUrl)}` : ''}
+                      {s.repoUrl ? ` · ${repoName(s.repoUrl)}` : ' · built in'}
                     </Text>
                     <CapabilityChips capabilities={s.capabilities} />
                   </View>
-                  <SettingSwitch value onValueChange={() => uninstall(s)} />
+                  {/* A source with no repository is one of the two the app
+                      ships itself. It is always on, so there is nothing to
+                      toggle — a switch here would be a dead control. */}
+                  {s.repoUrl ? <SettingSwitch value onValueChange={() => uninstall(s)} /> : null}
                 </View>
               ))}
             </View>
@@ -453,75 +620,47 @@ export default function ExtensionsSettings() {
                 onChange: (v) => setSetting('extensions.autoUpdate', v),
               }}
             />
-            {updates && updates.updates.length > 0 ? (
-              <View style={styles.updateList}>
-                {updates.updates.map((u, i) => (
-                  <View
-                    key={`${u.repoUrl}:${u.id}`}
-                    style={[styles.updateRow, i > 0 && styles.rowBorder]}
-                  >
-                    <View style={styles.sourceText}>
-                      <Text
-                        style={[styles.sourceLabel, { color: color.text.primary }]}
-                        numberOfLines={1}
-                      >
-                        {u.label}
-                      </Text>
-                      <Text
-                        style={[styles.sourceMeta, { color: color.text.muted }]}
-                        numberOfLines={1}
-                      >
-                        {u.from ? `v${u.from} → v${u.to}` : `new · v${u.to}`} · {repoName(u.repoUrl)}
-                      </Text>
-                    </View>
-                    <Pressable
-                      onPress={() => onApplyOne(u.id)}
-                      disabled={busyAny}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Update ${u.label}`}
-                      style={({ pressed }) => [styles.outlineBtn, { opacity: pressed ? 0.6 : 1 }]}
-                    >
-                      <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
-                        Update
-                      </Text>
-                    </Pressable>
-                  </View>
-                ))}
-              </View>
-            ) : null}
           </SettingSection>
+
+          <Text style={[styles.footer, { color: color.text.muted }]}>
+            Source recipes are data — the engines that run them ship with the app.
+          </Text>
         </ScrollView>
       ) : (
-        <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}>
+        <ScrollView
+          contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
+          refreshControl={refreshControl}
+        >
           {/* Add — paste, see what is in it, choose. First, because adding is
               what this tab is for when it is empty. */}
           <SectionTitle>Add repository</SectionTitle>
-          <View style={[styles.card, styles.addCard, { backgroundColor: color.bg.surface }]}>
+          <View style={[styles.card, styles.addCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
             <Text style={[styles.addHint, { color: color.text.muted }]}>
               A GitHub link (or a raw base URL) whose <Text style={styles.mono}>index.json</Text>{' '}
               lists its sources. GitHub links are converted automatically.
             </Text>
             <View style={styles.inputRow}>
-              <TextInput
-                value={draft}
-                onChangeText={setDraft}
-                placeholder="https://github.com/you/your-extensions"
-                placeholderTextColor={color.text.muted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                autoComplete="off"
-                editable={busy !== 'preview' && busy !== 'install'}
-                onSubmitEditing={onPreview}
-                returnKeyType="search"
+              <View
                 style={[
-                  styles.input,
-                  {
-                    color: color.text.primary,
-                    backgroundColor: color.bg.elevated,
-                    borderColor: color.border.muted,
-                  },
+                  styles.inputWrap,
+                  { backgroundColor: color.bg.elevated, borderColor: color.border.muted },
                 ]}
-              />
+              >
+                <AppIcon name="globe" size={15} color={color.text.muted} />
+                <TextInput
+                  value={draft}
+                  onChangeText={setDraft}
+                  placeholder="https://github.com/you/your-extensions"
+                  placeholderTextColor={color.text.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoComplete="off"
+                  editable={busy !== 'preview' && busy !== 'install'}
+                  onSubmitEditing={onPreview}
+                  returnKeyType="search"
+                  style={[styles.input, { color: color.text.primary }]}
+                />
+              </View>
               <Pressable
                 onPress={onPreview}
                 disabled={busyAny || !draft.trim()}
@@ -543,12 +682,9 @@ export default function ExtensionsSettings() {
             </View>
 
             {preview ? (
-              <View style={[styles.previewCard, { backgroundColor: color.bg.elevated }]}>
+              <View style={[styles.previewCard, { backgroundColor: color.bg.elevated, borderColor: color.border.muted }]}>
                 <View style={styles.previewHeader}>
-                  <Text
-                    style={[styles.previewName, { color: color.text.primary }]}
-                    numberOfLines={1}
-                  >
+                  <Text style={[styles.previewName, { color: color.text.primary }]} numberOfLines={1}>
                     {repoName(preview.base)}
                   </Text>
                   <View style={[styles.versionTag, { backgroundColor: color.accent.muted }]}>
@@ -563,8 +699,7 @@ export default function ExtensionsSettings() {
                   </Text>
                 ) : null}
                 <Text style={[styles.previewCount, { color: color.text.muted }]}>
-                  {preview.sources.length} source{preview.sources.length === 1 ? '' : 's'} — tap to
-                  choose
+                  {plural(preview.sources.length, 'source')} — tap to choose
                 </Text>
 
                 {preview.sources.map((s) => {
@@ -588,17 +723,12 @@ export default function ExtensionsSettings() {
                       >
                         {on ? <AppIcon name="check" size={13} color={color.bg.primary} /> : null}
                       </View>
+                      <SourceAvatar id={s.id} label={s.label} size={30} />
                       <View style={styles.sourceText}>
-                        <Text
-                          style={[styles.sourceLabel, { color: color.text.primary }]}
-                          numberOfLines={1}
-                        >
+                        <Text style={[styles.sourceLabel, { color: color.text.primary }]} numberOfLines={1}>
                           {s.label}
                         </Text>
-                        <Text
-                          style={[styles.sourceMeta, { color: color.text.muted }]}
-                          numberOfLines={1}
-                        >
+                        <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
                           v{s.version}
                         </Text>
                         <CapabilityChips capabilities={s.capabilities} />
@@ -633,7 +763,7 @@ export default function ExtensionsSettings() {
                     accessibilityRole="button"
                     style={({ pressed }) => [
                       styles.outlineBtn,
-                      { opacity: busyAny || preview.sources.length === 0 ? 0.4 : pressed ? 0.6 : 1 },
+                      { borderColor: color.border.strong, opacity: busyAny || preview.sources.length === 0 ? 0.4 : pressed ? 0.6 : 1 },
                     ]}
                   >
                     <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
@@ -658,61 +788,70 @@ export default function ExtensionsSettings() {
           {/* Repositories — each one is a catalogue, not an install switch. */}
           <SectionTitle>Repositories</SectionTitle>
           {repos.length === 0 ? (
-            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface }]}>
+            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
+              <View style={[styles.emptyIcon, { backgroundColor: color.accent.muted }]}>
+                <AppIcon name="globe" size={22} color={color.text.secondary} />
+              </View>
+              <Text style={[styles.emptyTitle, { color: color.text.primary }]}>No repositories yet</Text>
               <Text style={[styles.emptyHint, { color: color.text.muted }]}>
-                No repositories yet. Paste a GitHub link above to see what it offers.
+                Paste a GitHub link above to see what it offers. Nothing is installed until you
+                choose it.
               </Text>
             </View>
           ) : (
             repos.map((repo) => {
               const installedHere = repo.sources.filter((s) => s.installed).length;
+              const repoBusy = busy === `refresh:${repo.url}`;
               return (
                 <View
                   key={repo.url}
-                  style={[styles.card, styles.repoCard, { backgroundColor: color.bg.surface }]}
+                  style={[styles.card, styles.repoCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
                 >
                   <View style={styles.repoHeader}>
                     <View style={[styles.repoIcon, { backgroundColor: color.accent.muted }]}>
                       <AppIcon name="database" size={16} color={color.text.primary} />
                     </View>
                     <View style={styles.repoHeaderText}>
-                      <Text
-                        style={[styles.repoName, { color: color.text.primary }]}
-                        numberOfLines={1}
-                      >
+                      <Text style={[styles.repoName, { color: color.text.primary }]} numberOfLines={1}>
                         {repo.name}
                       </Text>
-                      <Text
-                        style={[styles.repoMeta, { color: color.text.muted }]}
-                        numberOfLines={1}
-                      >
-                        {repo.sources.length} source{repo.sources.length === 1 ? '' : 's'} available
+                      <Text style={[styles.repoMeta, { color: color.text.muted }]} numberOfLines={1}>
+                        v{repo.version} · {timeAgo(repo.fetchedAt)} · {plural(repo.sources.length, 'source')}
                         {' · '}
-                        {installedHere} installed
+                        {installedHere} on
                       </Text>
                     </View>
-                    <Pressable
+                    <RoundedPressable
                       onPress={() => {
-                        void run(`remove:${repo.url}`, async () => {
-                          await removeRepo(repo.url);
-                          say(`${repo.name} removed.`);
-                        });
+                        void onRefreshRepo(repo);
                       }}
                       disabled={busyAny}
                       accessibilityRole="button"
-                      accessibilityLabel={`Remove ${repo.name}`}
+                      accessibilityLabel={`Refresh ${repo.name}`}
+                      radius={16}
+                      pressScale={0.06}
+                      tint="rgba(255,255,255,0.16)"
                       hitSlop={8}
-                      style={({ pressed }) => [styles.textBtn, { opacity: pressed ? 0.5 : 1 }]}
+                      style={[
+                        styles.iconBtn,
+                        {
+                          backgroundColor: color.accent.muted,
+                          borderColor: color.border.muted,
+                          opacity: busyAny && !repoBusy ? 0.4 : 1,
+                        },
+                      ]}
                     >
-                      <Text style={[styles.textBtnText, { color: color.status.danger }]}>
-                        Remove
-                      </Text>
-                    </Pressable>
+                      {repoBusy ? (
+                        <ActivityIndicator size="small" color={color.text.primary} />
+                      ) : (
+                        <AppIcon name="refresh" size={15} color={color.text.primary} strokeWidth={2.25} />
+                      )}
+                    </RoundedPressable>
                   </View>
 
                   {repo.sources.length === 0 ? (
                     <Text style={[styles.repoEmpty, { color: color.text.muted }]}>
-                      Cached copy is empty — check for updates to fill it.
+                      Cached copy is empty — refresh it to fill it.
                     </Text>
                   ) : (
                     <>
@@ -722,7 +861,7 @@ export default function ExtensionsSettings() {
                           accessibilityRole="button"
                           style={({ pressed }) => [
                             styles.outlineBtn,
-                            { opacity: pressed ? 0.6 : 1 },
+                            { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
                           ]}
                         >
                           <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
@@ -734,13 +873,32 @@ export default function ExtensionsSettings() {
                           accessibilityRole="button"
                           style={({ pressed }) => [
                             styles.outlineBtn,
-                            { opacity: pressed ? 0.6 : 1 },
+                            { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
                           ]}
                         >
                           <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
                             Install none
                           </Text>
                         </Pressable>
+                        <View style={styles.repoToolbarEnd}>
+                          <Pressable
+                            onPress={() => {
+                              void run(`remove:${repo.url}`, async () => {
+                                await removeRepo(repo.url);
+                                say(`${repo.name} removed.`);
+                              });
+                            }}
+                            disabled={busyAny}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove ${repo.name}`}
+                            hitSlop={8}
+                            style={({ pressed }) => [styles.textBtn, { opacity: pressed ? 0.5 : 1 }]}
+                          >
+                            <Text style={[styles.textBtnText, { color: color.status.danger }]}>
+                              Remove
+                            </Text>
+                          </Pressable>
+                        </View>
                       </View>
                       {repo.sources.map((s, i) => (
                         <SourceRow
@@ -756,10 +914,39 @@ export default function ExtensionsSettings() {
               );
             })
           )}
+
+          <Text style={[styles.footer, { color: color.text.muted }]}>
+            Pull down to refresh, or tap the icon on a repository.
+          </Text>
         </ScrollView>
       )}
     </View>
   );
+}
+
+/**
+ * What to say about manifests a refresh could not take.
+ *
+ * "Needs a newer app" is its own sentence, because it is not an error the user
+ * can fix here: the manifest is fine and a new build of Miori can run it. Saying
+ * "could not be read" for that case sends them to the repository owner for
+ * nothing.
+ */
+function skippedMessage(
+  skipped: { file: string; reason: string }[],
+  repoNameText?: string
+): string {
+  const where = repoNameText ? ` in ${repoNameText}` : '';
+  const newer = skipped.filter((s) => s.reason.startsWith('needs a newer app')).length;
+  const broken = skipped.length - newer;
+  const parts: string[] = [];
+  if (newer) {
+    parts.push(
+      `${plural(newer, 'source')} ${newer === 1 ? 'needs' : 'need'} a newer app build`
+    );
+  }
+  if (broken) parts.push(`${plural(broken, 'manifest')}${where} could not be read`);
+  return `${parts.join(' · ')}. Update the app to get the new ${newer === 1 ? 'source' : 'sources'}.`;
 }
 
 function SourceRow({
@@ -772,6 +959,7 @@ function SourceRow({
   onToggle: (next: boolean) => void;
 }) {
   const { color } = useTheme();
+  const needsApp = source.missing.length > 0;
   return (
     <View style={[styles.sourceRow, !first && styles.rowBorder]}>
       <SourceAvatar id={source.id} label={source.label} />
@@ -781,33 +969,55 @@ function SourceRow({
         </Text>
         <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
           v{source.version}
-          {source.shadowedBy ? ` · also in ${source.shadowedBy}` : ''}
+          {needsApp
+            ? ' · needs a newer app'
+            : source.shadowedBy
+              ? ` · also in ${source.shadowedBy}`
+              : ''}
         </Text>
         <CapabilityChips capabilities={source.capabilities} />
       </View>
-      <SettingSwitch value={source.installed} onValueChange={onToggle} />
+      {needsApp ? (
+        <Text style={[styles.sourceMeta, { color: color.text.muted }]}>Update app</Text>
+      ) : (
+        <SettingSwitch value={source.installed} onValueChange={onToggle} />
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  // Tall enough to sit under the header and the hero, and out of the scroll
+  // view's way — it is a wash on the page, not part of the list.
+  glow: { position: 'absolute', top: 0, left: 0, right: 0, height: 320 },
+
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: spacing.sm,
+    gap: spacing.sm,
+    paddingHorizontal: layout.gutter,
     paddingBottom: spacing.sm,
   },
-  backHit: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  backSpacer: { width: 44 },
-  title: { flex: 1, fontSize: 17, fontFamily: font.semibold, textAlign: 'center' },
+  headerText: { flex: 1, minWidth: 0 },
+  title: { fontSize: 32, fontFamily: font.bold, letterSpacing: -0.8 },
+  subtitle: { fontSize: 12, fontFamily: font.regular, marginTop: 1 },
+  refreshPlate: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+  },
 
-  tabWrap: { paddingHorizontal: spacing.lg, paddingBottom: spacing.sm },
+  tabWrap: { paddingHorizontal: layout.gutter, paddingBottom: spacing.sm },
   tabs: {
     flexDirection: 'row',
     gap: 4,
     padding: 4,
     borderRadius: radii.full,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   tab: {
     flex: 1,
@@ -828,32 +1038,65 @@ const styles = StyleSheet.create({
   },
   tabBadgeText: { fontSize: 10.5, fontFamily: font.bold },
 
-  message: {
-    marginHorizontal: spacing.lg,
+  notice: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    marginHorizontal: layout.gutter,
     marginBottom: spacing.sm,
-    fontSize: 12.5,
-    fontFamily: font.medium,
-    lineHeight: 18,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: StyleSheet.hairlineWidth,
   },
+  noticeDot: { width: 6, height: 6, borderRadius: 3, marginTop: 6 },
+  noticeText: { flex: 1, fontSize: 12.5, fontFamily: font.medium, lineHeight: 18 },
 
   hero: {
-    marginHorizontal: spacing.lg,
-    borderRadius: radii.lg,
-    padding: spacing.lg,
-    marginBottom: spacing.sm,
+    marginHorizontal: layout.gutter,
+    marginTop: spacing.sm,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    ...shadows.sm,
   },
-  heroRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
-  heroText: { flex: 1, minWidth: 0 },
-  heroCount: { fontSize: 34, fontFamily: font.bold, lineHeight: 38 },
-  heroLabel: { fontSize: 12, fontFamily: font.medium, marginTop: 2 },
+  heroRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    padding: spacing.lg,
+  },
+  heroCopy: { flex: 1, minWidth: 0 },
+  kicker: { fontSize: 10, fontFamily: font.bold, letterSpacing: 1.4 },
+  heroCount: { fontSize: 40, fontFamily: font.bold, letterSpacing: -1.2, lineHeight: 44, marginTop: 2 },
+  heroUnit: { fontSize: 15, fontFamily: font.medium, letterSpacing: -0.2 },
+  heroMeta: { fontSize: 12.5, fontFamily: font.regular, marginTop: 2 },
+  heroTile: {
+    width: 52,
+    height: 52,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  heroFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+  },
+  heroStamp: { flex: 1, textAlign: 'right', fontSize: 11, fontFamily: font.medium },
 
   primaryBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,
     minWidth: 84,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   primaryBtnText: { fontSize: 13, fontFamily: font.semibold },
 
@@ -862,7 +1105,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: radii.full,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(128,128,128,0.4)',
     alignItems: 'center',
     justifyContent: 'center',
     alignSelf: 'flex-start',
@@ -872,29 +1114,29 @@ const styles = StyleSheet.create({
   textBtn: { paddingHorizontal: spacing.sm, paddingVertical: 6 },
   textBtnText: { fontSize: 12, fontFamily: font.semibold },
 
-  updateBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginTop: spacing.md,
-    paddingTop: spacing.md,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(128,128,128,0.25)',
-  },
-  updateDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#f59e0b' },
-  updateBannerText: { flex: 1, fontSize: 13, fontFamily: font.medium },
-  updateBannerAction: { fontSize: 13, fontFamily: font.semibold },
-
   sectionTitle: {
     fontSize: 11,
     fontFamily: font.bold,
-    letterSpacing: 1.2,
-    marginHorizontal: spacing.lg + 4,
-    marginTop: spacing.xl,
+    letterSpacing: 1.4,
+    marginHorizontal: layout.gutter + 4,
+    marginTop: spacing.xxl,
     marginBottom: spacing.sm,
   },
-  card: { marginHorizontal: spacing.lg, borderRadius: radii.lg, overflow: 'hidden' },
+  card: {
+    marginHorizontal: layout.gutter,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
   emptyCard: { padding: spacing.lg, gap: spacing.xs, alignItems: 'flex-start' },
+  emptyIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: spacing.xs,
+  },
   emptyTitle: { fontSize: 15, fontFamily: font.semibold },
   emptyHint: { fontSize: 13, fontFamily: font.regular, lineHeight: 19 },
 
@@ -907,9 +1149,9 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
   },
   repoIcon: {
-    width: 30,
-    height: 30,
-    borderRadius: 9,
+    width: 34,
+    height: 34,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -922,12 +1164,22 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingBottom: spacing.md,
   },
+  iconBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+  },
   repoToolbar: {
     flexDirection: 'row',
+    alignItems: 'center',
     gap: spacing.sm,
     paddingHorizontal: spacing.md,
     paddingBottom: spacing.sm,
   },
+  repoToolbarEnd: { flex: 1, alignItems: 'flex-end' },
 
   sourceRow: {
     flexDirection: 'row',
@@ -941,37 +1193,47 @@ const styles = StyleSheet.create({
     borderTopColor: 'rgba(128,128,128,0.18)',
   },
   avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
-  avatarText: { color: '#ffffff', fontSize: 15, fontFamily: font.bold },
+  avatarText: { color: '#ffffff', fontFamily: font.bold },
   sourceText: { flex: 1, minWidth: 0 },
   sourceLabel: { fontSize: 14, fontFamily: font.medium },
   sourceMeta: { fontSize: 11, fontFamily: font.regular, marginTop: 1 },
 
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 },
-  chip: { paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4 },
+  chip: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   chipText: { fontSize: 8, fontFamily: font.bold, letterSpacing: 0.5 },
 
   addCard: { padding: spacing.md, gap: spacing.md },
   addHint: { fontSize: 12, fontFamily: font.regular, lineHeight: 18 },
   mono: { fontFamily: font.mono, fontSize: 11 },
   inputRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  inputWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.md,
+  },
   input: {
     flex: 1,
     fontFamily: font.regular,
     fontSize: 13,
-    borderRadius: radii.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
   },
 
   previewCard: {
-    borderRadius: radii.md,
+    borderRadius: radii.lg,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: spacing.md,
     gap: spacing.xs,
   },
@@ -1009,15 +1271,13 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
 
-  updateList: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(128,128,128,0.18)',
-  },
-  updateRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.sm,
+  footer: {
+    marginTop: spacing.xxxl,
+    marginHorizontal: layout.gutter,
+    textAlign: 'center',
+    fontSize: 11,
+    fontFamily: font.medium,
+    lineHeight: 16,
+    letterSpacing: 0.2,
   },
 });

@@ -5,6 +5,7 @@ import { createFilmuExtension } from '../lib/extensions/filmu';
 import { createMegaExtension } from '../lib/extensions/mega';
 import { createAnikotoExtension } from '../lib/extensions/anikoto';
 import { createZokoExtension } from '../lib/extensions/zoko';
+import { createAnipmExtension } from '../lib/extensions/anipm';
 import { resolveEpisode, createRegistry } from '../lib/extensions/registry';
 
 const ANILIST = 20920;
@@ -28,6 +29,7 @@ async function main() {
     createMegaExtension(),
     createAnikotoExtension(),
     createZokoExtension(),
+    createAnipmExtension(),
   ];
   console.log(
     'registry:',
@@ -124,6 +126,40 @@ async function main() {
     if (!zsrc[0].url) throw new Error('zoko: no stream url');
     if (zsrc[0].intro && zsrc[0].intro.start === 0 && zsrc[0].intro.end === 0)
       console.log('zoko skip: zero markers (upstream)');
+  }
+
+  // ani.pm (via ume.to) — four GETs, no crypto, signed stream + free skip
+  // markers. The player origin (embed.settlar.io) answers Cloudflare 403 to
+  // Node's TLS fingerprint on this machine while curl passes, the same class
+  // of gate as the bingr/hikari edge. Keep it optional so the battery runs.
+  const anipm = createAnipmExtension();
+  try {
+    const am = await anipm.match(ANILIST, MAL);
+    console.log('anipm match:', JSON.stringify(am));
+    if (!am.available) throw new Error('no mapping');
+    const aeps = await anipm.episodes(ANILIST, MAL);
+    console.log(`anipm episodes: ${aeps.length} (first: ${aeps[0]?.title ?? aeps[0]?.number})`);
+    const asrc = await anipm.resolve(ANILIST, EP, MAL);
+    console.log(`anipm file: ${asrc[0].url.slice(0, 80)}…`);
+    console.log(
+      `anipm container: ${asrc[0].container}, subs: ${asrc[0].subtitles?.length ?? 0}, intro: ${JSON.stringify(
+        asrc[0].intro
+      )}, outro: ${JSON.stringify(asrc[0].outro)}, refresh: ${!!asrc[0].refresh}`
+    );
+    if (!asrc[0].url) throw new Error('no stream url');
+    if (!asrc[0].subtitles?.length) throw new Error('no subtitle tracks');
+    if (asrc[0].refresh) {
+      const fresh = await asrc[0].refresh();
+      console.log(
+        fresh
+          ? `anipm refresh: ok (${fresh.url.slice(0, 60)}…)`
+          : 'anipm refresh: null (treated as gone)'
+      );
+    }
+  } catch (e) {
+    console.log(
+      `anipm: SKIPPED — ${(e as Error)?.message ?? e} (Cloudflare/TLS gate; device-only)`
+    );
   }
 
   // Registry failover

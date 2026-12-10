@@ -10,6 +10,11 @@ export interface ManifestV1 {
   label: string;
   version: string;
   capabilities?: Record<string, boolean>;
+  /** Tool names this manifest needs. Checked at load time against this build
+   *  — see `loader/tools.ts`. Optional: indirect `transform` names are found
+   *  automatically, so a manifest only needs it for tools the engine cannot
+   *  see. */
+  requiresTools?: string[];
   match?: unknown;
   episodes?: unknown;
   resolve?: unknown;
@@ -35,6 +40,57 @@ export function validateManifest(raw: unknown): ValidationResult {
   }
   if (cv > MAX_CONTRACT) {
     return { ok: false, reason: `contractVersion ${cv} > supported ${MAX_CONTRACT}` };
+  }
+  // Optional, but a non-list is a broken manifest, not a list to guess at.
+  if (o.requiresTools !== undefined) {
+    if (!Array.isArray(o.requiresTools)) return { ok: false, reason: 'bad requiresTools' };
+    if (!o.requiresTools.every((t) => typeof t === 'string' && t.trim())) {
+      return { ok: false, reason: 'bad requiresTools' };
+    }
+  }
+  // `steps` and `html` are additive (contractVersion stays 1: an old build that
+  // ignores them fails the same way a missing URL does). A step with no URL is a
+  // broken manifest, so it is rejected here instead of throwing mid-chain.
+  for (const key of ['episodes', 'resolve'] as const) {
+    const block = o[key];
+    if (block === undefined) continue;
+    if (!block || typeof block !== 'object') return { ok: false, reason: `bad ${key}` };
+    const steps = (block as Record<string, unknown>).steps;
+    if (steps !== undefined) {
+      if (!Array.isArray(steps)) return { ok: false, reason: `bad ${key}.steps` };
+      for (const s of steps) {
+        if (!s || typeof s !== 'object') return { ok: false, reason: `bad ${key}.steps` };
+        const url = (s as Record<string, unknown>).url;
+        if (typeof url !== 'string' || !url.trim()) return { ok: false, reason: `bad ${key}.steps url` };
+        const step = s as Record<string, unknown>;
+        if (step.unescape !== undefined && typeof step.unescape !== 'boolean') {
+          return { ok: false, reason: `bad ${key}.steps unescape` };
+        }
+        // `closest` picks a row, so it needs the row pattern to pick from.
+        if (step.closest !== undefined) {
+          if (typeof step.regex !== 'string' || !step.regex.trim()) {
+            return { ok: false, reason: `bad ${key}.steps closest` };
+          }
+          const c = step.closest as Record<string, unknown>;
+          if (!c || typeof c !== 'object') return { ok: false, reason: `bad ${key}.steps closest` };
+          if (typeof c.name !== 'string' || !c.name.trim()) return { ok: false, reason: `bad ${key}.steps closest` };
+          if (typeof c.value !== 'string' || !c.value.trim()) return { ok: false, reason: `bad ${key}.steps closest` };
+        }
+      }
+    }
+  }
+  // `embed` names a tool that expands an embed page into a real source. A
+  // manifest that names it is useless without the tool, so a bad value is
+  // rejected here instead of failing once per episode.
+  const embed = (o.resolve as Record<string, unknown> | undefined)?.embed;
+  if (embed !== undefined && (typeof embed !== 'string' || !embed.trim())) {
+    return { ok: false, reason: 'bad resolve.embed' };
+  }
+  const html = (o.episodes as Record<string, unknown> | undefined)?.html;
+  if (html !== undefined) {
+    if (!html || typeof html !== 'object') return { ok: false, reason: 'bad episodes.html' };
+    const item = (html as Record<string, unknown>).item;
+    if (typeof item !== 'string' || !item.trim()) return { ok: false, reason: 'bad episodes.html.item' };
   }
   return { ok: true, manifest: o as unknown as ManifestV1 };
 }

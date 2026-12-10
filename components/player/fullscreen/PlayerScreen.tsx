@@ -100,7 +100,15 @@ import {
 import { SubtitleStage } from './SubtitleStage';
 import { publishCue } from '@/lib/player/cueStore';
 import { applyTuning, tuningFor } from '@/lib/player/tuning';
-import { describeFailure, type FailureReport } from '@/lib/player/failure';
+import {
+  allWalkFailuresWereNetwork,
+  BLOCKED_NETWORK_MESSAGE,
+  describeFailure,
+  emptyWalkTally,
+  NO_ANSWER_MESSAGE,
+  type FailureReport,
+  type WalkFailureTally,
+} from '@/lib/player/failure';
 import { commitTolerance, toleranceFor } from '@/lib/player/scrub';
 import {
   healthProfile,
@@ -927,6 +935,17 @@ export default function LandscapePlayer() {
    * player resolved and re-walked every source forever.
    */
   const budgetRef = useRef<FailBudget>(freshBudget());
+  /**
+   * THE WALK'S EVIDENCE, for the sentence the give-up card shows.
+   *
+   * One walk can end in "no source could play this episode" for very different
+   * reasons. When every source was refused or never answered, the network is
+   * the suspect and a VPN is the lever; a single expired link, codec failure or
+   * unknown message proves the network reached the host, and then the generic
+   * sentence is the honest one. Cleared by every `load()`, because a new walk
+   * starts with nothing tried.
+   */
+  const walkFailuresRef = useRef<WalkFailureTally>(emptyWalkTally());
   /** The stall recovery ladder's running state. See `lib/player/recovery.ts`. */
   const recoveryRef = useRef<RecoveryState>(initialRecovery());
   /** `bufferedPosition` at the previous health sample, to tell slow from dead. */
@@ -2377,6 +2396,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // A LIST REFRESH DOES NOT RAISE THE STAGE: there is a picture to keep.
     setResolving(!listOnly && cached == null);
     budgetRef.current = budgetOnLoad(budgetRef.current, keepBudget);
+    // A new walk, so the evidence for its give-up sentence starts empty.
+    walkFailuresRef.current = emptyWalkTally();
     rateLimitRetryUsedRef.current = false;
     if (rateLimitRetryTimerRef.current) {
       clearTimeout(rateLimitRetryTimerRef.current);
@@ -2625,7 +2646,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // Held whether it resolves or rejects: a rejection is an answer, and it
         // must not keep the next attempt waiting for a promise that is over.
         resolveChainRef.current = resolvePromise.catch(() => undefined);
-        const verdict = await resolveInTwoWindows(resolvePromise, 'No source answered in time');
+        // The deadline sentence offers the one lever a blocking network leaves.
+        const verdict = await resolveInTwoWindows(resolvePromise, NO_ANSWER_MESSAGE);
         if (verdict.kind === 'failed') throw verdict.error;
         const resolved = verdict.value;
         if (liveReg.length) {
@@ -2874,6 +2896,21 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       rateLimitRetryTimerRef.current = null;
     }
 
+    // ONE FAILED SOURCE, AS EVIDENCE. `blocked` is a refusal (403, geo-block) and
+    // `offline` is a request that never completed — both are what a network
+    // that blocks these hosts produces. A rate limit, an expired link, a codec
+    // error or a failure with no message at all is NOT counted as network, so a
+    // mixed walk never claims a block it cannot prove.
+    {
+      const trips = reason ? tripKindForPlaybackFailure(reason) : null;
+      const dead = reason ? describeFailure(reason).kind === 'offline' : false;
+      const tally = walkFailuresRef.current;
+      walkFailuresRef.current = {
+        total: tally.total + 1,
+        network: tally.network + (dead || trips === 'blocked' ? 1 : 0),
+      };
+    }
+
     // START THE WALL CLOCK on the first failure of a stretch. Both budgets read
     // it; both are reset by a rendered frame, Retry, Change source and load().
     budgetRef.current = noteFailure(budgetRef.current, Date.now());
@@ -2902,7 +2939,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // The decision lives in `lib/player/failover.ts` (`wrapVerdict`) — one
       // full walk per round, plus the wall-clock cap; `check-failover-budget.ts`
       // drives the real function.
-      const verdict = wrapVerdict(budgetRef.current.rounds, budgetRef.current.sinceMs, Date.now());
+      // A FRESH RESOLVE CANNOT HELP A BLOCKED NETWORK. When every source in the
+      // walk was refused or never answered, the extension requests that a wrap
+      // would make hit the same wall — that is the viewer's report "long fetch,
+      // long loading, then fetching again". One walk is the evidence; the card
+      // says what is wrong and keeps its Try again for when the network changes.
+      const verdict = allWalkFailuresWereNetwork(walkFailuresRef.current)
+        ? 'giveup'
+        : wrapVerdict(budgetRef.current.rounds, budgetRef.current.sinceMs, Date.now());
       if (verdict === 'giveup') {
         clearFrameWatchdog();
         // No re-open follows a give-up, so the flag must not survive into the
@@ -2917,10 +2961,15 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // this episode" is wrong for a connection that played it fine until it
         // ran out of headroom: the sources were not the problem, and the lever
         // that helps (quality) is one the generic sentence never mentions.
+        // ...AND THE SAME SENTENCE THE RESOLVE USES when the walk itself is the
+        // evidence: every source refused or never answered. This is the case
+        // that reads as "the app is broken" on a network that blocks the hosts.
         setError(
           recoveryRef.current.actions > 0
             ? RECOVERY_EXHAUSTED_MESSAGE
-            : 'No source could play this episode. Try again, or pick a different episode.'
+            : allWalkFailuresWereNetwork(walkFailuresRef.current)
+              ? BLOCKED_NETWORK_MESSAGE
+              : 'No source could play this episode. Try again, or pick a different episode.'
         );
         return;
       }
@@ -5382,51 +5431,64 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }, PIP_HANDOFF_GRACE_MS);
   }, [player, showCueAt]);
 
+  /**
+   * ⚠️ NO STATE UPDATER DOES WORK IN THIS FILE.
+   *
+   * React may run a `setState(fn)` updater DURING THE RENDER PHASE. A side
+   * effect inside it — a store write, another setter — then updates a different
+   * component mid-render, which React reports as "Cannot update a component
+   * (`TopBar`) while rendering a different component (`LandscapePlayer`)":
+   * `pokeControls` writes the chrome store, and `TopBar` subscribes to it.
+   *
+   * So the current value is read from state and the next one is computed in a
+   * plain handler. The callback is re-made when that state changes; the cost is
+   * one new function identity per toggle, against a warning on every lock tap.
+   */
   const onToggleLock = useCallback(() => {
-    setLocked((l) => {
-      if (l) {
-        // Unlocking brings the chrome back. Leaving it hidden means the user
-        // taps "unlock" and then has to tap again to find the controls they
-        // just asked to get back.
-        pokeControls();
-      } else {
-        showControlsRef.current = false;
-        setChromeVisible(false);
-        setMenu(null);
-        // A LOCKED FRAME DOES NOT ADVANCE. The lock exists so a phone in a bag
-        // cannot pocket-seek; leaving a live "Up next" countdown on that frame
-        // lets a pocket do the one thing the lock is for — change the episode
-        // with no viewer present. The queue is a decision made now, and locking
-        // withdraws it; unlocking does not resurrect it.
-        setUpNext(null);
-      }
-      return !l;
-    });
-  }, [pokeControls]);
+    const next = !locked;
+    if (locked) {
+      // Unlocking brings the chrome back. Leaving it hidden means the user
+      // taps "unlock" and then has to tap again to find the controls they
+      // just asked to get back.
+      pokeControls();
+    } else {
+      showControlsRef.current = false;
+      setChromeVisible(false);
+      setMenu(null);
+      // A LOCKED FRAME DOES NOT ADVANCE. The lock exists so a phone in a bag
+      // cannot pocket-seek; leaving a live "Up next" countdown on that frame
+      // lets a pocket do the one thing the lock is for — change the episode
+      // with no viewer present. The queue is a decision made now, and locking
+      // withdraws it; unlocking does not resurrect it.
+      setUpNext(null);
+    }
+    setLocked(next);
+  }, [locked, pokeControls]);
 
   const onMute = useCallback(() => {
-    setMuted((wasMuted) => {
-      // UNMUTING AT 0% WOULD BE SILENT. The volume swipe below can leave the
-      // player at zero, and a mute button that appears to do nothing is a bug
-      // report. Coming out of mute at silence restores the last audible level
-      // (never below 20%), and says so through the same HUD the swipe uses.
-      // `volumeRef` / `lastAudibleRef` are declared below; a closure may read
-      // them, and by the time a tap can arrive they exist.
-      if (wasMuted && readVolume() === 0) {
-        const restored = Math.max(0.2, lastAudibleRef.current);
-        // The same write the swipe makes, so the readout, the phone and the
-        // stream cannot disagree about the level the mute cycle restored.
-        setVolume(restored);
-        commitVolume();
-        if (usingDeviceVolume()) player.volume = 1;
-        showSideHud('volume', restored, sideForKind(swipeSides, 'volume'));
-        scheduleSideHudHide();
-      }
-      player.muted = !wasMuted;
-      return !wasMuted;
-    });
+    // Same rule as `onToggleLock`: the updater used to hold the restore path,
+    // and a store write in there can land during render.
+    const next = !muted;
+    // UNMUTING AT 0% WOULD BE SILENT. The volume swipe below can leave the
+    // player at zero, and a mute button that appears to do nothing is a bug
+    // report. Coming out of mute at silence restores the last audible level
+    // (never below 20%), and says so through the same HUD the swipe uses.
+    // `volumeRef` / `lastAudibleRef` are declared below; a closure may read
+    // them, and by the time a tap can arrive they exist.
+    if (muted && readVolume() === 0) {
+      const restored = Math.max(0.2, lastAudibleRef.current);
+      // The same write the swipe makes, so the readout, the phone and the
+      // stream cannot disagree about the level the mute cycle restored.
+      setVolume(restored);
+      commitVolume();
+      if (usingDeviceVolume()) player.volume = 1;
+      showSideHud('volume', restored, sideForKind(swipeSides, 'volume'));
+      scheduleSideHudHide();
+    }
+    player.muted = next;
+    setMuted(next);
     // `swipeSides` decides which edge the restored-volume readout draws on.
-  }, [player, swipeSides]);
+  }, [muted, player, swipeSides]);
 
   // -------------------------------------------------------------------------
   // Vertical swipe — volume (one half) and brightness (the other)

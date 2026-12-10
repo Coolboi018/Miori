@@ -143,6 +143,81 @@ const HEADLINES: Record<FailureKind, string> = {
 };
 
 /**
+ * WHEN NOT ONE SOURCE COULD BE REACHED, SAY WHY THAT HAPPENS.
+ *
+ * A network that blocks these hosts — an ISP that shapes video traffic, a
+ * filter, a captive portal — fails every request at the same moment, so no
+ * source answers and the generic "no source could resolve this episode" sends
+ * the viewer to retry a wall. The same symptom on the same hosts in another app
+ * is what a VPN fixes, so the sentence names that lever.
+ *
+ * Lives here, with no imports, so the check scripts can drive the real rule.
+ */
+export const BLOCKED_NETWORK_MESSAGE =
+  'No source could be reached. Your network may be blocking these sites — turn on a VPN or try another connection, then try again.';
+
+/**
+ * The parse never finished inside both windows: every source stayed silent.
+ *
+ * A slow link does this too, so the sentence offers the VPN without claiming to
+ * know that a block is the cause.
+ */
+export const NO_ANSWER_MESSAGE =
+  'No source answered in time. A slow connection or a network that blocks these sites can both do this — try a VPN or another connection.';
+
+/**
+ * The reasons `shortReason` in `lib/extensions/registry.ts` gives when a request
+ * never got a usable answer: it was refused, or it never left the device.
+ * Anything else (no mapping, no episodes, an unknown error) means the network
+ * reached the host, so the blocking sentence would be a guess.
+ */
+const BLOCKING_REASONS = new Set(['network blocked', 'blocked']);
+
+/**
+ * Pick the sentence for a resolve where NOT ONE extension produced a source.
+ *
+ * Blocked only when EVERY reason is a refusal or a dead request: one extension
+ * that answered "no mapping" is enough to prove the network is not the problem,
+ * and then the plain sentence is the honest one.
+ */
+export function unreachableMessage(reasons: (string | null | undefined)[]): string {
+  const list = reasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0);
+  if (list.length && list.every((r) => BLOCKING_REASONS.has(r.trim().toLowerCase()))) {
+    return BLOCKED_NETWORK_MESSAGE;
+  }
+  return 'No extension could resolve this episode';
+}
+
+/**
+ * One walk down the resolved list, as evidence for the give-up sentence.
+ *
+ * `total` counts every source the walk gave up on; `network` counts the ones
+ * that failed for a network reason — a refusal (`blocked`) or a request that
+ * never completed (`offline`). A source that failed for any other reason
+ * (expired link, codec, rate limit, no message at all) is real evidence that
+ * the network is NOT blocking the site, so it keeps `network` below `total`.
+ */
+export interface WalkFailureTally {
+  total: number;
+  network: number;
+}
+
+/** A fresh tally: one walk, no failures yet. */
+export function emptyWalkTally(): WalkFailureTally {
+  return { total: 0, network: 0 };
+}
+
+/**
+ * EVERY source in the walk was refused or never answered.
+ *
+ * Only then does the blocking sentence describe the situation. `total > 0`
+ * matters: a walk that recorded nothing has no evidence to report.
+ */
+export function allWalkFailuresWereNetwork(tally: WalkFailureTally): boolean {
+  return tally.total > 0 && tally.network === tally.total;
+}
+
+/**
  * Keep the first line, clipped.
  *
  * First LINE and not the first N characters: a native message is conventionally

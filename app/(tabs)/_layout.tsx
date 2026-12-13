@@ -1,7 +1,7 @@
 // Home tab bar â€” two designs, chosen by the `tabs.style` setting.
 //
-//   floating   the original: a translucent icon-only pill floating over the
-//              screen, with a small dot under the active icon.
+//   floating   a glass pill: gradient fill, a real shadow, and a soft capsule
+//              that slides under the active icon.
 //   segmented  the details page's tab strip (Episodes | Relations |
 //              Characters): a coloured pill glides under the active label.
 //
@@ -15,7 +15,7 @@
 //     router.navigate â€” taps died and the bar stuck on Home.)
 //   â€¢ The ITEMS are the labels themselves: tabBarIcon returns a Text, so the
 //     library lays out four equal label columns across the bar's content box.
-//   â€¢ The PILL is drawn behind those columns by SegmentedIndicator, a port of
+//   â€¢ The PILL is drawn behind those columns by TabIndicator, a port of
 //     the details strip's indicator: geometry computed from the measured
 //     content width, jump (no spring) on first layout, withSpring on every
 //     switch, identical spring constants, label-hugging width, and the label
@@ -31,6 +31,7 @@ import { Tabs, usePathname } from 'expo-router';
 // `expo-router/react-navigation` subpath remains the supported import surface.
 import { PlatformPressable } from 'expo-router/react-navigation';
 import { Easing, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -79,11 +80,20 @@ const visibleTabs = () => TAB_ROUTES;
  * colours are literal rather than themed â€” the tabs always sit on video,
  * which is dark regardless of the colour scheme.
  */
-const PILL_BG = 'rgba(8,8,12,0.78)';
-const PILL_BORDER = 'rgba(255,255,255,0.12)';
+/**
+ * The pill's fill, top to bottom: a touch lighter at the top so the bar reads as
+ * glass rather than as a flat slab of near-black.
+ *
+ * A GRADIENT AND NOT A BLUR, deliberately. Blurring the content behind the bar
+ * is the one effect this app keeps away from: `expo-blur`'s tint path is the
+ * low-end killer (see the notes in `components/nav/NavBar.tsx` and
+ * `components/ui/FilterDropdown.tsx`). Two stops on one static view give the
+ * same sense of a lit surface for the cost of a single extra view.
+ */
+const PILL_STOPS = ['rgba(30,30,38,0.92)', 'rgba(8,8,12,0.90)'] as const;
+const PILL_BORDER = 'rgba(255,255,255,0.14)';
 const ACTIVE = '#ffffff';
-const INACTIVE = 'rgba(255,255,255,0.5)';
-const DOT_INACTIVE = 'rgba(255,255,255,0)';
+const INACTIVE = 'rgba(255,255,255,0.46)';
 
 /** Fraction of the screen given to each side gap â€” content is 74%. */
 const SIDE_FRACTION = 0.13;
@@ -117,18 +127,29 @@ function labelOn(accent: string): string {
   return lum > 140 ? '#0a0a0f' : '#ffffff';
 }
 
-/** Icon-only pill. The dot is absolutely positioned, not laid out. */
+/** Glyph size, in both designs. */
 const ICON_SIZE = 22;
-const DOT_GAP = 5;
-const DOT_H = 3;
-/** Optical lift: glyphs read slightly low next to a dot below, so the icon
- * alone is nudged up; the dot stays where it is. */
-const ICON_LIFT = 2;
 
 // --- Segmented ---
 /** Pill horizontal padding around the icon: 22px glyph + 16px per side â†’
  * a 54px square pill, centred in its column. */
 const SEG_PILL_PAD = 16;
+/**
+ * The Floating design's highlight: a soft capsule around the active glyph.
+ *
+ * It replaced a 14x3 white line under the icon, which marked the tab by
+ * shrinking the icon's room and by drawing attention to the space beneath it
+ * rather than to the glyph. A capsule sits BEHIND the glyph, so the active tab
+ * is marked by light instead of by a second object, and it costs the layout
+ * nothing.
+ *
+ * 46x40: `ICON_SIZE + 12` each side, inset 9 from the bar's top and bottom. It
+ * is a highlight, not a second pill, which is why the fill is 12% white.
+ */
+const SOFT_PILL_PAD = 12;
+const SOFT_INSET = 9;
+const SOFT_FILL = 'rgba(255,255,255,0.12)';
+const SOFT_EDGE = 'rgba(255,255,255,0.16)';
 /** Vertical inset of the pill inside the 58px bar â†’ 50px tall. Only a few
  * pixels of the dark glass show above and below, so the pill reads as the
  * bar itself with a glyph on it. */
@@ -278,7 +299,7 @@ export default function TabLayout() {
    *   new options object  ->  new descriptor  ->  new `descriptor.render()`
    *   element  ->  every mounted screen re-renders
    *
-   * And `TabLayout` re-renders on every tab switch, because `SegmentedIndicator`
+   * And `TabLayout` re-renders on every tab switch, because `TabIndicator`
    * reads `usePathname()`. So every tap of the tab bar re-rendered all five tab
    * screens â€” including TWO `HeroCarousel`s (two `expo-linear-gradient`s, an SVG
    * `GradientText` and eight `Dissolve` wrappers each) and the completed-chart
@@ -333,8 +354,17 @@ export default function TabLayout() {
               },
             ]}
           >
-            <View style={styles.pill} />
-            {segmented ? <SegmentedIndicator accent={segColor} sidePad={sidePad} /> : null}
+            <LinearGradient
+              colors={PILL_STOPS}
+              start={{ x: 0.15, y: 0 }}
+              end={{ x: 0.85, y: 1 }}
+              style={styles.pill}
+            />
+            <TabIndicator
+              variant={segmented ? 'solid' : 'soft'}
+              accent={segColor}
+              sidePad={sidePad}
+            />
           </View>
         </View>
       ),
@@ -354,24 +384,19 @@ export default function TabLayout() {
           paddingHorizontal: sidePad,
         },
       ],
-      tabBarIcon: ({ color, focused }: { color: string; focused: boolean }) => {
+      tabBarIcon: ({ focused }: { focused: boolean }) => {
         const iconName = ICONS[name as AppTabName] ?? 'home';
-        if (segmented) {
-          return (
-            <AppIcon
-              name={iconName}
-              color={focused ? labelOn(segColor) : INACTIVE}
-              size={ICON_SIZE}
-            />
-          );
-        }
+        // The focus colour is chosen HERE rather than taken from the
+        // navigator's tint, because the two designs mark focus differently: the
+        // soft capsule is lit from behind, so its glyph stays white; the solid
+        // pill is a coloured plate, so its glyph has to invert onto it.
+        const engaged = segmented ? labelOn(segColor) : ACTIVE;
         return (
-          <View style={styles.iconStack}>
-            <View style={styles.iconLift}>
-              <AppIcon name={iconName} color={String(color)} size={ICON_SIZE} />
-            </View>
-            <View style={[styles.dot, focused && styles.dotActive]} />
-          </View>
+          <AppIcon
+            name={iconName}
+            color={focused ? engaged : INACTIVE}
+            size={ICON_SIZE}
+          />
         );
       },
     });
@@ -455,7 +480,17 @@ export default function TabLayout() {
  * route it reports â€” which also keeps it correct on back gestures and deep
  * links.
  */
-function SegmentedIndicator({ accent, sidePad }: { accent: string; sidePad: number }) {
+function TabIndicator({
+  accent,
+  sidePad,
+  variant,
+}: {
+  accent: string;
+  sidePad: number;
+  /** `solid` is the Segmented design's coloured pill, `soft` the Floating
+   *  design's highlight. Same geometry, two materials. */
+  variant: 'soft' | 'solid';
+}) {
   const pathname = usePathname();
 
   /**
@@ -514,7 +549,8 @@ function SegmentedIndicator({ accent, sidePad }: { accent: string; sidePad: numb
     if (i < 0) return;
     // Fixed square pill: icon + padding each side, centred in the column,
     // never wider than it.
-    const pill = Math.min(col - spacing.sm, ICON_SIZE + SEG_PILL_PAD * 2);
+    const pad = variant === 'solid' ? SEG_PILL_PAD : SOFT_PILL_PAD;
+    const pill = Math.min(col - spacing.sm, ICON_SIZE + pad * 2);
     const gx = i * col + (col - pill) / 2;
     if (!Number.isFinite(pill) || !Number.isFinite(gx)) return;
     if (!ready) {
@@ -528,7 +564,7 @@ function SegmentedIndicator({ accent, sidePad }: { accent: string; sidePad: numb
       x.value = withSpring(gx, SEG_SPRING);
       w.value = withSpring(pill, SEG_SPRING);
     }
-  }, [contentW, focused, ready, x, w]);
+  }, [contentW, focused, ready, x, w, variant]);
 
   const indicator = useAnimatedStyle(() => ({
     transform: [{ translateX: x.value }],
@@ -554,7 +590,19 @@ function SegmentedIndicator({ accent, sidePad }: { accent: string; sidePad: numb
     >
       {ready ? (
         <Animated.View
-          style={[styles.segIndicator, { backgroundColor: accent }, indicator]}
+          style={[
+            styles.segIndicator,
+            variant === 'solid'
+              ? { top: SEG_INSET, bottom: SEG_INSET, backgroundColor: accent }
+              : {
+                  top: SOFT_INSET,
+                  bottom: SOFT_INSET,
+                  backgroundColor: SOFT_FILL,
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: SOFT_EDGE,
+                },
+            indicator,
+          ]}
         />
       ) : null}
     </View>
@@ -593,9 +641,18 @@ const styles = StyleSheet.create({
   pill: {
     flex: 1,
     borderRadius: radii.full,
-    backgroundColor: PILL_BG,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: PILL_BORDER,
+    // THE SHADOW IS THE "FLOATING". Without it the pill is a dark shape lying
+    // on the content; with it, it is a plate above the page. Drawn on the fill
+    // rather than on the bar, because the bar's box is the full width of the
+    // screen and its own shadow would be the wrong rectangle entirely. It is a
+    // static shadow, so it costs one draw and no frames.
+    shadowColor: '#000',
+    shadowOpacity: 0.5,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 16,
   },
   item: {
     // Clips the Android ripple. BottomTabItem hardcodes
@@ -619,25 +676,6 @@ const styles = StyleSheet.create({
   // `justifyContent: 'center'` (tabBtn above) centres THAT box in the pill.
   // One centring, no reserved space for the dot to skew.
   iconBox: { height: ICON_SIZE },
-  iconStack: {
-    width: ICON_SIZE,
-    height: ICON_SIZE,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  iconLift: { transform: [{ translateY: -ICON_LIFT }] },
-  // Hangs in the space below the icon. Absolute + negative offset means it
-  // takes part in no layout, so the centred glyph is unaffected whether it is
-  // transparent (inactive) or white (active).
-  dot: {
-    position: 'absolute',
-    bottom: -DOT_GAP - DOT_H,
-    width: 14,
-    height: DOT_H,
-    borderRadius: radii.full,
-    backgroundColor: DOT_INACTIVE,
-  },
-  dotActive: { backgroundColor: ACTIVE },
   // --- Segmented ---
   // THE SAME BOX the library's icon columns divide: pillWrap's content box.
   // Inset by the same NUMERIC side padding the bar uses (supplied from the
@@ -651,10 +689,10 @@ const styles = StyleSheet.create({
     bottom: 0,
   },
   // Glides under the active glyph; geometry comes from the measured columns.
+  // Top/bottom insets come from the variant (see TabIndicator), so one box
+  // serves a 50pt solid pill and a 40pt soft capsule.
   segIndicator: {
     position: 'absolute',
-    top: SEG_INSET,
-    bottom: SEG_INSET,
     left: 0,
     borderRadius: radii.full,
   },

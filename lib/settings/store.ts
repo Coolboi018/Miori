@@ -63,7 +63,7 @@ export const TAB_BAR_STYLES = [
   {
     key: 'floating',
     label: 'Floating',
-    hint: 'Icon pill floating over the screen, dot under the active tab',
+    hint: 'Glass pill with a soft highlight that follows the active tab',
   },
   {
     key: 'segmented',
@@ -596,8 +596,9 @@ interface SettingsSchema {
   'subs.delayMs': number;
   /**
    * URLs of extension repositories (GitHub raw or compatible). Empty = none.
-   * Manifests are fetched from `<url>/index.json`. No default is shipped, so a
-   * fresh install has no sources until the user adds one (Play Store friendly).
+   * Manifests are fetched from `<url>/index.json`. The default is the project's
+   * own repository, so a fresh install has sources without pasting anything;
+   * a user can still add or remove a repository.
    * Multiple repos are supported; manifests are merged (first repo wins on id
    * collision).
    */
@@ -874,7 +875,8 @@ export function isKnownValue(key: SettingKey, value: unknown): boolean {
     );
   }
   if (key === 'extensions.repoUrls') {
-    // Array of free-form URL strings. Empty array is the default (no repos).
+    // Array of free-form URL strings. Empty is allowed: it means no repository
+    // (only the compiled-in fallbacks then run).
     return Array.isArray(value) && value.every((v) => typeof v === 'string');
   }
   if (key === 'extensions.repoAllowlists') {

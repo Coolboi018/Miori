@@ -137,7 +137,7 @@ import { cueLoad } from '@/lib/subtitles/cueCache';
 import { cueLookupTime } from '@/lib/subtitles/clock';
 import { resolveSubtitleStyle } from '@/lib/subtitles/style';
 import { NO_TRACK, SUBTITLE_OFF, pickTrack, preferenceFor } from '@/lib/subtitles/select';
-import { clearPosition, loadPosition, loadPositions, savePosition, isSynced, markSynced } from '@/lib/progress';
+import { clearPosition, loadPosition, loadPositions, savePosition, markSynced } from '@/lib/progress';
 import { createRegistry, resolveEpisode } from '@/lib/extensions/registry';
 import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
@@ -151,6 +151,7 @@ import {
   mergeKitsuMeta,
   peekKitsuEpisodes,
   resolveKitsuEpisodes,
+  titleNames,
 } from '@/lib/media/kitsuEpisodes';
 import { useQueryClient } from '@tanstack/react-query';
 import { useUserId } from '@/lib/auth/session';
@@ -566,6 +567,14 @@ export default function LandscapePlayer() {
   }, [episodes, epNum]);
 
   /**
+   * The title's names, for Kitsu's mapping fallback (see `titleNames`).
+   *
+   * `mediaDetail` lands after the first render, so this starts empty and the
+   * effects below re-run once it arrives — they are idempotent and cached.
+   */
+  const kitsuTitles = useMemo(() => titleNames(mediaDetail?.title), [mediaDetail?.title]);
+
+  /**
    * Ask Kitsu for THIS episode's page at load time.
    *
    * The panel only resolves Kitsu pages from its own visible rows, so an
@@ -577,13 +586,13 @@ export default function LandscapePlayer() {
   useEffect(() => {
     if (!animeId || !epNum) return;
     let cancelled = false;
-    void resolveKitsuEpisodes(animeId, [epNum]).then(() => {
+    void resolveKitsuEpisodes(animeId, [epNum], kitsuTitles, mediaDetail?.idMal).then(() => {
       if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
     });
     return () => {
       cancelled = true;
     };
-  }, [animeId, epNum]);
+  }, [animeId, epNum, kitsuTitles, mediaDetail?.idMal]);
 
   // Kitsu fill-in for the panel. Viewability comes from the EpisodePanel's
   // FlatList (no pager here — the panel is a scrollable list), debounced so a
@@ -593,7 +602,12 @@ export default function LandscapePlayer() {
     if (!visibleNums || !animeId) return;
     let cancelled = false;
     const timer = setTimeout(() => {
-      void resolveKitsuEpisodes(animeId, visibleNums.split(',').map(Number)).then(() => {
+      void resolveKitsuEpisodes(
+        animeId,
+        visibleNums.split(',').map(Number),
+        kitsuTitles,
+        mediaDetail?.idMal
+      ).then(() => {
         if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
       });
     }, 200);
@@ -601,7 +615,7 @@ export default function LandscapePlayer() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [animeId, visibleNums]);
+  }, [animeId, visibleNums, kitsuTitles, mediaDetail?.idMal]);
 
   const handleVisibleNumbers = useCallback((nums: number[]) => {
     const key = nums.slice().sort((a, b) => a - b).join(',');
@@ -2403,7 +2417,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       clearTimeout(rateLimitRetryTimerRef.current);
       rateLimitRetryTimerRef.current = null;
     }
-    progressSynced.current = await isSynced(animeId, epNum);
+    // Do NOT read the stored sync flag here. It used to gate the whole episode:
+    // a title reset to episode 1 kept the flags from its first run, so the 82%
+    // sync never ran and nothing reached AniList. The decision moved into the
+    // sync mutation, which asks AniList for the entry's real number and only
+    // then checks the flag — the player cannot see that number, so it must not
+    // decide. This ref is now the in-session guard alone (one attempt per
+    // episode load); a repeat attempt on a later tick is still blocked by it.
+    progressSynced.current = false;
     syncCooldownUntil.current = 0;
     try {
       // The source/quality memory was read just above, before the cache decision.
@@ -2526,12 +2547,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // logo on the card of an episode whose still has not loaded yet. A
       // cover almost always exists here, so the card shows the SHOW from the
       // first frame and upgrades to the episode still when the list lands
-      // (below). The cache key is the same `a<animeId>` the details page uses,
-      // so a poster already uploaded while browsing costs no second round
-      // trip to Discord.
+      // (below). Both are plain URLs Discord proxies itself, so the upgrade
+      // costs one frame and no upload.
       const animeCover = m.coverImage?.extraLarge ?? m.coverImage?.large ?? '';
       presenceMedia.current = {
-        artKey: `a${animeId}`,
         artUrl: animeCover,
         pageUrl: `https://anilist.co/anime/${animeId}`,
       };
@@ -2585,13 +2604,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           const mergedShown = mergeKitsuMeta(shown, peekKitsuEpisodes(animeId));
           const art = mergedShown.find((e) => e.number === epNum)?.poster ?? '';
           if (art) {
-            // The still WINS when there is one — under its OWN cache key.
-            // Reusing the cover's key would make `resolveArt` answer the cached
-            // cover for this url (the cache is keyed by artKey, not by url), so
-            // the card would sit on the poster forever.
+            // The still WINS when there is one: it is the EPISODE, not the
+            // show. The URL is the asset (Discord proxies it), so this is a
+            // plain replacement with nothing to invalidate.
             presenceMedia.current = {
               ...presenceMedia.current!,
-              artKey: `a${animeId}e${epNum}`,
               artUrl: art,
             };
             updatePresence(t, epNum, presenceMedia.current);

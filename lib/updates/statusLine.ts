@@ -19,6 +19,9 @@ export function updateStatusLine(state: UpdateState): string {
       return 'You are on the newest build.';
     case 'error':
       return state.error ?? 'Could not check for updates.';
+    case 'unsupported':
+      // Expo Go runs this JS but cannot install the APK the update is.
+      return 'Expo Go cannot install APK updates. Use the installed Miori app.';
     default:
       // Nothing checked yet this session: say where updates come FROM, which is
       // the question a sideloaded app always raises.
@@ -30,5 +33,6 @@ export function updateStatusLine(state: UpdateState): string {
 export function updateActionLabel(state: UpdateState): string {
   if (state.status === 'checking') return 'Checking…';
   if (state.status === 'available') return 'Install';
+  if (state.status === 'unsupported') return 'APK only';
   return 'Check';
 }

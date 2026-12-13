@@ -21,7 +21,7 @@
  * Run with:  npx tsx scripts/check-progress-sync.ts
  */
 
-import { advancesProgress, planProgressSync } from '../lib/anilist/progress';
+import { advancesProgress, flagStillBlocks, planProgressSync } from '../lib/anilist/progress';
 import type { ListEntry } from '../lib/anilist/lists';
 
 let failures = 0;
@@ -203,6 +203,44 @@ function main() {
   check(
     'a PLANNING entry at the finale of a finished show COMPLETES, not just promotes',
     planningFinale.write && planningFinale.progress === undefined && planningFinale.status === 'COMPLETED'
+  );
+
+  // ======================================================================
+  // THE LOCAL SYNC FLAG — when it stops holding (12 Dec device report)
+  // ======================================================================
+  // A completed show was set back to Watching on AniList with progress 1, and
+  // the resume positions were cleared. Rewatching wrote NOTHING: the per-episode
+  // flags from the first run were still set, and the player skipped the sync
+  // before any of the rules above could run. A flag therefore has to carry the
+  // value it reported and expire when AniList's number drops below it.
+  console.log('\nlocal sync flag');
+
+  check('no flag never blocks', flagStillBlocks(null) === false);
+  check(
+    'a flag still blocks while AniList agrees',
+    flagStillBlocks(5, 5) === true
+  );
+  check(
+    'a flag stops blocking once the viewer lowers AniList below it',
+    flagStillBlocks(5, 1) === false,
+    'this is the reset-to-1 case: the entry must be allowed to climb again'
+  );
+  check(
+    'AniList ahead of the flag still blocks',
+    flagStillBlocks(5, 9) === true,
+    'a rewatch must not roll 9 back to 5'
+  );
+  check(
+    'an unknown AniList number keeps the old trust-the-flag behaviour',
+    flagStillBlocks(5, undefined) === true,
+    'with no number there is no way to tell a reset from a rewatch'
+  );
+  const resetEntry = entry(1, 'CURRENT');
+  check(
+    'a reset entry actually writes the next episode again',
+    !flagStillBlocks(2, resetEntry.progress) &&
+      (() => { const p = planProgressSync(resetEntry, 2); return p.write && p.progress === 2; })(),
+    'flag 2 vs AniList 1 must produce progress 2, not silence'
   );
 
   console.log(failures ? `\n${failures} failed\n` : '\nall passed\n');

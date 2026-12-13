@@ -68,6 +68,39 @@ function writeAllowlist(url: string, ids: string[]): void {
   });
 }
 
+/**
+ * Keep an explicit allowlist in step with a NEW catalogue.
+ *
+ * TWO RULES, BOTH FROM HOW THE LIST IS USED:
+ *
+ * 1. A SOURCE THE USER HAS NEVER SEEN STARTS ON. The list only exists because
+ *    the user turned something OFF, so an id that was not in the previous
+ *    catalogue cannot be one of those. Leaving it out made every source the
+ *    owner added later arrive switched off — invisible on the Installed tab,
+ *    which reads as "it did not install" (it did not: it was never allowed).
+ *
+ * 2. An id the repository no longer serves is dropped, so a stale entry cannot
+ *    sit there and re-enable anything if that id ever returns.
+ *
+ * No list at all needs nothing: that repository installs everything anyway.
+ */
+function reconcileAllowlist(
+  url: string,
+  before: Record<string, unknown>,
+  after: Record<string, unknown>
+): void {
+  const allow = allowedFor(url);
+  if (!allow) return;
+  // An EMPTY list is a decision too — "Install none" on a repository that is
+  // parked to read later. Turning its new sources on would undo that choice.
+  if (!allow.length) return;
+  const next = new Set(allow.filter((id) => Object.prototype.hasOwnProperty.call(after, id)));
+  for (const id of Object.keys(after)) {
+    if (!Object.prototype.hasOwnProperty.call(before, id)) next.add(id);
+  }
+  writeAllowlist(url, [...next]);
+}
+
 interface SourceMeta {
   id: string;
   label: string;
@@ -134,14 +167,19 @@ function rebuild(): void {
     }
   }
   // Last resort: the two sources the app always ships (see `builtin.ts`).
-  // Skipped when any CACHED repository lists that id, so an uninstall from a
-  // repository is respected instead of being undone here on every rebuild.
-  const known = new Set<string>();
-  for (const repo of Object.values(repos)) {
-    for (const id of Object.keys(repo.manifests)) known.add(id);
-  }
+  //
+  // ONLY WHEN THERE IS NO CACHED CATALOGUE AT ALL. This used to be "skipped when
+  // any cached repository lists that id", which meant deleting `filmu.json` (or
+  // `mega.json`) from a repository did nothing: the id left the cache, the
+  // built-in copy came back, and the source the user had just removed was on the
+  // Installed tab again after the next refresh. A configured repository is
+  // authoritative for its sources — including its removals.
+  const anyCachedRepo = Object.values(repos).some(
+    (repo) => Object.keys(repo.manifests).length > 0
+  );
   for (const [id, raw] of Object.entries(BUILTIN_MANIFESTS)) {
-    if (seen.has(id) || known.has(id)) continue;
+    if (anyCachedRepo) break;
+    if (seen.has(id)) continue;
     if (missingTools(raw).length) continue;
     const ext = manifestToExtensionSafe(raw, '');
     if (!ext || seen.has(ext.id)) continue;
@@ -304,6 +342,15 @@ export function setRepoSources(url: string, ids: string[]): void {
   rebuild();
 }
 
+/**
+ * A download we can try again, as opposed to a manifest this build cannot run
+ * (`needs a newer app`) or a file the repository no longer serves (HTTP 404).
+ * Only the retryable kind is allowed to fall back to the cached copy.
+ */
+function transientSkip(reason: string): boolean {
+  return /timed out|fetch failed|offline|invalid JSON|HTTP (408|429|5\d\d)/i.test(reason);
+}
+
 export interface RepoRefreshResult {
   url: string;
   /** `owner/repo` (or host) for the message the page shows. */
@@ -314,6 +361,8 @@ export interface RepoRefreshResult {
   added: string[];
   /** Manifest ids whose version string changed. */
   updated: string[];
+  /** Manifest ids the catalogue no longer serves (deleted upstream). */
+  removed: string[];
   /** Manifest files the repo listed but could not serve/validate. */
   skipped: Array<{ file: string; reason: string }>;
 }
@@ -349,7 +398,28 @@ export async function refreshRepo(url: string): Promise<RepoRefreshResult | null
     }
   }
 
-  repos[url] = storedFrom(bundle);
+  /**
+   * A FAILED DOWNLOAD MUST NOT UNINSTALL A WORKING SOURCE.
+   *
+   * `storedFrom(bundle)` is only what came back this time. Writing it as-is
+   * meant one manifest losing its connection on a slow link silently removed
+   * that source from the cache — and from the app, because the registry is built
+   * from the cache. The repository still LISTS the file, so the cached copy is
+   * kept; a file the index no longer lists is still dropped.
+   */
+  const transientFiles = new Set(
+    bundle.skipped.filter((s) => transientSkip(s.reason)).map((s) => s.file)
+  );
+  const manifests: Record<string, unknown> = { ...bundle.manifests };
+  for (const [id, raw] of Object.entries(repos[url]?.manifests ?? {})) {
+    if (manifests[id] !== undefined) continue;
+    if (transientFiles.has(`${id}.json`)) manifests[id] = raw;
+  }
+
+  const removed = Object.keys(before).filter((id) => manifests[id] === undefined);
+  reconcileAllowlist(url, before, manifests);
+
+  repos[url] = { ...storedFrom(bundle), manifests };
   await writeRepos(repos);
   rebuild();
 
@@ -360,6 +430,7 @@ export async function refreshRepo(url: string): Promise<RepoRefreshResult | null
     fetchedAt: repos[url].fetchedAt,
     added,
     updated,
+    removed,
     skipped: bundle.skipped,
   };
 }
@@ -489,6 +560,10 @@ export async function applyUpdates(ids?: string[]): Promise<{ applied: string[] 
       manifests = { ...stored.manifests };
       applied.push(...Object.keys(stored.manifests));
     }
+    // A new manifest applies the same rule as a manual refresh: never seen
+    // before means ON. Applied here too, because the launch sweep is the path
+    // most users hit and it used to leave new sources switched off.
+    reconcileAllowlist(url, current?.manifests ?? {}, manifests);
     repos[url] = {
       base: stored.base,
       version: stored.version,

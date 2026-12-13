@@ -27,6 +27,7 @@ import { ActivityRing } from './Chrome';
 import type { EdgeInsets } from 'react-native-safe-area-context';
 import { font, radii } from '@/lib/ui/tokens';
 import { formatEpisodeNumber } from '@/lib/player/format';
+import { SURFACE } from './playerStyles';
 
 export interface PanelEpisode {
   number: number;
@@ -342,9 +343,14 @@ const styles = StyleSheet.create({
     top: 0,
     bottom: 0,
     width: PANEL_MAX,
-    backgroundColor: 'rgba(16,16,22,0.98)',
+    // The settings panel's own base colour and hairline. The episode list used
+    // to be a slightly different slab (rgba(16,16,22,0.98), 0.12 edge), and the
+    // two panels open in the same seat from the same chrome — a one-pixel
+    // colour difference between them is the kind of thing that reads as a bug
+    // without anyone being able to name it.
+    backgroundColor: SURFACE.card,
     borderLeftWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderColor: SURFACE.edge,
   },
   header: {
     flexDirection: 'row',

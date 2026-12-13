@@ -44,7 +44,7 @@ export function BackPlate({
         onPress={onPress ?? (() => goBack())}
         accessibilityRole="button"
         accessibilityLabel={label}
-        radius={PLATE / 2}
+        radius={PLATE / 2} pressScale={0.06}
         // Lighter than the default wash: the plate is already a light surface, and
         // the default tint turns it grey-on-grey.
         tint="rgba(255,255,255,0.16)"

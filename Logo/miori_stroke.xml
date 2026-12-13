@@ -16,21 +16,32 @@
         intro ends — so the idle was never seen at all. That is why
         `SPLASH.idleMs` now holds the splash for one beat of this lap.
 
+    ⚠️ 9 Dec — THE IDLE IS A BEAM NOW, NOT A HAIRLINE. The 5 Dec lap was one
+    4.5-unit white comet per 1600 ms, which on a 168 dp icon is under a pixel:
+    "too thin, and it is so fast it is like a racing car around the border". So
+    the rim GATHERS to 8 units as the intro closes, its segment grew to 22% of
+    the contour, the lap slowed to 2600 ms, and a second layer — `logo_glow`,
+    the same contour at 24 units and a quarter of the alpha, in
+    `miori_glow.xml` — travels the same window under it as the halo. A
+    VectorDrawable strokes a path once, so the light with body is two paths: the
+    sharp head here, the halo there. The artwork still never moves.
+
     THE SHAPE OF THE LAP, AND WHY IT HAS NO SEAM. The mark's path is CLOSED
     (both paths end in `Z` at their start point), so trim 0 and trim 1 are the
     same place on the artwork. That is what makes a travelling segment possible
     in a plain vector: `trimPathStart` and `trimPathEnd` both run 0 → 1 over one
-    lap, with the end held a fixed 15% ahead, so a comet of constant length
+    lap, with the end held a fixed 22% ahead, so a segment of constant length
     travels the whole contour. Near the end of the lap the head reaches 1 and
     clamps, the tail catches up, and the segment shortens to nothing AT THE SEAM
-    POINT — then the loop restarts and the 15% stub regrows from that same
+    POINT — then the loop restarts and the 22% stub regrows from that same
     point. Nothing jumps across the artwork; the disappearance and reappearance
     happen in the one place where the path's end and its beginning are the same
     pixel. This is the same trick Material's indeterminate arc uses.
 
-    The 760–960 ms settle RETRACTS the finished outline (trimPathEnd 1 → 0.15)
-    while it dims, so the lap begins on a short bright stub instead of a full
-    outline that would have to pop into one. That retract is part of the intro
+    The 760–960 ms settle RETRACTS the finished outline (trimPathEnd 1 → 0.22)
+    while it dims and thickens, so the lap begins on a short bright stub instead
+    of a full outline that would have to pop into one, and the glow layer rises
+    under that same stub at the same time (see `miori_glow.xml`). That retract is part of the intro
     budget: its last frame is 960 ms, exactly `SPLASH.nativeAnimationMs`.
 
     THE INTRO IS A PEN, NOT A PROGRESS BAR. `trimPathEnd` draws the outline with
@@ -90,11 +101,17 @@
         android:duration="620"
         android:interpolator="@android:interpolator/fast_out_slow_in" />
 
-    <!-- 4) the rim relaxes into the idle's base brightness: 760 - 960 ms -->
+    <!--
+        4) the rim relaxes into the idle's base brightness: 760 - 960 ms.
+
+        `valueTo` is EXACTLY the alpha loop's `valueFrom` below (0.40), so the
+        first frame of the idle is the last frame of the intro — the same reason
+        the retract ends on the lap's stub.
+    -->
     <objectAnimator
         android:propertyName="strokeAlpha"
         android:valueFrom="1"
-        android:valueTo="0.35"
+        android:valueTo="0.40"
         android:valueType="floatType"
         android:startOffset="760"
         android:duration="200"
@@ -105,20 +122,38 @@
 
         `valueTo` is EXACTLY the lap's `trimPathEnd.valueFrom` below, so the
         travelling light starts from the line that is already on screen instead
-        of snapping back from a full outline to a 15% arc at the seam.
+        of snapping back from a full outline to a 22% arc at the seam.
     -->
     <objectAnimator
         android:propertyName="trimPathEnd"
         android:valueFrom="1"
-        android:valueTo="0.15"
+        android:valueTo="0.22"
         android:valueType="floatType"
         android:startOffset="760"
         android:duration="200"
         android:interpolator="@android:interpolator/fast_out_slow_in" />
 
     <!--
-        6-7) THE LAP — a 15% comet travelling the closed contour, once every
-        1600 ms, from 960 ms forever.
+        5b) the rim GATHERS as it dims: 4.5 → 8 units, 760 - 960 ms (9 Dec).
+
+        The intro is a pen that lifts (7 → 4.5). The idle is a light with body,
+        so the line must thicken back up before it travels — otherwise the
+        finished mark keeps a one-pixel rim, which was the "it is too thin"
+        report. This is the LAST strokeWidth animator in the file, and the
+        `check-splash` taper rule reads the first one, by design.
+    -->
+    <objectAnimator
+        android:propertyName="strokeWidth"
+        android:valueFrom="4.5"
+        android:valueTo="8"
+        android:valueType="floatType"
+        android:startOffset="760"
+        android:duration="200"
+        android:interpolator="@android:interpolator/fast_out_slow_in" />
+
+    <!--
+        6-7) THE LAP — a 22% light travelling the closed contour, once every
+        2600 ms, from 960 ms forever.
 
         Both trims start at 960 with `repeatMode="restart"`: a reversed lap would
         run backwards every other pass, which reads as a stutter rather than as
@@ -135,18 +170,18 @@
         android:valueTo="1"
         android:valueType="floatType"
         android:startOffset="960"
-        android:duration="1600"
+        android:duration="2600"
         android:repeatCount="-1"
         android:repeatMode="restart"
         android:interpolator="@android:interpolator/linear" />
 
     <objectAnimator
         android:propertyName="trimPathEnd"
-        android:valueFrom="0.15"
+        android:valueFrom="0.22"
         android:valueTo="1"
         android:valueType="floatType"
         android:startOffset="960"
-        android:duration="1600"
+        android:duration="2600"
         android:repeatCount="-1"
         android:repeatMode="restart"
         android:interpolator="@android:interpolator/linear" />
@@ -155,18 +190,19 @@
         8) the comet breathes as it travels: 960 ms → forever.
 
         `valueFrom` is EXACTLY the settle's `valueTo`, so the first frame of the
-        idle is the last frame of the intro. 1800 ms per half is slow enough to
-        read as breathing rather than as a pulse, and 0.7 white over a #DDE1EE
-        fill is a light on the edge — the mark underneath does not flicker, and
-        there is no scale or fill animation anywhere in this file.
+        idle is the last frame of the intro. ONE swell per lap (2600 ms, from
+        0.40 to 0.75) so the beam brightens as it travels instead of pulsing on
+        its own clock, and 0.75 white over a #DDE1EE fill is a light on the edge
+        — the mark underneath does not flicker, and there is no scale or fill
+        animation anywhere in this file.
     -->
     <objectAnimator
         android:propertyName="strokeAlpha"
-        android:valueFrom="0.35"
-        android:valueTo="0.7"
+        android:valueFrom="0.40"
+        android:valueTo="0.75"
         android:valueType="floatType"
         android:startOffset="960"
-        android:duration="1800"
+        android:duration="2600"
         android:repeatCount="-1"
         android:repeatMode="reverse"
         android:interpolator="@android:interpolator/accelerate_decelerate" />

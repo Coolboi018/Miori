@@ -18,6 +18,7 @@ import { Pressable, StyleSheet, Text } from 'react-native';
 
 import { AppIcon } from '@/components/ui/AppIcon';
 import { font, radii } from '@/lib/ui/tokens';
+import { SURFACE } from './playerStyles';
 
 export interface MenuRow {
   key: string;
@@ -103,18 +104,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: radii.full,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: SURFACE.fill,
+    // The edge is the whole point: a flat 10% white fill is invisible over a
+    // pale sky, and the chip then reads as a label floating on the video. Same
+    // 0.14 the tab pill and the settings card use.
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
     maxWidth: '100%',
     alignSelf: 'center',
   },
   triggerActive: {
-    backgroundColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: SURFACE.fillActive,
+    borderColor: 'rgba(255,255,255,0.24)',
   },
   triggerDisabled: {
     backgroundColor: 'rgba(255,255,255,0.05)',
+    borderColor: SURFACE.edgeSoft,
   },
   triggerPressed: {
-    opacity: 0.7,
+    backgroundColor: SURFACE.fillPressed,
   },
   triggerLabel: {
     flexShrink: 1,

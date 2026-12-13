@@ -31,6 +31,10 @@ const AVD_FILES = [
   { src: 'Logo/miori_fill.xml', dest: 'android/app/src/main/res/animator/miori_fill.xml' },
   { src: 'Logo/miori_scale.xml', dest: 'android/app/src/main/res/animator/miori_scale.xml' },
   { src: 'Logo/miori_stroke.xml', dest: 'android/app/src/main/res/animator/miori_stroke.xml' },
+  // The idle light's halo — the same contour at a wide, faint stroke (9 Dec).
+  // A missing copy here is a crash at splash time (`@animator/miori_glow`), so
+  // `scripts/check-splash.ts` asserts every file the AVD references is listed.
+  { src: 'Logo/miori_glow.xml', dest: 'android/app/src/main/res/animator/miori_glow.xml' },
 ];
 
 const withSplashAnimation = (config, props) => {

@@ -13,12 +13,12 @@ import { gatewayBadge, gatewayHint, gatewayStatus, subscribeGatewayStatus } from
 
 import { useViewer } from '@/lib/auth/queries';
 import {
-  clearDiscordToken,
   clearPresence,
+  disconnectDiscord,
   fetchDiscordUser,
   getDiscordToken,
+  isOAuthPresence,
   isPresenceEnabled,
-  logoutDiscordSession,
   readPresenceChoice,
   setPresenceEnabled,
   type DiscordUser,
@@ -29,6 +29,7 @@ export default function AccountsSettings() {
 
   const [duser, setDuser] = useState<DiscordUser | null>(null);
   const [presenceOn, setPresenceOn] = useState(false);
+  const [oauth, setOauth] = useState(false);
   const [checking, setChecking] = useState(true);
   const presenceStatus = useSetting('presence.status');
   const setPresenceStatus = useSetSetting();
@@ -58,6 +59,7 @@ export default function AccountsSettings() {
     try {
       const dtoken = await getDiscordToken();
       setDuser(dtoken ? await fetchDiscordUser(dtoken).catch(() => null) : null);
+      setOauth(dtoken ? await isOAuthPresence() : false);
       if (dtoken) {
         // The same rule as the gateway host: a stored CHOICE wins, and only a
         // session with no choice at all is migrated to on. (`isPresenceEnabled`
@@ -140,10 +142,11 @@ export default function AccountsSettings() {
                 // while the user sat there still "logged in" with no feedback. A
                 // stale presence is cosmetic; holding a token is not.
                 await clearPresence(true).catch(() => {});
-                await clearDiscordToken();
+                await disconnectDiscord();
                 await setPresenceEnabled(false);
                 setDuser(null);
                 setPresenceOn(false);
+                setOauth(false);
                 setMsg(null);
               }}
               accessibilityRole="button"
@@ -160,6 +163,23 @@ export default function AccountsSettings() {
             </Text>
           )}
         </SettingRow>
+        {oauth && gw.authState === 'expired' && !duser ? (
+          // The grant is dead (gateway 4004). There is nothing to toggle here,
+          // so offer the one action that can help. Looks like a plain row so it
+          // matches its neighbours.
+          <SettingRow
+            label="Discord sign-in expired"
+            hint="Log in again to show your status."
+          >
+            <Text
+              style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
+              onPress={() => pushOnce('/discord-login')}
+              accessibilityRole="button"
+            >
+              Log in again
+            </Text>
+          </SettingRow>
+        ) : null}
         {duser ? (
           <>
             <SettingRow
@@ -178,7 +198,10 @@ export default function AccountsSettings() {
                 },
               }}
             />
-            <SettingRow label="Status" hint="Overrides your whole Discord account while connected.">
+            <SettingRow
+              label="Status"
+              hint={oauth ? 'This session only.' : 'Whole account while connected.'}
+            >
               <SettingSegments
                 value={presenceStatus}
                 options={PRESENCE_STATUSES.map((s) => [s.key, s.label] as const)}
@@ -203,17 +226,12 @@ export default function AccountsSettings() {
               <Text
                 style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
                 onPress={async () => {
-                  try {
-                    const t = await getDiscordToken();
-                    if (t) await logoutDiscordSession(t);
-                  } catch {
-                    /* ignore */
-                  }
                   await clearPresence(true).catch(() => {});
-                  await clearDiscordToken();
+                  await disconnectDiscord();
                   await setPresenceEnabled(false);
                   setDuser(null);
                   setPresenceOn(false);
+                  setOauth(false);
                   setMsg(null);
                   pushOnce('/discord-login', { fresh: '1' });
                 }}

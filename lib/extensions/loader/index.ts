@@ -11,7 +11,7 @@
 // deadline. A CDN that answers headers and stalls mid-body is the common
 // failure, and a plain `fetch` + `res.json()` here would hang forever.
 
-import { fetchTimed } from '../fetch';
+import { fetchText } from '../fetch';
 import { validateIndex, validateManifest } from './schema';
 import { missingTools, newerAppReason } from './tools';
 
@@ -47,15 +47,74 @@ const INDEX_CANDIDATES = ['', 'extensions', 'extensions-repo', 'manifests'];
 const INDEX_TIMEOUT_MS = 12000;
 const MANIFEST_TIMEOUT_MS = 12000;
 
-/** One timed GET + parse. A non-2xx or unparseable body is `null`, not a throw:
- *  these are probes, where "no answer here" is an ordinary outcome. */
-async function readJson(url: string, ms: number, label: string): Promise<unknown> {
+interface JsonRead {
+  json: unknown;
+  /** Why it failed, kept short enough for a settings row. */
+  error?: string;
+}
+
+/** The failure in the few words a row can show. */
+function shortReason(e: unknown): string {
+  const msg = (e instanceof Error ? e.message : String(e ?? '')).toLowerCase();
+  if (msg.includes('timed out')) return 'timed out';
+  const http = msg.match(/http (\d{3})/);
+  if (http) return `HTTP ${http[1]}`;
+  if (msg.includes('offline')) return 'offline';
+  return 'fetch failed';
+}
+
+/** Monotonic, so two reads in one millisecond still get different keys. */
+let cacheBust = 0;
+
+/** A URL that no HTTP cache can answer from an old copy.
+ *
+ * raw.githubusercontent.com ships `Cache-Control: max-age=300`, and React
+ * Native's fetch (OkHttp) honours it. So a repository fixed one minute ago
+ * still handed the app its OLD `index.json` — which listed a file the owner had
+ * already deleted — and the page kept saying "could not be read (HTTP 404)"
+ * while the refresh button did its job. The query string is part of the cache
+ * key, so a fresh nonce asks the origin.
+ */
+function freshUrl(url: string): string {
+  cacheBust += 1;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}miori=${Date.now()}-${cacheBust}`;
+}
+
+/** No cached body, and no revalidation either. */
+const NO_CACHE: Record<string, string> = {
+  'Cache-Control': 'no-cache, no-store',
+  Pragma: 'no-cache',
+};
+
+/**
+ * One timed GET + parse, WITH THE RETRIES `fetchText` gives.
+ *
+ * This used to be a single `fetchTimed` attempt. A repository is fetched as
+ * many parallel files, and on a slow or lossy link exactly ONE of them losing
+ * its connection is the normal failure — nine manifests in, one "could not be
+ * read", and the source it carried dropped out of the app. Three attempts
+ * inside the same 12s budget turn that into a slow success.
+ *
+ * A non-2xx or unparseable body is data, not a throw: these are probes, where
+ * "no answer here" is an ordinary outcome — but the REASON is now kept, so the
+ * page can say `HTTP 404` or `timed out` instead of a flat "failed".
+ *
+ * EVERY read is cache-busted. A repository is a file the owner edits, and a
+ * manual refresh that returns the response from five minutes ago is not a
+ * refresh — see `freshUrl`.
+ */
+async function readJson(url: string, ms: number, label: string): Promise<JsonRead> {
+  let text: string;
   try {
-    const res = await fetchTimed(url, ms, {}, label);
-    if (!res.ok) return null;
-    return JSON.parse(res.text) as unknown;
+    text = await fetchText(freshUrl(url), ms, { headers: NO_CACHE }, label);
+  } catch (e) {
+    return { json: null, error: shortReason(e) };
+  }
+  try {
+    return { json: JSON.parse(text) as unknown };
   } catch {
-    return null;
+    return { json: null, error: 'invalid JSON' };
   }
 }
 
@@ -65,8 +124,8 @@ export async function resolveBase(repoUrl: string): Promise<string | null> {
   const root = normalizeRepoUrl(repoUrl);
   for (const sub of INDEX_CANDIDATES) {
     const base = sub ? `${root}/${sub}` : root;
-    const json = await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index');
-    if (validateIndex(json)) return base;
+    const read = await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index');
+    if (validateIndex(read.json)) return base;
   }
   return null;
 }
@@ -76,7 +135,8 @@ export async function fetchIndex(
 ): Promise<{ version: number; manifests: string[]; changelog?: string } | null> {
   const base = await resolveBase(repoUrl);
   if (!base) return null;
-  return validateIndex(await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index'));
+  const read = await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index');
+  return validateIndex(read.json);
 }
 
 /**
@@ -92,18 +152,20 @@ export async function fetchIndex(
 export async function fetchRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle | null> {
   const base = knownBase ?? (await resolveBase(repoUrl));
   if (!base) return null;
-  const index = validateIndex(await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index'));
+  const indexRead = await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index');
+  const index = validateIndex(indexRead.json);
   if (!index) return null;
 
   const skipped: RepoBundle['skipped'] = [];
   const manifests: Record<string, unknown> = {};
   await Promise.all(
     index.manifests.map(async (file) => {
-      const json = await readJson(`${base}/${file}`, MANIFEST_TIMEOUT_MS, `manifest ${file}`);
-      if (json === null) {
-        skipped.push({ file, reason: 'fetch failed' });
+      const read = await readJson(`${base}/${file}`, MANIFEST_TIMEOUT_MS, `manifest ${file}`);
+      if (read.error) {
+        skipped.push({ file, reason: read.error });
         return;
       }
+      const json = read.json;
       const v = validateManifest(json);
       if (!v.ok || !v.manifest) {
         skipped.push({ file, reason: v.reason ?? 'invalid' });

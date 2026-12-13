@@ -43,6 +43,7 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import { Trigger } from './Menu';
+import { SURFACE } from './playerStyles';
 import { ProgressBar, type SkipWindow } from './ProgressBar';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { formatEpisodeNumber } from '@/lib/player/format';
@@ -897,7 +898,13 @@ const styles = StyleSheet.create({
     borderRadius: 38,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    // The disc used to be a flat 40% black with no edge, so on a dark frame it
+    // disappeared and only the glyph was left floating. A hairline plus the
+    // panel's own near-black makes it a surface: it reads on both a snow scene
+    // and a night scene, which is the whole test for player chrome.
+    backgroundColor: SURFACE.disc,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
   },
   
   playPressed: {
@@ -918,7 +925,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: 28,
-    backgroundColor: 'rgba(0,0,0,0.4)',
+    backgroundColor: SURFACE.disc,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
   },
   bottomWrap: {
     position: 'absolute',
@@ -952,7 +961,9 @@ const styles = StyleSheet.create({
     borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.12)',
+    backgroundColor: SURFACE.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
   },
   triggers: {
     flex: 1,
@@ -988,6 +999,8 @@ const styles = StyleSheet.create({
     borderRadius: 19,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: SURFACE.disc,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
   },
 });

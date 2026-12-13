@@ -72,7 +72,9 @@ import {
   mergeKitsuMeta,
   peekKitsuEpisodes,
   resolveKitsuEpisodes,
+  titleNames,
 } from '@/lib/media/kitsuEpisodes';
+import { PosterViewer } from '@/components/anime/PosterViewer';
 import { useNow } from '@/lib/ui/useNow';
 import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
 import { SearchField } from '@/components/ui/SearchField';
@@ -122,6 +124,8 @@ export default function AnimeDetailScreen() {
   const insets = useSafeAreaInsets();
   // The relations rail follows the tile design picked in settings.
   const tileStyle = useSetting('home.tileStyle');
+  /** The full-screen poster sheet. Opens on a tap of the poster. */
+  const [posterOpen, setPosterOpen] = useState(false);
 
   const [episodes, setEpisodes] = useState<EpisodeInfo[]>([]);
   /**
@@ -562,6 +566,24 @@ export default function AnimeDetailScreen() {
   );
 
   /**
+   * THE TITLE'S NAMES, as a stable array, for Kitsu's mapping fallback.
+   *
+   * AniList has no Kitsu mapping row for every title (Frieren is one), so the
+   * module searches Kitsu by name before it gives up on that title's artwork. A
+   * fresh array every render would re-fire the effect below, hence the memo.
+   */
+  const kitsuTitles = useMemo(() => titleNames(media?.title), [media?.title]);
+
+  /**
+   * THE POSTER SHEET'S ART: AniList's largest cover, and only that.
+   *
+   * The sheet is where the user looks at this picture on purpose, so it must be
+   * the same art the page shows. A different provider here means the poster can
+   * change identity between the page and the zoom.
+   */
+  const posterUri = media?.coverImage?.extraLarge ?? media?.coverImage?.large ?? null;
+
+  /**
    * THE KITSU FILL-IN, and why it is a separate effect rather than awaited
    * inside the episodes effect above.
    *
@@ -600,7 +622,12 @@ export default function AnimeDetailScreen() {
     // and the artwork appears when it arrives either way.
     let cancelled = false;
     const timer = setTimeout(() => {
-      void resolveKitsuEpisodes(animeId, visibleNums.split(',').map(Number)).then(() => {
+      void resolveKitsuEpisodes(
+        animeId,
+        visibleNums.split(',').map(Number),
+        kitsuTitles,
+        media?.idMal
+      ).then(() => {
         if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
       });
     }, EP_KITSU_DEBOUNCE_MS);
@@ -608,7 +635,7 @@ export default function AnimeDetailScreen() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [animeId, visibleNums]);
+  }, [animeId, visibleNums, kitsuTitles, media?.idMal]);
 
   /**
    * Where the Watch button goes, decided by the same authority as everything
@@ -859,7 +886,15 @@ export default function AnimeDetailScreen() {
                       { shadowColor: accent, shadowOpacity: 0.55, shadowRadius: 28, shadowOffset: { width: 0, height: 0 }, elevation: 12 },
                     ]}
                   >
-                    <View style={[styles.posterWrap, { backgroundColor: color.bg.elevated }]}>
+                    <Pressable
+                      onPress={() => setPosterOpen(true)}
+                      accessibilityRole="button"
+                      accessibilityLabel="View poster full screen"
+                      style={({ pressed }) => [
+                        styles.posterWrap,
+                        { backgroundColor: color.bg.elevated, opacity: pressed ? 0.9 : 1 },
+                      ]}
+                    >
                       <Image
                         // Same re-bind as the banner: the poster is in the same
                         // detached view and has the same failure mode.
@@ -872,8 +907,13 @@ export default function AnimeDetailScreen() {
                         transition={artEpoch === 0 ? 200 : 0}
                         cachePolicy="memory-disk"
                       />
-                    </View>
+                    </Pressable>
                   </LinearGradient>
+                  <PosterViewer
+                    visible={posterOpen}
+                    uri={posterUri}
+                    onClose={() => setPosterOpen(false)}
+                  />
 
                   {fmt || media.seasonYear ? (
                     <Text style={[styles.kicker, { color: accent }]}>
@@ -1104,8 +1144,7 @@ function useFocusBrowsing(media: MediaDetail | null, animeId: number) {
       if (!m) return;
       const cover = m.coverImage?.extraLarge ?? m.coverImage?.large;
       updateBrowsing(mediaTitle(m.title), {
-        artKey: `a${animeId}`,
-        artUrl: cover ?? '',
+          artUrl: cover ?? '',
         pageUrl: `https://anilist.co/anime/${animeId}`,
       });
     }, [animeId])
@@ -1116,7 +1155,6 @@ function useFocusBrowsing(media: MediaDetail | null, animeId: number) {
     if (!media) return;
     const cover = media.coverImage?.extraLarge ?? media.coverImage?.large;
     updateBrowsing(mediaTitle(media.title), {
-      artKey: `a${animeId}`,
       artUrl: cover ?? '',
       pageUrl: `https://anilist.co/anime/${animeId}`,
     });

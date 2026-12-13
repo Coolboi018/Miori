@@ -13,8 +13,8 @@ import {
 import { completeSignIn, completeSignOut } from '@/lib/auth/actions';
 import { useViewer } from '@/lib/auth/queries';
 import {
-  clearDiscordToken,
   clearPresence,
+  disconnectDiscord,
   fetchDiscordUser,
   gatewayStatus,
   getDiscordToken,
@@ -96,7 +96,7 @@ export default function AccountScreen() {
     // presence frame is cosmetic and the token is not, so a failure on the first
     // call must not leave the second one unrun.
     await clearPresence(true).catch(() => {});
-    await clearDiscordToken();
+    await disconnectDiscord();
     await setPresenceEnabled(false);
     setDuser(null);
     setPresenceOn(false);

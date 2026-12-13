@@ -214,7 +214,6 @@ export default function ExtensionsSettings() {
   const [draft, setDraft] = useState('');
   const [preview, setPreview] = useState<RepoPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
-  const [lastCheckedAt, setLastCheckedAt] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [msgIsError, setMsgIsError] = useState(false);
@@ -223,6 +222,12 @@ export default function ExtensionsSettings() {
     setRepos(getRepoStates());
     setInstalled(getInstalledSources());
   }, []);
+
+  // Derived from the repository records, not a page-local clock. A per-repo
+  // refresh, a pull-to-refresh and the launch sweep are all one fact — "when did
+  // this catalogue last answer" — so the hero cannot say "Not checked yet"
+  // above a repo card that says "2m ago".
+  const lastCheckedAt = repos.reduce((t, r) => Math.max(t, r.fetchedAt), 0);
 
   // The launch sweep can finish while this page is open, and a repo added on
   // another screen must appear here too — focus is the natural sync point.
@@ -264,7 +269,12 @@ export default function ExtensionsSettings() {
     await run('refresh', async () => {
       let added = 0;
       let updated = 0;
+      let removed = 0;
       const failed: string[] = [];
+      // Manifests that came back broken are reported here too. The page used to
+      // drop them on this path while the per-repo button showed them, so the two
+      // refresh buttons gave different answers about the same catalogue.
+      const skipped: { file: string; reason: string }[] = [];
       for (const url of repoUrls) {
         try {
           const result = await refreshRepo(url);
@@ -274,7 +284,8 @@ export default function ExtensionsSettings() {
           }
           added += result.added.length;
           updated += result.updated.length;
-          setLastCheckedAt(Date.now());
+          removed += result.removed.length;
+          skipped.push(...result.skipped);
         } catch {
           failed.push(repoName(url));
         }
@@ -285,14 +296,16 @@ export default function ExtensionsSettings() {
             (added || updated ? ` Saved ${plural(added + updated, 'change')}.` : ''),
           true
         );
-      } else if (added) {
-        say(
-          `${plural(added, 'new source')} added` +
-            (updated ? `, ${updated} updated` : '') +
-            ' — open Sources to turn it on.'
-        );
-      } else if (updated) {
-        say(`${plural(updated, 'source')} updated.`);
+      } else if (skipped.length) {
+        say(skippedMessage(skipped), true);
+      } else if (added || updated || removed) {
+        // A new source is installed and running the moment it arrives, so the
+        // sentence says so instead of telling the user to go and switch it on.
+        const bits: string[] = [];
+        if (added) bits.push(`${plural(added, 'new source')} added`);
+        if (updated) bits.push(`${plural(updated, 'source')} updated`);
+        if (removed) bits.push(`${plural(removed, 'source')} removed`);
+        say(`${bits.join(', ')}.`);
       } else {
         say('Catalogue is already up to date.');
       }
@@ -303,13 +316,16 @@ export default function ExtensionsSettings() {
     if (busy) return;
     await run(`refresh:${repo.url}`, async () => {
       const result = await refreshRepo(repo.url);
-      if (result) setLastCheckedAt(Date.now());
       if (!result) {
         say(`Could not reach ${repo.name} — no readable catalogue at that address.`, true);
       } else if (result.skipped.length) {
         say(skippedMessage(result.skipped, repo.name), true);
-      } else if (result.added.length) {
-        say(`${result.added.length} new source${result.added.length === 1 ? '' : 's'} in ${repo.name}.`);
+      } else if (result.added.length || result.removed.length) {
+        const bits: string[] = [];
+        if (result.added.length) bits.push(`${plural(result.added.length, 'new source')} added`);
+        if (result.updated.length) bits.push(`${plural(result.updated.length, 'source')} updated`);
+        if (result.removed.length) bits.push(`${plural(result.removed.length, 'source')} removed`);
+        say(`${bits.join(', ')} in ${repo.name}.`);
       } else if (result.updated.length) {
         say(`${plural(result.updated.length, 'source')} updated in ${repo.name}.`);
       } else {
@@ -927,10 +943,12 @@ export default function ExtensionsSettings() {
 /**
  * What to say about manifests a refresh could not take.
  *
- * "Needs a newer app" is its own sentence, because it is not an error the user
- * can fix here: the manifest is fine and a new build of Miori can run it. Saying
- * "could not be read" for that case sends them to the repository owner for
- * nothing.
+ * TWO KINDS, TWO SENTENCES. "Needs a newer app" is not an error the user can fix
+ * here: the manifest is fine and a new build of Miori can run it. "Could not be
+ * read" is a download that failed, and the cached copy is still in use.
+ *
+ * The old version appended "Update the app to get the new source" to BOTH, which
+ * sent anyone with one failed download to look for an update they did not need.
  */
 function skippedMessage(
   skipped: { file: string; reason: string }[],
@@ -938,15 +956,34 @@ function skippedMessage(
 ): string {
   const where = repoNameText ? ` in ${repoNameText}` : '';
   const newer = skipped.filter((s) => s.reason.startsWith('needs a newer app')).length;
-  const broken = skipped.length - newer;
+  const unreadable = skipped.length - newer;
   const parts: string[] = [];
   if (newer) {
     parts.push(
       `${plural(newer, 'source')} ${newer === 1 ? 'needs' : 'need'} a newer app build`
     );
   }
-  if (broken) parts.push(`${plural(broken, 'manifest')}${where} could not be read`);
-  return `${parts.join(' · ')}. Update the app to get the new ${newer === 1 ? 'source' : 'sources'}.`;
+  if (unreadable) {
+    const broken = skipped.filter((s) => !s.reason.startsWith('needs a newer app'));
+    const reasons = [...new Set(broken.map((s) => s.reason))].join(', ');
+    // THE FILE NAME, because that is the thing the repository owner has to fix:
+    // an index.json that lists a file the repository no longer has answers 404
+    // on every refresh, and "1 manifest" alone does not say which one.
+    const files = broken.map((s) => s.file).slice(0, 3).join(', ');
+    parts.push(`${files || plural(unreadable, 'manifest')}${where} could not be read (${reasons})`);
+  }
+  let text = `${parts.join(' · ')}.`;
+  if (newer) text += ` Update the app to get the new ${newer === 1 ? 'source' : 'sources'}.`;
+  if (unreadable) {
+    // A 404 cannot be fixed from this phone, and retrying it never helps: the
+    // repository still lists a file it no longer has. Say that, instead of
+    // sending the user round the refresh button.
+    const gone = skipped.some((s) => !s.reason.startsWith('needs a newer app') && s.reason === 'HTTP 404');
+    text += gone
+      ? ' The repository still lists a file it does not have — remove it from index.json.'
+      : ' The cached copy is still in use. Refresh again to retry.';
+  }
+  return text;
 }
 
 function SourceRow({

@@ -2,6 +2,8 @@
 // AniList progress sync lands here later; local resume works from day 1.
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { flagStillBlocks } from '@/lib/anilist/progress';
+
 const key = (animeId: number, ep: number) => `miori:pos:${animeId}:${ep}`;
 
 export async function loadPosition(animeId: number, ep: number): Promise<number> {
@@ -73,6 +75,11 @@ export async function loadPositions(
  * progress backwards), so clearing them would trade a cosmetic reset for a
  * real data-corruption window. Positions are local convenience; the flags are
  * a correctness mechanism.
+ *
+ * A reset no longer depends on them either: each flag now stores the value it
+ * reported and expires when AniList's own number drops below it (see
+ * `flagStillBlocks`), so setting a title back to episode 1 on AniList is
+ * enough to make the next watch sync again.
  */
 export async function clearAllResume(): Promise<void> {
   try {
@@ -86,17 +93,41 @@ export async function clearAllResume(): Promise<void> {
 
 const syncedKey = (animeId: number, ep: number) => `miori:synced:${animeId}:${ep}`;
 
-export async function isSynced(animeId: number, ep: number): Promise<boolean> {
+/**
+ * Was this episode already reported to AniList, and does that still hold?
+ *
+ * The stored value is the PROGRESS that was reported (see `flagStillBlocks`
+ * for why a bare '1' was wrong). Old flags hold '1' with no value; for those
+ * the episode itself is the value, which is exactly what `markSynced` used to
+ * mean, so nothing needs migrating.
+ *
+ * `current` is AniList's number for the title when the caller knows it — the
+ * watch screen reads it from the cached list entry. Omitted, the flag is
+ * trusted as before.
+ */
+export async function isSynced(
+  animeId: number,
+  ep: number,
+  current?: number | null
+): Promise<boolean> {
   try {
-    return (await AsyncStorage.getItem(syncedKey(animeId, ep))) === '1';
+    const raw = await AsyncStorage.getItem(syncedKey(animeId, ep));
+    if (raw == null) return false;
+    const reported = raw === '1' ? ep : Number(raw);
+    return flagStillBlocks(reported, current);
   } catch {
     return false;
   }
 }
 
-export async function markSynced(animeId: number, ep: number): Promise<void> {
+/** Record that this episode was reported, and at which progress. */
+export async function markSynced(
+  animeId: number,
+  ep: number,
+  progress?: number
+): Promise<void> {
   try {
-    await AsyncStorage.setItem(syncedKey(animeId, ep), '1');
+    await AsyncStorage.setItem(syncedKey(animeId, ep), String(progress ?? ep));
   } catch {
     /* ignore */
   }

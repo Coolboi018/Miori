@@ -13,6 +13,12 @@ import {
 } from './gateway';
 import { resolveArt } from './art';
 import { ACTIVITY_TYPE, APP_NAME, DISCORD_APP_ID } from './config';
+import {
+  clearOAuthSession,
+  getOAuthAccessToken,
+  hasOAuthSession,
+  revokeOAuthSession,
+} from './oauth';
 import { readSetting } from '@/lib/settings/store';
 
 const TOKEN_KEY = 'miori_discord_token';
@@ -64,7 +70,9 @@ const CACHE_TTL = 5000;
 let tokenCache: { v: string | null; at: number } | null = null;
 let enabledCache: { v: boolean; at: number } | null = null;
 
-export async function getDiscordToken(): Promise<string | null> {
+/** The legacy (account-token) credential. Kept separate so the OAuth session
+ * can be preferred without deleting the old login until it is retired. */
+async function getLegacyToken(): Promise<string | null> {
   if (tokenCache && Date.now() - tokenCache.at < CACHE_TTL) return tokenCache.v;
   try {
     const v = await SecureStore.getItemAsync(TOKEN_KEY);
@@ -75,22 +83,73 @@ export async function getDiscordToken(): Promise<string | null> {
   }
 }
 
-export async function saveDiscordToken(token: string): Promise<void> {
-  const t = token.trim().replace(/^"|"$/g, '');
-  if (!t) throw new Error('Empty token');
-  await SecureStore.setItemAsync(TOKEN_KEY, t);
-  tokenCache = { v: t, at: Date.now() };
-  notifyCredChange();
+/**
+ * The credential, formatted exactly as an HTTP `Authorization` value and as the
+ * gateway IDENTIFY token — the two are the same on purpose:
+ *   - OAuth grant  -> `Bearer <access>` (REST wants the scheme; IDENTIFY wants
+ *     the same string)
+ *   - legacy token -> the bare account token
+ * Callers that need the raw access token should use `getOAuthAccessToken`.
+ */
+export async function getDiscordToken(): Promise<string | null> {
+  const oauth = await getOAuthAccessToken();
+  if (oauth) return `Bearer ${oauth}`;
+  return getLegacyToken();
 }
 
-export async function clearDiscordToken(): Promise<void> {
+/** True while the sanctioned OAuth grant is the active credential. The
+ * account-wide status PATCH is not covered by its scopes, so callers skip it. */
+export async function isOAuthPresence(): Promise<boolean> {
+  return hasOAuthSession();
+}
+
+/** Drop only the legacy token (used when an OAuth login replaces it). */
+export async function clearLegacyDiscordToken(): Promise<void> {
   try {
     await SecureStore.deleteItemAsync(TOKEN_KEY);
   } catch {
     /* ignore */
   }
   tokenCache = { v: null, at: Date.now() };
+}
+
+export async function saveDiscordToken(token: string): Promise<void> {
+  const t = token.trim().replace(/^"|"$/g, '');
+  if (!t) throw new Error('Empty token');
+  await SecureStore.setItemAsync(TOKEN_KEY, t);
+  tokenCache = { v: t, at: Date.now() };
+  // A legacy login replaces the OAuth grant, so the two can never fight over
+  // which credential the gateway is using.
+  await clearOAuthSession();
   notifyCredChange();
+}
+
+export async function clearDiscordToken(): Promise<void> {
+  await clearLegacyDiscordToken();
+  await clearOAuthSession();
+  notifyCredChange();
+}
+
+/**
+ * Sign out of the active credential the right way.
+ *
+ * The legacy account token has to be invalidated with `/auth/logout` or the
+ * browser session re-authenticates silently; the OAuth grant is revoked at
+ * Discord's token endpoint so the authorization disappears from the user's
+ * "Authorized Apps" list instead of lingering until it expires.
+ */
+export async function disconnectDiscord(): Promise<void> {
+  try {
+    if (await hasOAuthSession()) {
+      await revokeOAuthSession();
+    } else {
+      const t = await getLegacyToken();
+      if (t) await logoutDiscordSession(t);
+    }
+  } catch {
+    /* best-effort — local wipe below is what actually matters */
+  }
+  await clearDiscordToken();
 }
 
 /**
@@ -192,7 +251,6 @@ export async function getLastDiscordUserId(): Promise<string | null> {
 /** Fire-and-forget from the player: enabled + token required, else silent.
  * Opens the lightweight gateway (online state + Watching activity). */
 export interface PresenceMedia {
-  artKey: string;
   artUrl: string;
   pageUrl: string;
   /** Label for the card's button. Defaults to "View Anime". */
@@ -264,17 +322,17 @@ function scheduleFrame(f: Frame): void {
  * belonging to a screen the user has already left knows to stand down. */
 let frameSeq = 0;
 
-/** Upload the poster and upgrade the activity with it — without holding the
- * frame pipeline.
+/** Apply the poster to the activity without holding the frame pipeline.
  *
- * This used to be awaited inline, which meant the upload (a real network round
- * trip to Discord, seconds on a phone, first time per anime) blocked the NEXT
- * screen's presence from being applied at all. That is the "details -> browsing
- * takes ages" symptom: you leave the details page, the outgoing screen is still
- * uploading its poster, and your new screen waits behind it. Detached, and
- * abandoned if the frame has since been superseded. */
+ * Nothing is uploaded any more — Discord proxies the URL itself (see
+ * `resolveArt`), so this resolves immediately. It stays detached and
+ * seq-guarded for the two reasons that still hold: the first frame must never
+ * wait on artwork, and a frame that has since been superseded must not
+ * re-assert its poster (the "back from the player, the episode is on my profile
+ * again" report). */
 function upgradeArt(
   token: string,
+  auth: 'oauth' | 'user',
   build: (largeImage: string) => PresenceActivity,
   media: PresenceMedia | undefined,
   seq: number
@@ -282,9 +340,9 @@ function upgradeArt(
   if (!media?.artUrl) return;
   void (async () => {
     try {
-      const largeImage = (await resolveArt(token, media.artKey, media.artUrl)) ?? undefined;
+      const largeImage = (await resolveArt(media.artUrl)) ?? undefined;
       if (!largeImage || seq !== frameSeq) return; // user already moved on
-      gatewayStart(token, build(largeImage));
+      gatewayStart(token, build(largeImage), auth);
     } catch {
       /* artwork is cosmetic */
     }
@@ -316,8 +374,12 @@ function browseClock(): number {
 
 async function applyFrame(f: Frame, seq: number): Promise<void> {
   if (!(await isPresenceEnabled())) return;
+  // Already formatted as an `Authorization` value: `Bearer <access>` for the
+  // sanctioned OAuth grant, the bare account token for the legacy path. The
+  // gateway IDENTIFY wants the same string, so one read serves both.
   const token = await getDiscordToken();
   if (!token) return;
+  const auth: 'oauth' | 'user' = (await hasOAuthSession()) ? 'oauth' : 'user';
 
   if (f.kind === 'idle') {
     // The release's blank card, applied through the SAME pipeline as every
@@ -338,7 +400,7 @@ async function applyFrame(f: Frame, seq: number): Promise<void> {
       ...(DISCORD_APP_ID ? { applicationId: DISCORD_APP_ID } : {}),
       sig: 'idle',
       tier: 'screen',
-    });
+    }, auth);
     lastSent = null;
     return;
   }
@@ -360,9 +422,9 @@ async function applyFrame(f: Frame, seq: number): Promise<void> {
       sig: `browse|${title ?? ''}`,
       tier: 'screen' as const,
     });
-    gatewayStart(token, frame());
+    gatewayStart(token, frame(), auth);
     lastSent = { kind: 'browse', ep: 0, playing: false, settled: true, bucket: 0 };
-    upgradeArt(token, frame, media, seq);
+    upgradeArt(token, auth, frame, media, seq);
     return;
   }
 
@@ -424,9 +486,9 @@ async function applyFrame(f: Frame, seq: number): Promise<void> {
   // Text frame goes out FIRST. Resolving artwork is a network round-trip
   // (external-assets upload) and gating the activity on it meant the
   // "Viewing -> Watching" switch waited on it — or never happened at all.
-  gatewayStart(token, frame());
+  gatewayStart(token, frame(), auth);
   lastSent = { kind: 'watch', ep, playing, settled: durMs > 0, bucket };
-  upgradeArt(token, frame, media, seq);
+  upgradeArt(token, auth, frame, media, seq);
 }
 
 /** Fire-and-forget from the player: enabled + token required, else silent.

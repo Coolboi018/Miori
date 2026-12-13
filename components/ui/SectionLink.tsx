@@ -31,7 +31,7 @@ export function SectionLink({
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={label}
-      radius={9999}
+      radius={9999} pressScale={0.05}
       style={[
         styles.link,
         {

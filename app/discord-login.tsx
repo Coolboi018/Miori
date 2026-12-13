@@ -1,313 +1,219 @@
-import { useEffect, useRef, useState } from 'react';
-import { font } from '@/lib/ui/tokens';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { WebView, type WebViewMessageEvent, type WebViewNavigation, type WebViewRef } from 'react-native-webview';
-import { fetchDiscordUser, getLastDiscordUserId, rememberDiscordUserId, saveDiscordToken, setPresenceEnabled } from '@/lib/presence/discord';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { font, radii, spacing } from '@/lib/ui/tokens';
+import { useTheme } from '@/lib/ui/useTheme';
+import { pushOnce } from '@/lib/nav/pushOnce';
+import { getLastDiscordUserId, rememberDiscordUserId, setPresenceEnabled } from '@/lib/presence/discord';
+import { connectDiscordOAuth } from '@/lib/presence/oauth';
 
-// Desktop UA — the proven ShonenX prototype captured with this on device.
-// The port below once shipped a MOBILE UA and capture died: Discord's
-// mobile-web build is a different surface that none of the grab strategies
-// were proven against. Desktop web renders fine (responsively) in the
-// phone-sized webview.
-const UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
-
-// THE capture mechanism (document-start, re-installed on every page load —
-// the `__mioriHooked` flag makes re-runs no-ops in the same document). This is
-// what the proven prototype actually did and what the first port DROPPED,
-// leaving only the fragile fallbacks: hook `fetch` + `XMLHttpRequest` and
-// take the token from (a) the `Authorization` header of any request and (b)
-// the `token` field of any /api/ JSON response — the login POST itself is
-// such a response, so a successful login hands us the token the same second.
-// Not dependent on localStorage layout or webpack internals, which is why it
-// survives Discord's client rebuilds.
-const HOOK_EARLY = `(function(){
-try{
-if(window.__mioriHooked) return;
-window.__mioriHooked=true;
-function post(o){try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}catch(e){}}
-function clean(t){
-try{t=String(t==null?'':t).replace(/^Bearer\\s+/i,'').replace(/"/g,'').trim();}catch(e){return null;}
-return t&&t.length>=30?t:null;
-}
-function send(t){
-var c=clean(t);
-if(!c||window.__mioriToken)return;
-var ok=false;
-try{window.ReactNativeWebView.postMessage(JSON.stringify({type:'discord-token',token:c}));ok=true;}catch(e){}
-if(ok)window.__mioriToken=c;
-}
-// A session may already exist (returning user, back-navigation): take it now.
-try{var t0=window.localStorage.getItem('token')||window.sessionStorage.getItem('token');if(t0)send(t0);}catch(e){}
-try{
-var of=window.fetch;
-if(of){
-window.fetch=function(){
-var args=arguments;
-var url='';
-try{url=String((args[0]&&args[0].url)||args[0]||'');}catch(e){}
-try{
-var hs=[];
-if(args[1]&&args[1].headers)hs.push(args[1].headers);
-if(args[0]&&args[0].headers)hs.push(args[0].headers);
-for(var i=0;i<hs.length;i++){
-var h=hs[i];
-if(!h)continue;
-if(typeof h.get==='function'){send(h.get('Authorization'));}
-else{send(h.Authorization||h.authorization);}
-}
-}catch(e){}
-var p=of.apply(this,args);
-try{
-if(url.indexOf('/api/')!==-1){
-p.then(function(res){
-try{res.clone().json().then(function(j){if(j&&j.token)send(j.token);}).catch(function(){});}catch(e){}
-}).catch(function(){});
-}
-}catch(e){}
-return p;
-};
-}
-}catch(e){}
-try{
-var _set=XMLHttpRequest.prototype.setRequestHeader;
-XMLHttpRequest.prototype.setRequestHeader=function(n,v){
-try{if(n&&String(n).toLowerCase()==='authorization')send(v);}catch(e){}
-return _set.apply(this,arguments);
-};
-var _open=XMLHttpRequest.prototype.open;
-XMLHttpRequest.prototype.open=function(){
-try{this.addEventListener('load',function(){
-try{
-if(!this.responseText)return;
-var j=JSON.parse(this.responseText);
-if(j&&j.token)send(j.token);
-}catch(e){}
-});}catch(e){}
-return _open.apply(this,arguments);
-};
-}catch(e){}
-}catch(e){}
-})();`;
-
-// Fallback poll from the RN side (ref timer survives SPA navigations).
-// Strategy 1: localStorage/sessionStorage `token`. Strategy 2: Discord's own
-// webpack getToken (module CACHE values only — never calling req() on
-// factories, which can run side-effectful modules). EVERY strategy is
-// failure-isolated and a `discord-nothing` report is ALWAYS posted at the
-// end: the first port wrapped everything in one try/catch on the webview
-// side, so a webpack throw killed the script before the report and the
-// status line stuck on "grabbing…" forever with nothing on screen telling
-// us why.
-const GRAB_ONCE = `(function(){
-function post(o){try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}catch(e){}}
-function clean(t){
-try{t=String(t==null?'':t).replace(/"/g,'').trim();}catch(e){return null;}
-return t&&t.length>=30?t:null;
-}
-try{
-try{
-var t=window.localStorage.getItem('token')||window.sessionStorage.getItem('token');
-t=clean(t);
-if(t){post({type:'discord-token',token:t});return;}
-}catch(e){}
-try{
-var w=window.webpackChunkdiscord_app;
-if(w&&w.push){
-var found=null;
-w.push([[Symbol()],{},function(req){
-try{
-var mods=Object.values(req.c||{});
-for(var i=0;i<mods.length;i++){
-try{
-var ex=mods[i]&&mods[i].exports;
-if(ex&&ex.default&&ex.default.getToken){found=ex.default.getToken();break;}
-if(ex&&ex.getToken){found=ex.getToken();break;}
-}catch(e){}
-}
-}catch(e){}
-}]);
-try{w.pop();}catch(e){}
-var f=clean(found);
-if(f){post({type:'discord-token',token:f});return;}
-}
-}catch(e){}
-var keys=[];
-try{keys=Object.keys(window.localStorage).slice(0,12);}catch(e){}
-post({type:'discord-nothing',url:String(location.href||''),keys:keys,hook:!!window.__mioriHooked});
-}catch(e){}
-})();`;
-
+// "Connect Discord" via OAuth2 + PKCE.
+//
+// The old screen loaded discord.com/login in a WebView and sniffed the account
+// token out of the app's network calls. That is a self-bot credential: it
+// grants the whole account and violates Discord's ToS. This screen instead
+// opens Discord's own consent page; the user approves a scoped grant
+// (`openid identify sdk.social_layer_presence`) and Discord redirects back via
+// `discord-<app id>:/authorize/callback`. No password is ever entered into
+// Miori, and the grant can be revoked from Discord → Authorized Apps.
+//
+// THE SURFACE. This is the one screen a new user sees before anything else
+// works, so it says what the permission is for and what it cannot reach, in the
+// app's own card language (surface + hairline). No Discord blurple: the palette
+// has no third hue, and the accent pill already reads as the primary action.
 export default function DiscordLoginScreen() {
   const router = useRouter();
+  const { color } = useTheme();
   const params = useLocalSearchParams<{ fresh?: string }>();
   const fresh = params.fresh === '1';
-  // In "switch account" mode, drop Discord's cached token from storage BEFORE
-  // the capture hook runs, so the old session can't be re-grabbed.
-  const hookEarly = fresh
-    ? `(function(){try{window.localStorage.removeItem('token');window.sessionStorage.removeItem('token');}catch(e){}})();${HOOK_EARLY}`
-    : HOOK_EARLY;
-  const [status, setStatus] = useState(
-    fresh ? 'Switching account — log in with the new one.' : 'Loading Discord… (log in below)'
-  );
+
+  const [status, setStatus] = useState(fresh ? 'Switching account…' : 'Connecting Discord…');
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [connected, setConnected] = useState(false);
   const done = useRef(false);
-  const captured = useRef(false);
-  const lastWatch = useRef('');
-  const webref = useRef<WebViewRef>(null);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Switch-account mode: drop Discord's cached session so the webview does not
-  // silently re-log-in as the previous account. localStorage alone is not
-  // enough — the session cookie survives and re-authenticates on its own.
-  useEffect(() => {
-    if (!fresh) return;
-    try {
-      (webref.current as any)?.clearCache?.(true);
-      (webref.current as any)?.clearFormData?.();
-    } catch {
-      /* best-effort */
-    }
-    try {
-      webref.current?.injectJavaScript(
-        `(function(){try{document.cookie.split(';').forEach(function(c){var e=c.split('=')[0].trim();document.cookie=e+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;domain=.discord.com';});}catch(e){}})();true;`
-      );
-    } catch {
-      /* best-effort */
-    }
-  }, [fresh]);
-
-  async function finishToken(token: string) {
+  const run = useCallback(async () => {
     if (done.current) return;
-    const t = token.trim().replace(/^"|"$/g, '');
-    if (t.length < 20) return;
-    done.current = true;
-    if (timer.current) clearInterval(timer.current);
-    setStatus('Saving…');
+    setBusy(true);
+    setError(null);
+    setStatus(fresh ? 'Switching account…' : 'Connecting Discord…');
     try {
-      const u = await fetchDiscordUser(t); // validates too
-      // Switch-account guard: if the captured token resolves to the account we
-      // just wiped, the logout/cookie cleanup failed and the webview silently
-      // re-authenticated as the OLD account. Saving it would make "switch"
-      // land right back where it started — refuse and tell the user why.
+      const user = await connectDiscordOAuth();
+
+      // Switch-account mode: if the consent flow comes back on the account we
+      // just disconnected, the browser session was still authenticated and the
+      // user did not actually switch. Say so instead of silently reconnecting.
       if (fresh) {
         const prev = await getLastDiscordUserId();
-        if (prev && prev === u.id) {
-          done.current = false;
+        if (prev && prev === user.id) {
           setError(
-            `Still logged in as ${u.global_name ?? u.username} — the old session survived the wipe. Log out below, then log in with the other account.`
+            `Still connected as ${user.global_name ?? user.username}. Sign out of Discord in your browser (or revoke Miori under Authorized Apps), then try again.`
           );
           setStatus('Switch account');
+          setBusy(false);
           return;
         }
       }
-      await saveDiscordToken(t);
-      await rememberDiscordUserId(u.id);
-      // A successful login means the user wants presence to work. Enable it so
-      // the gateway connects and the RPC card shows without a manual toggle.
+
+      done.current = true;
+      await rememberDiscordUserId(user.id);
+      // A completed authorization means the user wants presence to work.
       await setPresenceEnabled(true);
-      setStatus(`Logged in as ${u.global_name ?? u.username}`);
-      setTimeout(() => router.back(), 800);
-    } catch (e: any) {
-      done.current = false;
-      setError(String(e?.message ?? e));
-      setStatus('Login');
-    }
-  }
-
-  function grab() {
-    try {
-      webref.current?.injectJavaScript(GRAB_ONCE);
-    } catch {
-      /* ignore */
-    }
-  }
-
-  // Fallback poll every 2s until captured — the hook above is the instant
-  // path; this only has to win if the hook somehow missed the request burst.
-  useEffect(() => {
-    timer.current = setInterval(() => {
-      if (!done.current && !captured.current) grab();
-    }, 2000);
-    return () => {
-      if (timer.current) clearInterval(timer.current);
-    };
-  }, []);
-
-  function onMessage(raw: string) {
-    if (done.current) return;
-    let msg: any = null;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (msg?.type === 'discord-token' && msg.token) {
-      captured.current = true;
-      finishToken(String(msg.token));
-    } else if (msg?.type === 'discord-nothing') {
-      const keys = msg.keys?.length ? ' keys:[' + msg.keys.join(',') + ']' : '';
-      const line = 'Watching: ' + String(msg.url || '').slice(0, 60) + keys;
-      if (line !== lastWatch.current) {
-        lastWatch.current = line;
-        setStatus(line);
+      setStatus(`Connected as ${user.global_name ?? user.username}`);
+      setBusy(false);
+      setConnected(true);
+      setTimeout(() => router.back(), 900);
+    } catch (e) {
+      const msg = String((e as Error)?.message ?? e);
+      if (/cancel/i.test(msg)) {
+        // Closing the browser sheet is a normal outcome, not a failure.
+        router.back();
+        return;
       }
+      setError(msg);
+      setStatus('Discord sign-in');
+      setBusy(false);
     }
-  }
+  }, [fresh, router]);
 
-  function onNav(nav: WebViewNavigation) {
-    // Login success lands on /channels -> grab immediately.
-    if (!done.current && !captured.current && nav.url?.includes('discord.com/channels')) {
-      setStatus('Login detected, grabbing token…');
-      grab();
-    }
-  }
+  useEffect(() => {
+    void run();
+  }, [run]);
 
   return (
-    <View style={styles.container}>
-      <View style={styles.bar}>
-        <Text style={styles.barText} numberOfLines={4}>
-          {error ?? status}
-        </Text>
-        <Pressable style={styles.close} onPress={() => router.back()} hitSlop={8}>
-          <AppIcon name="close" size={18} color="#fff" />
-        </Pressable>
-      </View>
-      {done.current && status.startsWith('Logged in') ? (
-        <View style={styles.center}>
-          <ActivityIndicator size="large" />
-          <Text style={styles.ok}>{status}</Text>
+    <View style={[styles.container, { backgroundColor: color.bg.primary }]}>
+      <Pressable style={styles.close} onPress={() => router.back()} hitSlop={12} accessibilityRole="button">
+        <AppIcon name="close" size={20} color={color.text.secondary} />
+      </Pressable>
+
+      <View style={styles.center}>
+        <View
+          style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
+        >
+          <View style={[styles.pill, { backgroundColor: color.accent.muted }]}>
+            <AppIcon name="sparkles" size={12} color={color.text.secondary} />
+            <Text style={[styles.pillText, { color: color.text.secondary }]}>RICH PRESENCE</Text>
+          </View>
+
+          <Text style={[styles.title, { color: color.text.primary }]}>
+            {connected ? 'Discord connected' : fresh ? 'Switch Discord account' : 'Connect Discord'}
+          </Text>
+          <Text style={[styles.body, { color: color.text.secondary }]}>
+            Miori shows the anime you are watching on your Discord profile. It cannot read your
+            messages, friends or servers.
+          </Text>
+
+          <View style={styles.points}>
+            {['Updates while you watch', 'Remove it any time in Discord'].map((line) => (
+              <View key={line} style={styles.point}>
+                <AppIcon name="check" size={14} color={color.status.success} />
+                <Text style={[styles.pointText, { color: color.text.secondary }]}>{line}</Text>
+              </View>
+            ))}
+          </View>
+
+          <View style={[styles.divider, { backgroundColor: color.border.muted }]} />
+
+          <View style={styles.statusRow}>
+            {busy ? (
+              <ActivityIndicator size="small" color={color.text.secondary} />
+            ) : (
+              <AppIcon
+                name={error ? 'alert' : 'check'}
+                size={16}
+                color={error ? color.status.danger : color.status.success}
+              />
+            )}
+            <Text
+              style={[
+                styles.status,
+                { color: error ? color.status.danger : color.text.secondary },
+              ]}
+              numberOfLines={4}
+            >
+              {error ?? status}
+            </Text>
+          </View>
+
+          {!busy && !connected ? (
+            <Pressable
+              style={[styles.button, { backgroundColor: color.text.primary }]}
+              onPress={() => void run()}
+              accessibilityRole="button"
+            >
+              <Text style={[styles.buttonText, { color: color.bg.primary }]}>
+                {error ? 'Try again' : 'Open Discord'}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            style={styles.cancel}
+            onPress={() => router.back()}
+            accessibilityRole="button"
+          >
+            <Text style={[styles.cancelText, { color: color.text.muted }]}>
+              {connected ? 'Done' : 'Cancel'}
+            </Text>
+          </Pressable>
         </View>
-      ) : (
-        <WebView
-          ref={webref}
-          source={{ uri: 'https://discord.com/login' }}
-          onNavigationStateChange={onNav}
-          onMessage={(e: WebViewMessageEvent) => onMessage(e.nativeEvent.data)}
-          injectedJavaScriptBeforeContentLoaded={hookEarly}
-          injectedJavaScript={hookEarly}
-          domStorageEnabled
-          javaScriptEnabled
-          sharedCookiesEnabled={!fresh}
-          thirdPartyCookiesEnabled={!fresh}
-          cacheEnabled={!fresh}
-          userAgent={UA}
-          startInLoadingState
-          style={styles.web}
-        />
-      )}
+
+        {!busy && !connected ? (
+          <Pressable
+            style={styles.legacy}
+            onPress={() => pushOnce('/discord-login-legacy', fresh ? { fresh: '1' } : undefined)}
+            accessibilityRole="button"
+          >
+            <Text style={[styles.legacyText, { color: color.text.muted }]}>
+              Cannot connect? Use the old account-token login (unsupported)
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0b0b10', paddingTop: 48 },
-  bar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8 },
-  barText: { color: '#888', fontFamily: font.regular, fontSize: 12, flex: 1 },
-  close: { paddingHorizontal: 8, paddingVertical: 4 },
-  web: { flex: 1 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  ok: { color: '#4ade80', marginTop: 8 },
+  container: { flex: 1, paddingTop: 44 },
+  close: { position: 'absolute', top: 44, right: spacing.lg, padding: spacing.sm, zIndex: 2 },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xl },
+  card: {
+    width: '100%',
+    maxWidth: 380,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: spacing.xxl,
+  },
+  pill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.full,
+  },
+  pillText: { fontFamily: font.semibold, fontSize: 10, letterSpacing: 1.2 },
+  title: { fontFamily: font.bold, fontSize: 21, marginTop: spacing.lg },
+  body: { fontFamily: font.regular, fontSize: 13, lineHeight: 19, marginTop: spacing.sm },
+  points: { marginTop: spacing.lg, gap: spacing.sm },
+  point: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  pointText: { fontFamily: font.medium, fontSize: 12 },
+  divider: { height: StyleSheet.hairlineWidth, marginVertical: spacing.lg },
+  statusRow: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, minHeight: 20 },
+  status: { flex: 1, fontFamily: font.medium, fontSize: 12, lineHeight: 18 },
+  button: {
+    marginTop: spacing.lg,
+    borderRadius: radii.full,
+    paddingVertical: spacing.md,
+    alignItems: 'center',
+  },
+  buttonText: { fontFamily: font.semibold, fontSize: 15 },
+  cancel: { marginTop: spacing.md, alignItems: 'center', paddingVertical: spacing.xs },
+  cancelText: { fontFamily: font.medium, fontSize: 12 },
+  legacy: { marginTop: spacing.xxl, paddingVertical: spacing.sm },
+  legacyText: { fontFamily: font.regular, fontSize: 11, textAlign: 'center', lineHeight: 16 },
 });

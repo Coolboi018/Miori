@@ -83,6 +83,7 @@ import Animated, {
 
 import { CLOCK_FONT, UNKNOWN_CLOCK, formatClock } from '@/lib/player/format';
 import { scrubTarget } from '@/lib/player/scrub';
+import { SURFACE } from './playerStyles';
 import { font, radii } from '@/lib/ui/tokens';
 
 /**
@@ -920,7 +921,9 @@ const styles = StyleSheet.create({
     width: BUBBLE_HALF * 2,
     height: 24,
     borderRadius: 12,
-    backgroundColor: 'rgba(10,10,14,0.88)',
+    backgroundColor: SURFACE.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
     alignItems: 'center',
     justifyContent: 'center',
   },

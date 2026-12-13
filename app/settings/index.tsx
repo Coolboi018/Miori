@@ -3,20 +3,30 @@
 // The profile row + grouped category rows push to sub-pages; every control
 // lives on a sub-page so this screen renders almost nothing dynamic and stays
 // instant to open. Row data is a flat array; adding a category is one entry.
+//
+// HOW IT IS BUILT, AND WHY IT COSTS NOTHING TO LOOK LIKE THIS. There is no
+// animation on this screen and no blur. What makes it read as designed is
+// stacking: a static gradient glow behind the header, cards with a real
+// hairline and a larger radius, icon tiles with a lit top edge, and a type
+// scale where the title, the row label and the row hint are three clearly
+// different sizes. All of it is static views — the screen opens on the same
+// frame with or without the polish, which is the point on a page people open
+// often and never look at while it loads.
 
 import { Image } from 'expo-image';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useFocusEffect } from 'expo-router';
 import { pushOnce } from '@/lib/nav/pushOnce';
 import { useCallback, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/lib/ui/useTheme';
-import { font, radii, spacing } from '@/lib/ui/tokens';
+import { font, layout, radii, shadows, spacing } from '@/lib/ui/tokens';
 import { AppIcon, type AppIconName } from '@/components/ui/AppIcon';
 import { BackPlate } from '@/components/settings/BackPlate';
 import { useViewer } from '@/lib/auth/queries';
 import { getDiscordToken, fetchDiscordUser, type DiscordUser, updateBrowsing } from '@/lib/presence/discord';
-import { checkForUpdate, openUpdatePrompt } from '@/lib/updates/store';
+import { checkForUpdate, installedVersion, openUpdatePrompt } from '@/lib/updates/store';
 import { updateActionLabel, updateStatusLine } from '@/lib/updates/statusLine';
 import { useUpdateState } from '@/lib/updates/useUpdate';
 
@@ -142,6 +152,19 @@ export default function SettingsIndex() {
 
   return (
     <View style={[styles.container, { backgroundColor: color.bg.primary }]}>
+      {/* The glow. One static gradient behind the header and the profile card —
+          it gives the top of the page depth without a blur (see the note about
+          `expo-blur` in `NavBar`; the tint path is the low-end killer). It is
+          drawn once, never animated, and it sits behind content it cannot
+          intercept: `pointerEvents="none"`. */}
+      <LinearGradient
+        pointerEvents="none"
+        colors={[color.accent.muted, 'transparent']}
+        start={{ x: 0.1, y: 0 }}
+        end={{ x: 0.9, y: 1 }}
+        style={styles.glow}
+      />
+
       <View style={[styles.header, { paddingTop: insets.top + spacing.lg }]}>
         {/* The default press is the guarded `goBack` — landing on the tabs when
             this page was reached without history (see `lib/nav/back.ts`). */}
@@ -150,17 +173,32 @@ export default function SettingsIndex() {
       </View>
 
       <ScrollView contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}>
-        {/* Profile card — the Apple-ID row at the top of iOS settings. */}
+        {/* Profile card — the Apple-ID row at the top of iOS settings, lifted by
+            its own quiet gradient and a ring around the avatar. */}
         <Pressable
           onPress={() => pushOnce('/settings/accounts')}
           accessibilityRole="button"
           accessibilityLabel="Open accounts"
           style={({ pressed }) => [
             styles.profile,
-            { backgroundColor: color.bg.surface, opacity: pressed ? 0.7 : 1 },
+            {
+              borderColor: color.border.muted,
+              opacity: pressed ? 0.75 : 1,
+            },
           ]}
         >
-          <View style={[styles.avatar, { backgroundColor: color.accent.muted }]}>
+          <LinearGradient
+            colors={[color.bg.surfaceHover, color.bg.surface]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 0.7, y: 1 }}
+            style={StyleSheet.absoluteFill}
+          />
+          <View
+            style={[
+              styles.avatarRing,
+              { borderColor: color.border.muted, backgroundColor: color.accent.muted },
+            ]}
+          >
             {viewer?.avatar?.large ? (
               <Image
                 source={{ uri: viewer.avatar.large }}
@@ -185,8 +223,15 @@ export default function SettingsIndex() {
 
         {SECTIONS.map((section) => (
           <View key={section.title} style={styles.section}>
-            <Text style={[styles.sectionTitle, { color: color.text.muted }]}>{section.title.toUpperCase()}</Text>
-            <View style={[styles.card, { backgroundColor: color.bg.surface }]}>
+            <Text style={[styles.sectionTitle, { color: color.text.muted }]}>
+              {section.title.toUpperCase()}
+            </Text>
+            <View
+              style={[
+                styles.card,
+                { backgroundColor: color.bg.surface, borderColor: color.border.muted },
+              ]}
+            >
               {section.items.map((cat, i) => (
                 <Pressable
                   key={cat.key}
@@ -195,11 +240,25 @@ export default function SettingsIndex() {
                   accessibilityLabel={cat.title}
                   style={({ pressed }) => [
                     styles.row,
-                    i < section.items.length - 1 && styles.rowBorder,
-                    { opacity: pressed ? 0.6 : 1 },
+                    i < section.items.length - 1 && {
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: color.border.muted,
+                    },
+                    { opacity: pressed ? 0.65 : 1 },
                   ]}
                 >
+                  {/* The icon tile is the row's colour, so it gets the light too:
+                      a white wash from its top-left corner, one gradient per row,
+                      static. Flat saturated squares read as stickers next to a
+                      card that has depth; these read as part of it. */}
                   <View style={[styles.tile, { backgroundColor: cat.tile }]}>
+                    <LinearGradient
+                      pointerEvents="none"
+                      colors={['rgba(255,255,255,0.30)', 'rgba(255,255,255,0)']}
+                      start={{ x: 0, y: 0 }}
+                      end={{ x: 0.75, y: 1 }}
+                      style={StyleSheet.absoluteFill}
+                    />
                     <AppIcon name={cat.icon} size={17} color="#fff" />
                   </View>
                   <View style={styles.rowText}>
@@ -233,6 +292,13 @@ export default function SettingsIndex() {
             </View>
           </View>
         ))}
+
+        {/* The end of the list, said out loud. It is the only place on this
+            screen that names the build, and it stops the last card from looking
+            like the page was cut off. */}
+        <Text style={[styles.footer, { color: color.text.muted }]}>
+          Miori v{installedVersion()} · settings stay on this device
+        </Text>
       </ScrollView>
     </View>
   );
@@ -240,29 +306,83 @@ export default function SettingsIndex() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  header: { paddingHorizontal: spacing.lg, paddingBottom: spacing.sm },
-  title: { fontSize: 30, fontFamily: font.bold, marginTop: spacing.xs },
+  // Tall enough to sit under the header and the profile card, and out of the
+  // scroll view's way — it is a wash on the page, not part of the list.
+  glow: { position: 'absolute', top: 0, left: 0, right: 0, height: 300 },
+  header: { paddingHorizontal: layout.gutter, paddingBottom: spacing.sm },
+  title: { fontSize: 34, fontFamily: font.bold, letterSpacing: -0.8, marginTop: spacing.sm },
+
   profile: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    marginHorizontal: spacing.lg,
+    marginHorizontal: layout.gutter,
     marginTop: spacing.lg,
     padding: spacing.md,
-    borderRadius: radii.lg,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    // Clipped so the gradient follows the corners; the shadow is still the
+    // card's, which is why it lives on this box and not on an inner view.
+    overflow: 'hidden',
+    ...shadows.sm,
   },
-  avatar: { width: 52, height: 52, borderRadius: 26, overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  // The ring is a 1px border around a 56pt avatar — the same device the profile
+  // screen's hero uses, at the size a list row can carry.
+  avatarRing: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   profileText: { flex: 1, minWidth: 0 },
-  profileName: { fontSize: 18, fontFamily: font.semibold },
-  profileSub: { fontFamily: font.regular, fontSize: 13, marginTop: 2 },
-  section: { marginTop: spacing.lg },
-  sectionTitle: { fontSize: 11, fontFamily: font.bold, letterSpacing: 1.2, marginHorizontal: spacing.lg + 4, marginBottom: spacing.xs },
-  card: { marginHorizontal: spacing.lg, borderRadius: radii.lg, overflow: 'hidden' },
-  row: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingHorizontal: spacing.md, paddingVertical: spacing.md },
-  rowBorder: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: 'rgba(128,128,128,0.18)' },
-  tile: { width: 30, height: 30, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  profileName: { fontSize: 19, fontFamily: font.semibold, letterSpacing: -0.2 },
+  profileSub: { fontFamily: font.regular, fontSize: 12.5, marginTop: 3 },
+
+  section: { marginTop: spacing.xxl },
+  // Aligned to the card's edge plus the row's own inset, so the label, the card
+  // and the text inside it share one left edge.
+  sectionTitle: {
+    fontSize: 11,
+    fontFamily: font.bold,
+    letterSpacing: 1.4,
+    marginHorizontal: layout.gutter + 4,
+    marginBottom: spacing.sm,
+  },
+  card: {
+    marginHorizontal: layout.gutter,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md + 1,
+  },
+  tile: {
+    width: 32,
+    height: 32,
+    borderRadius: 9,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   rowText: { flex: 1, minWidth: 0 },
-  rowTitle: { fontSize: 16, fontFamily: font.medium },
-  rowHint: { fontFamily: font.regular, fontSize: 12, marginTop: 1 },
+  rowTitle: { fontSize: 15.5, fontFamily: font.medium, letterSpacing: -0.1 },
+  rowHint: { fontFamily: font.regular, fontSize: 12, lineHeight: 16, marginTop: 2 },
   rowAction: { fontSize: 13, fontFamily: font.semibold },
+
+  footer: {
+    marginTop: spacing.xxxl,
+    marginHorizontal: layout.gutter,
+    textAlign: 'center',
+    fontSize: 11,
+    fontFamily: font.medium,
+    letterSpacing: 0.2,
+  },
 });

@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, StyleSheet, View } from 'react-native';
 import { WebView, type WebViewMessageEvent, type WebViewRef, type WebViewErrorEvent, type WebViewHttpErrorEvent } from 'react-native-webview';
 import {
+  fetchDiscordUser,
   getDiscordToken,
+  isOAuthPresence,
   isPresenceEnabled,
   readPresenceChoice,
   setPresenceEnabled,
@@ -12,6 +14,7 @@ import { applyAccountStatus } from '@/lib/presence/accountStatus';
 import { subscribeSettings, readSetting } from '@/lib/settings/store';
 import {
   _bridgePending,
+  _noteAuthCheck,
   _onGatewayEvent,
   _registerPush,
   gatewayAttach,
@@ -19,6 +22,7 @@ import {
   gatewayRest,
   gatewayStop,
   gatewaySetStatus,
+  subscribeGatewayStatus,
 } from '@/lib/presence/gateway';
 
 // Invisible gateway socket host. Real Chromium networking survives what raw RN
@@ -39,7 +43,7 @@ const UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
 
 const GW_HTML = `<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;background:transparent"><script>
-var ws=null,token=null,activity=null,seq=null,sessionId=null,attemptResume=false,connectTimer=null,hbTimer=null,retryTimer=null,retryCount=0,manual=false,ready=false,refreshTimer=null,lastRx=0,hbInterval=30000,gen=0;
+var ws=null,token=null,activity=null,seq=null,sessionId=null,attemptResume=false,connectTimer=null,hbTimer=null,retryTimer=null,retryCount=0,manual=false,ready=false,refreshTimer=null,lastRx=0,hbInterval=30000,gen=0,oauth=false,authDead=false;
 function post(o){try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}catch(e){}}
 // Report the live session out to RN so it survives this page: a WebView
 // renderer killed by Android comes back with no memory of the socket, and RN
@@ -128,7 +132,12 @@ function open(){
 }
 function spawn(myGen){
   if(myGen!==gen)return;
-  try{ws=new WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');}catch(e){schedule();return;}
+  // Gateway version is part of the credential contract. The sanctioned OAuth
+  // (Social SDK "headless") session identifies with a Bearer token and minimal
+  // honest properties on v9, exactly like the reference client; the legacy
+  // account-token path keeps the v10 client-shaped identify it has always used.
+  var ver=oauth?9:10;
+  try{ws=new WebSocket('wss://gateway.discord.gg/?v='+ver+'&encoding=json');}catch(e){schedule();return;}
   lastRx=Date.now();
   post({kind:'phase',phase:'connecting'});
   // A CONNECTING socket that never opens (dead network mid-handshake) has no
@@ -178,8 +187,24 @@ function spawn(myGen){
         }else{
           // Discord 4009s a re-identify that lands too soon after a dirty close.
           // Identify is already delayed by schedule()'s backoff; identify now.
-          ws.send(JSON.stringify({op:2,d:{token:token,capabilities:30717,properties:{os:'Android',browser:'Chrome',device:'',system_locale:'en-US',browser_user_agent:'${UA}',browser_version:'126.0',os_version:'14',referrer:'',referring_domain:'',referrer_current:'',referring_domain_current:'',release_channel:'stable',client_build_number:361372,client_event_source:null},presence:payload(activity),compress:false,client_state:{guild_versions:{}}}}));
-          lastOp3Sent=Date.now();
+          var id={op:2,d:{token:token}};
+          if(oauth){
+            // The Social SDK's own headless identify: the scoped Bearer grant,
+            // the SDK's capability/intent bitfields, and honest client
+            // properties (no impersonation). Presence is NOT part of identify on
+            // this path — the OP3 goes out once READY lands.
+            id.d.capabilities=69680;
+            id.d.intents=952897536;
+            id.d.properties={os:'Android',browser:'Miori',device:'Android',browser_user_agent:'Miori',browser_version:'1.1.2',client_version:'1.1.2',client_build_number:1,native_build_number:1,release_channel:'unknown'};
+          }else{
+            id.d.capabilities=30717;
+            id.d.properties={os:'Android',browser:'Chrome',device:'',system_locale:'en-US',browser_user_agent:'${UA}',browser_version:'126.0',os_version:'14',referrer:'',referring_domain:'',referrer_current:'',referring_domain_current:'',release_channel:'stable',client_build_number:361372,client_event_source:null};
+            id.d.presence=payload(activity);
+            id.d.compress=false;
+            id.d.client_state={guild_versions:{}};
+          }
+          ws.send(JSON.stringify(id));
+          if(!oauth)lastOp3Sent=Date.now();
           post({kind:'phase',phase:'identified'});
         }
       }catch(e){schedule();}
@@ -191,6 +216,9 @@ function spawn(myGen){
       sessionId=m.d&&m.d.session_id?m.d.session_id:null;
       postSession();
       post({kind:'phase',phase:'ready'});
+      // OAuth identifies WITHOUT presence (see the identify branch), so the
+      // first card must be pushed as soon as the session is usable.
+      if(oauth)sendOp3(true);
     }
     else if(m.op===0&&m.t==='RESUMED'){
       // The op 6 landed on the SAME session, so the card Discord is already
@@ -222,7 +250,26 @@ function spawn(myGen){
       retryTimer=setTimeout(function(){retryTimer=null;if(!manual){retryCount=0;open();}},d);
     }
   };
-  ws.onclose=function(e){if(myGen!==gen)return;ready=false;if(hbTimer){clearInterval(hbTimer);hbTimer=null;}if(refreshTimer){clearInterval(refreshTimer);refreshTimer=null;}if(manual)return;post({kind:'phase',phase:'closed',code:(e&&e.code)||null});schedule();};
+  ws.onclose=function(e){
+    if(myGen!==gen)return;ready=false;
+    if(hbTimer){clearInterval(hbTimer);hbTimer=null;}
+    if(refreshTimer){clearInterval(refreshTimer);refreshTimer=null;}
+    if(manual)return;
+    var code=(e&&e.code)||null;
+    // 4004 = authentication failed. On the OAuth path this means the grant is
+    // dead, and every reconnect would 4004 again: stop here instead of looping,
+    // forget the session (a new login must IDENTIFY, not resume a dead one),
+    // and let RN tell the user to sign in again. A 'start' carrying a different
+    // token clears authDead (see the start handler).
+    if(oauth&&code===4004){
+      authDead=true;
+      sessionId=null;seq=null;
+      post({kind:'phase',phase:'closed',code:4004});
+      return;
+    }
+    post({kind:'phase',phase:'closed',code:code});
+    schedule();
+  };
   ws.onerror=function(){if(myGen!==gen)return;};
 }
 function beat(){try{if(ws&&ws.readyState===1)ws.send(JSON.stringify({op:1,d:seq}));}catch(e){}}
@@ -257,7 +304,7 @@ function sendOp3(force){
   }catch(e){}
 }
 function schedule(){
-  if(manual||!token)return;
+  if(manual||!token||authDead)return;
   // A retry is already queued (e.g. the randomised 4009 delay) — let it run
   // instead of overwriting it with the plain backoff.
   if(retryTimer)return;
@@ -288,7 +335,7 @@ function shutdown(){
   retire(dying,myGen,null);
 }
 function ensure(){
-  if(manual||!token)return;
+  if(manual||!token||authDead)return;
   if(ws&&ws.readyState===1){sendOp3(true);beat();return;}
   if(retryTimer){clearTimeout(retryTimer);retryTimer=null;}
   retryCount=0;
@@ -297,7 +344,8 @@ function ensure(){
 window.__miori=function(raw){
   var m;try{m=JSON.parse(raw);}catch(e){return;}
   if(m.t==='start'){
-    manual=false;token=m.token;activity=m.activity;
+    if(m.token!==token)authDead=false;
+    manual=false;token=m.token;activity=m.activity;oauth=(m.auth==='oauth');
     // A fresh page (Android killed the renderer) has no session of its own, but
     // RN remembered the one the previous page held. Adopt it so the very first
     // connect RESUMEs instead of IDENTIFYing a second session. Guarded: a page
@@ -332,6 +380,7 @@ post({kind:'wv-ready'});
 
 export function GatewayView() {
   const [token, setToken] = useState<string | null>(null);
+  const [oauth, setOauth] = useState(false);
   const webref = useRef<WebViewRef>(null);
 
   // Push bridge: stable across renders.
@@ -375,7 +424,13 @@ export function GatewayView() {
     const read = async () => {
       try {
         const t = await getDiscordToken();
-        if (!t) { if (live) setToken(null); return; }
+        if (!t) {
+          if (live) {
+            setToken(null);
+            setOauth(false);
+          }
+          return;
+        }
         /**
          * Auto-enable ONLY a session that predates the switch.
          *
@@ -394,8 +449,10 @@ export function GatewayView() {
           await setPresenceEnabled(true);
           on = true;
         }
+        const sanctioned = await isOAuthPresence();
         if (!live) return;
         setToken(on ? t : null);
+        setOauth(on && sanctioned);
       } catch {
         /* ignore */
       }
@@ -418,10 +475,30 @@ export function GatewayView() {
   // starts by applying whatever the selector currently demands.
   useEffect(() => {
     if (token) {
-      gatewayAttach(token);
-      void applyAccountStatus(token, readSetting('presence.status'));
+      gatewayAttach(token, oauth ? 'oauth' : 'user');
+      // settings-proto is a user-settings write, which the OAuth presence
+      // scopes do not grant. The status dot then comes from this session's OP3
+      // alone (see the selector effect below).
+      if (!oauth) void applyAccountStatus(token, readSetting('presence.status'));
     } else gatewayStop();
-  }, [token]);
+  }, [token, oauth]);
+
+  // 4004 says "authentication failed" without saying WHICH half failed: the
+  // grant, or the connection payload. One REST probe settles it. A live token
+  // means the grant is fine and the refusal came from the identify, so the
+  // Accounts row must not send the user to log in again for nothing. At most
+  // one probe per credential.
+  const authProbeRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!token || !oauth) return;
+    return subscribeGatewayStatus((s) => {
+      if (s.authState !== 'expired' || authProbeRef.current === token) return;
+      authProbeRef.current = token;
+      void fetchDiscordUser(token)
+        .then(() => _noteAuthCheck(true))
+        .catch(() => _noteAuthCheck(false));
+    });
+  }, [token, oauth]);
 
   // Re-assert the Discord status the moment the user changes it, so the
   // setting takes effect on the current session rather than on the next
@@ -437,13 +514,16 @@ export function GatewayView() {
         last = next;
         gatewaySetStatus(next);
         void (async () => {
+          // An OAuth grant cannot write the account-wide status proto, so the
+          // selector only moves this session's OP3 status in that mode.
+          if (oauth) return;
           const t = await getDiscordToken();
           if (t) await applyAccountStatus(t, next);
         })();
       }
     });
     return () => unsub();
-  }, []);
+  }, [oauth]);
 
   // Android freezes the WebView's timers while the app is backgrounded, so the
   // page's own reconnect backoff never fires and Discord shows us offline the

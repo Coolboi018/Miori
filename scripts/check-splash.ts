@@ -42,6 +42,14 @@
  *      phone the native exit fade covered a half-drawn mark — the intro is
  *      960ms now, and nothing may hide the splash before it has elapsed.
  *
+ *   6. "THE LOADING LIGHT IS TOO THIN AND TOO FAST." The idle rim was a
+ *      4.5-unit comet — under one pixel on a 168 dp icon — doing a circuit of
+ *      the contour every 1600 ms, which reads as a racing car. The idle is two
+ *      layers on one contour now (a sharp 8-unit rim over a 24-unit halo) and a
+ *      circuit takes 2600 ms. Pinned: the halo must be at least 2.5x the rim,
+ *      its spill must stay inside the mask, and the lap must not be faster than
+ *      2200 ms.
+ *
  * Offline: reads the XML/TS/JS files, samples the vector paths, no device.
  * Run with:  npx tsx scripts/check-splash.ts
  */
@@ -92,7 +100,15 @@ const numeric = (src: string, name: string, fallback = 0): number => {
 
 const DRAWABLE = 'Logo/ic_miori_logo.xml';
 const AVD = 'Logo/avd_miori_logo.xml';
-const ANIMATOR_FILES = ['Logo/miori_stroke.xml', 'Logo/miori_fill.xml', 'Logo/miori_scale.xml'];
+// Order matters: the stroke file comes first, so the lap rules below read the
+// rim's own trims rather than the halo's copy of them. The glow file is last on
+// purpose — it must travel with the rim, never instead of it.
+const ANIMATOR_FILES = [
+  'Logo/miori_stroke.xml',
+  'Logo/miori_fill.xml',
+  'Logo/miori_scale.xml',
+  'Logo/miori_glow.xml',
+];
 
 const drawable = read(DRAWABLE);
 const avd = read(AVD);
@@ -240,16 +256,31 @@ check(
 // it at any frame. Whatever is not animated away must therefore be correct.
 console.log('\n[native splash static state]');
 
-check('the fill is visible without animation', attr(drawable, 'fillAlpha') === '1', attr(drawable, 'fillAlpha'));
+/**
+ * The attributes of ONE named path.
+ *
+ * The drawable carries the contour TWICE now — the sharp rim (`logo_stroke`) and
+ * the wide faint halo (`logo_glow`) — so "the first strokeAlpha in the file" is
+ * no longer the outline's. Every rule about the finished mark must name its path.
+ */
+const pathAttrs = (name: string) => {
+  const start = drawable.indexOf(`android:name="${name}"`);
+  const end = start < 0 ? start : drawable.indexOf('/>', start);
+  return start < 0 || end < 0 ? '' : drawable.slice(start, end);
+};
+const strokeAttrs = pathAttrs('logo_stroke');
+const fillAttrs = pathAttrs('logo_fill');
+
+check('the fill is visible without animation', attr(fillAttrs, 'fillAlpha') === '1', attr(fillAttrs, 'fillAlpha'));
 check(
   'the outline is GONE without animation (the finished logo has no outline)',
-  attr(drawable, 'strokeAlpha') === '0',
-  attr(drawable, 'strokeAlpha')
+  attr(strokeAttrs, 'strokeAlpha') === '0',
+  attr(strokeAttrs, 'strokeAlpha')
 );
 check(
   'the outline path is fully trimmed without animation',
-  attr(drawable, 'trimPathEnd') === '1',
-  attr(drawable, 'trimPathEnd')
+  attr(strokeAttrs, 'trimPathEnd') === '1',
+  attr(strokeAttrs, 'trimPathEnd')
 );
 check(
   'the group sits at its final scale without animation',
@@ -345,13 +376,14 @@ check(
   );
   check(
     'the plugin copies every file the AVD references into the generated project',
-    ['ic_miori_logo.xml', 'miori_fill.xml', 'miori_scale.xml', 'miori_stroke.xml'].every((f) =>
+    ['ic_miori_logo.xml', 'miori_fill.xml', 'miori_scale.xml', 'miori_stroke.xml', 'miori_glow.xml'].every(
+      (f) =>
       plugin.includes(f)
     )
   );
 }
 check(
-  'the AVD plays the three animators it was built for',
+  'the AVD plays every animator it was built for',
   /@drawable\/ic_miori_logo/.test(avd) &&
     ['logo_stroke', 'logo_fill', 'logo_group'].every((name) =>
       new RegExp(`android:name="${name}"`).test(avd)
@@ -497,6 +529,78 @@ check(
     `${attr(lastRetract, 'valueTo')} vs ${lapEnd ? attr(lapEnd.block, 'valueFrom') : '-'}`
   );
 }
+// ═══ 9 DEC: THE IDLE IS A BEAM, NOT A RACING HAIRLINE ═══
+//
+// "The stroke fill looks good, but the loading one is too thin and so fast it is
+// a racing car around the border." Weight and speed are two separate rules: a
+// light with body reads as calm, and no light reads as calm while a hairline
+// finishes a circuit of a dense contour in a second and a half.
+console.log('\n[native splash idle weight]');
+{
+  const strokeWidthOf = (name: string) =>
+    Number(
+      new RegExp(`android:name="${name}"[\\s\\S]{0,400}?android:strokeWidth="([\\d.]+)"`).exec(
+        drawable
+      )?.[1]
+    );
+  const core = strokeWidthOf('logo_stroke');
+  const glow = strokeWidthOf('logo_glow');
+  check(
+    'the idle light carries a soft halo layer on the same contour',
+    Number.isFinite(glow),
+    `glow=${glow}`
+  );
+  check(
+    '…the halo is much wider than the sharp rim, so the travelling light has body',
+    glow >= core * 2.5,
+    `glow ${glow} vs rim ${core}`
+  );
+  check(
+    '…the halo’s own spill still fits inside the circular mask',
+    ink.maxR * fit + (glow * fit) / 2 <= MASK_RADIUS,
+    `${(ink.maxR * fit + (glow * fit) / 2).toFixed(1)} vs mask radius ${MASK_RADIUS.toFixed(1)}`
+  );
+  check(
+    '…and it is invisible without animation, so a skipped run shows the plain mark',
+    /android:name="logo_glow"[\s\S]{0,400}?android:strokeAlpha="0"/.test(drawable)
+  );
+  const glowLoops = animators('Logo/miori_glow.xml').filter((b) => attr(b, 'repeatCount') === '-1');
+  const lapMs = Math.max(...glowLoops.map((b) => numeric(b, 'duration')));
+  const rimEnd = animators('Logo/miori_stroke.xml').find(
+    (b) => attr(b, 'propertyName') === 'trimPathEnd' && attr(b, 'repeatCount') === '-1'
+  );
+  check(
+    'the halo travels the SAME window as the rim, starting on the intro’s last frame',
+    ['trimPathStart', 'trimPathEnd'].every((prop) =>
+      glowLoops.some(
+        (b) =>
+          attr(b, 'propertyName') === prop &&
+          numeric(b, 'startOffset') === SPLASH.nativeAnimationMs &&
+          numeric(b, 'duration') === lapMs
+      )
+    )
+  );
+  check(
+    '…same segment length as the rim, or the halo would trail behind the head',
+    !!rimEnd &&
+      glowLoops
+        .filter((b) => attr(b, 'propertyName') === 'trimPathEnd')
+        .every(
+          (b) =>
+            numeric(b, 'valueFrom') === numeric(rimEnd, 'valueFrom') &&
+            numeric(b, 'valueTo') === numeric(rimEnd, 'valueTo')
+        )
+  );
+  check(
+    '…and the lap is SLOW: a light that circles the border faster than 2.2s reads as a racing car',
+    lapMs >= 2200,
+    `${lapMs}ms per circuit`
+  );
+  check(
+    'the AVD plays the halo it was built for',
+    /android:name="logo_glow"/.test(avd) && avd.includes('@animator/miori_glow')
+  );
+}
 {
   // The seam, not just its position: the loop's first frame must be the value
   // the settle left behind, or the halo snaps brighter/darker as it starts.
@@ -586,6 +690,6 @@ console.log('\n[the intro cannot be truncated]');
 console.log(
   failures
     ? `\n${failures} failed\n`
-    : '\nall passed — the splash logo is complete inside Android’s circular mask, finishes inside the animation budget, shows the finished mark when the animation is skipped, draws and fills as one move, breathes with a rim light instead of pulsing the artwork, is never cut by a fast JS start, and does not make Expo Go warn about a screen it cannot customise\n'
+    : '\nall passed — the splash logo is complete inside Android’s circular mask, finishes inside the animation budget, shows the finished mark when the animation is skipped, draws and fills as one move, breathes with a rim light instead of pulsing the artwork, is never cut by a fast JS start, its idle is a slow beam with body instead of a racing hairline, and Expo Go is not asked to customise a screen it cannot\n'
 );
 process.exit(failures ? 1 : 0);

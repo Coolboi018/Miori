@@ -1041,9 +1041,11 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 }
 
 /**
- * THE WAITING STATE, and it BREATHES — same reason `HomeSkeleton` breathes and for
- * the same reason, which is that a request is in flight and the JS thread is about
- * to be busy.
+ * THE WAITING STATE, and it BREATHES. This is the one skeleton in the app that
+ * pulses rather than sweeps, and the reason is what it is standing in for: this
+ * sheet's plates are 9px text lines, and a band crossing a line that thin reads
+ * as a flicker rather than as light. The motion still has to live off the JS
+ * thread, because a request is in flight and that thread is about to be busy.
  *
  * Shaped like the real sections — a couple of text lines and a ruled row — rather
  * than as three bars floating in space, so the layout does not visibly rearrange

@@ -9,7 +9,7 @@ import type { EpisodeInfo, Extension, ExtensionMatch, SubtitleTrack, WatchSource
 import { fetchJson, fetchText, fetchTimed } from '../fetch';
 import { getTool, hasTool, renderTemplate } from '../tools';
 import { validateManifest } from './schema';
-import { htmlEpisodes, runSteps, type ManifestHtml, type ManifestStep } from './steps';
+import { base64ToText, htmlEpisodes, runSteps, type ManifestHtml, type ManifestStep } from './steps';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
@@ -43,7 +43,8 @@ interface MfResolve {
   headers?: MfHeaders;
   /** Multi-request chain; `stream` reads its last body. */
   steps?: ManifestStep[];
-  stream?: { jsonPath?: string; regex?: string };
+  stream?: { jsonPath?: string; regex?: string; /** The value is base64 of the
+   *  real URL (HiAnime's `data-hash`) — decode it before use. */ decode?: 'base64' };
   /** The `stream` value is an EMBED page, not a file: expand it with this tool
    *  (e.g. "mega-embed") into url + subtitles + skip markers. */
   embed?: string;
@@ -104,6 +105,10 @@ function baseVars(
     idMal: idMal ?? anilistId,
     title: encodeURIComponent(title),
     titleRaw: title,
+    // Every known name, unit-separator joined. A search result is picked by the
+    // best of these, not by the first: an anime whose only match is its English
+    // name would otherwise lose to a mini-anime with the romaji.
+    titleList: titles.join('\u0001'),
   };
 }
 
@@ -309,6 +314,10 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
     }
     if (typeof streamUrl !== 'string' || !streamUrl) {
       throw new Error(`${id}: no stream url`);
+    }
+    if (r.stream?.decode === 'base64') {
+      streamUrl = base64ToText(streamUrl);
+      if (!streamUrl) throw new Error(`${id}: bad base64 stream`);
     }
     // Embed: the url above is a player page, and one compiled-in tool knows how
     // to turn it into a file. Anonymous source descriptor, same shape as a

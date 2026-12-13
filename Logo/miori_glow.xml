@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    THE GLOW — the halo of the idle light. 9 Dec.
+
+    WHY THIS FILE EXISTS. The 5 Dec lap was a 15% white comet on a 4.5-unit
+    stroke, one circuit every 1600 ms. On a 168 dp splash icon a 4.5-unit stroke
+    is under one pixel, so the report was exact: "it is too thin, and it is so
+    fast it is like a racing car around the border". Both faults are weight, not
+    path: a light with body reads as calm even at the same speed.
+
+    So the idle is now a BEAM, in two layers on one contour:
+      • `logo_stroke` (miori_stroke.xml) — the sharp core, widened to 8 units as
+        the rim gathers. This is the head.
+      • `logo_glow` (this file) — the same path at 24 units and about a quarter
+        of the alpha. This is the halo around that head.
+    Both layers use the SAME trim window (0 → 0.22 ahead) and the SAME 2600 ms
+    lap, so they move as one object. Android cannot stroke one path twice, which
+    is why the drawable carries the contour twice.
+
+    THE RISE (760 - 960 ms). The core rim retracts from the full outline to the
+    22% stub between 760 and 960 ms; this glow fades up on that same stub in the
+    same window, so the bright closing line becomes a soft band of light instead
+    of popping out. That is the answer to "make the flow after the stroke fill
+    smooth": the hand-off is a cross-fade on one place of the path, not two
+    separate animations.
+
+    THE LAP (960 ms → forever), 2600 ms per circuit: 38% slower than the 5 Dec
+    lap, with a longer segment (22% of the contour instead of 15%). `restart` on
+    both trims, because a reversed lap runs backwards every other pass. Seamless
+    because the path is closed — trim 0 and trim 1 are the same pixel (see the
+    header of `miori_stroke.xml`).
+
+    THE BREATH. Alpha 0.22 ↔ 0.34 over one lap (`reverse`), so the beam swells
+    as it travels and never flickers: the mark underneath is unchanged, only the
+    light on its edge moves. No animator here touches the fill or the group.
+
+    Every one-shot animator ends at 960 ms, so the intro still finishes inside
+    Android's ~1000 ms budget, and every loop starts exactly at 960 ms, so
+    `scripts/check-splash.ts` can assert there is no jump at the seam.
+-->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:ordering="together">
+
+    <!-- 1) the halo rises on the stub the core rim retracts to: 760 - 960 ms -->
+    <objectAnimator
+        android:propertyName="strokeAlpha"
+        android:valueFrom="0"
+        android:valueTo="0.22"
+        android:valueType="floatType"
+        android:startOffset="760"
+        android:duration="200"
+        android:interpolator="@android:interpolator/fast_out_slow_in" />
+
+    <!-- 2-3) the lap: the SAME window as the core, so the two travel together -->
+    <objectAnimator
+        android:propertyName="trimPathStart"
+        android:valueFrom="0"
+        android:valueTo="1"
+        android:valueType="floatType"
+        android:startOffset="960"
+        android:duration="2600"
+        android:repeatCount="-1"
+        android:repeatMode="restart"
+        android:interpolator="@android:interpolator/linear" />
+
+    <objectAnimator
+        android:propertyName="trimPathEnd"
+        android:valueFrom="0.22"
+        android:valueTo="1"
+        android:valueType="floatType"
+        android:startOffset="960"
+        android:duration="2600"
+        android:repeatCount="-1"
+        android:repeatMode="restart"
+        android:interpolator="@android:interpolator/linear" />
+
+    <!-- 4) the halo swells once per lap: `valueFrom` is the rise's `valueTo` -->
+    <objectAnimator
+        android:propertyName="strokeAlpha"
+        android:valueFrom="0.22"
+        android:valueTo="0.34"
+        android:valueType="floatType"
+        android:startOffset="960"
+        android:duration="2600"
+        android:repeatCount="-1"
+        android:repeatMode="reverse"
+        android:interpolator="@android:interpolator/accelerate_decelerate" />
+
+</set>

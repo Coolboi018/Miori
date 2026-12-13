@@ -11,6 +11,32 @@ import { StyleSheet } from 'react-native';
 
 import { font, radii } from '@/lib/ui/tokens';
 
+/**
+ * THE PLAYER'S SURFACE LANGUAGE — one place, so every chip agrees.
+ *
+ * These are the SAME values the floating tab pill uses (`app/(tabs)/_layout.tsx`,
+ * `PILL_STOPS` / `PILL_BORDER`) and the same alpha the settings card gives its
+ * group rows. Before this the player had four near-identical greys living in
+ * four files, and they had already drifted: chips at 0.10 flat with no edge,
+ * round buttons at 0.12, the panel at a solid #0E0E14 with a 0.24 top hairline.
+ * A hairline edge is what makes a translucent chip read as a chip on top of a
+ * bright frame instead of a hole in it, and it costs one style property.
+ *
+ * `card` is the opaque base for the docked panels. Opaque on purpose — see the
+ * warning in `SettingsPanel.tsx`: a translucent, rounded, elevated card clipped
+ * its children to nothing on Android.
+ */
+export const SURFACE = {
+  fill: 'rgba(255,255,255,0.10)',
+  fillActive: 'rgba(255,255,255,0.20)',
+  fillPressed: 'rgba(255,255,255,0.26)',
+  edge: 'rgba(255,255,255,0.14)',
+  edgeSoft: 'rgba(255,255,255,0.10)',
+  card: '#0E0E14',
+  /** The disc behind the centre transport. Darker than a chip: it sits on faces. */
+  disc: 'rgba(14,14,20,0.55)',
+} as const;
+
 export const styles = StyleSheet.create({
   root: {
     flex: 1,
@@ -43,7 +69,9 @@ export const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: radii.full,
-    backgroundColor: 'rgba(255,255,255,0.18)',
+    backgroundColor: SURFACE.fillActive,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edge,
   },
   skipPressed: {
     opacity: 0.65,

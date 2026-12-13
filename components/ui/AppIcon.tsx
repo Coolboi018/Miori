@@ -48,6 +48,7 @@ import Compass from 'lucide-react-native/icons/compass';
 import ChevronDown from 'lucide-react-native/icons/chevron-down';
 import Check from 'lucide-react-native/icons/check';
 import RotateCcw from 'lucide-react-native/icons/rotate-ccw';
+import RefreshCw from 'lucide-react-native/icons/refresh-cw';
 import Grid2x2 from 'lucide-react-native/icons/grid-2x2';
 import Rows3 from 'lucide-react-native/icons/rows-3';
 import SlidersHorizontal from 'lucide-react-native/icons/sliders-horizontal';
@@ -148,6 +149,8 @@ const ICONS = {
   bookmark: Bookmark,
   /** "Reset", next to the filter pills. */
   reset: RotateCcw,
+  /** Re-fetch a catalogue / refresh a list on demand. */
+  refresh: RefreshCw,
   /** Browse layout: 3-up tiles. */
   layoutThree: Grid2x2,
   /** Browse layout: rows. */

@@ -661,6 +661,11 @@ function RootLayoutNav() {
         />
         <Stack.Screen name="login" options={{ title: 'AniList login', headerShown: false }} />
         <Stack.Screen name="discord-login" options={{ title: 'Discord login', headerShown: false }} />
+        <Stack.Screen
+          name="discord-login-legacy"
+          options={{ title: 'Discord login (legacy)', headerShown: false }}
+        />
+        <Stack.Screen name="authorize/callback" options={{ headerShown: false }} />
       </Stack>
       {/* A single, non-blocking "No connection" pill. Above the Stack so it
           survives a route change, hidden on the player where its own pill is

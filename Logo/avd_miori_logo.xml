@@ -7,6 +7,10 @@
         android:animation="@animator/miori_stroke" />
 
     <target
+        android:name="logo_glow"
+        android:animation="@animator/miori_glow" />
+
+    <target
         android:name="logo_fill"
         android:animation="@animator/miori_fill" />
 

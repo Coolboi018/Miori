@@ -38,11 +38,25 @@ export interface GatewayStatus {
   lastError: string | null;
   phase: string;
   lastStatus: string | null;
+  /** Credential health after a 4004 close ("authentication failed") on the
+   * OAuth path, refined by the REST probe in the presence host:
+   *  - `ok`       nothing refused.
+   *  - `expired`  the grant is dead (the probe 401'd, or has not answered yet).
+   *  - `rejected` the token IS valid, so the refusal came from the connection
+   *               itself (the identify payload) and logging in again cannot
+   *               help. The row must not send the user round that loop. */
+  authState: 'ok' | 'expired' | 'rejected';
 }
+
+/** Which credential the page is holding. `oauth` is the scoped Discord grant
+ * (IDENTIFY token is `Bearer …`, honest client properties, gateway v9); `user`
+ * is the legacy account token the old login produced. */
+export type GatewayAuth = 'oauth' | 'user';
 
 interface Desired {
   token: string;
   activity: PresenceActivity;
+  auth: GatewayAuth;
 }
 
 let desired: Desired | null = null;
@@ -78,10 +92,11 @@ void (async () => {
 /** The `start` frame, carrying the remembered session so a freshly (re)loaded
  * page can resume rather than identify. The page ignores it when it still has
  * its own session, so a live page is never overwritten by a stale copy. */
-function startMessage(token: string, activity: PresenceActivity): object {
+function startMessage(token: string, activity: PresenceActivity, auth: GatewayAuth): object {
   return {
     t: 'start',
     token,
+    auth,
     activity,
     ...(lastSession ? { sessionId: lastSession.id, seq: lastSession.seq } : {}),
   };
@@ -139,6 +154,7 @@ let status: GatewayStatus = {
   lastError: null,
   phase: 'idle',
   lastStatus: null,
+  authState: 'ok',
 };
 
 const statusListeners = new Set<(s: GatewayStatus) => void>();
@@ -215,7 +231,7 @@ function emit(activity: PresenceActivity, sig: string) {
   // Always a full 'start': the page needs the token when the socket is not up
   // yet, and it opens the socket itself when it is. Carries the remembered
   // session so a re-created page re-attaches instead of identifying.
-  push(startMessage(desired.token, activity));
+  push(startMessage(desired.token, activity, desired.auth));
 }
 
 function scheduleOp3(activity: PresenceActivity, sig: string, gap: number) {
@@ -244,6 +260,11 @@ export type GatewayTone = 'off' | 'connecting' | 'ready';
 /** Friendly one-liner for the row's hint. Covers every phase the transport
  * can emit, including the `"<best> → closed"` format `_onGatewayEvent` writes. */
 export function gatewayHint(s: GatewayStatus): string {
+  // A refused credential is not a transport problem, so say what the user can
+  // do — and only say "log in again" when that would actually help. Retrying
+  // cannot: Discord answers 4004 to every attempt on the same token.
+  if (s.authState === 'expired') return 'Discord sign-in expired — log in again';
+  if (s.authState === 'rejected') return 'Discord refused the connection — your sign-in is fine';
   let state: string;
   if (s.phase === 'closed' || s.phase.endsWith(' → closed')) {
     state = s.lastCode != null ? `Disconnected (code ${s.lastCode})` : 'Disconnected';
@@ -312,7 +333,7 @@ export function _onGatewayEvent(ev: {
     bridgeReady = true;
     if (desired && pushImpl) {
       try {
-        pushImpl(JSON.stringify(startMessage(desired.token, desired.activity)));
+        pushImpl(JSON.stringify(startMessage(desired.token, desired.activity, desired.auth)));
       } catch {
         /* ignore */
       }
@@ -346,21 +367,39 @@ export function _onGatewayEvent(ev: {
       ready: p === 'ready' ? true : p === 'closed' ? false : status.ready,
       lastCode: ev.code ?? (p === 'closed' ? status.lastCode : null),
       lastError: ev.error ?? null,
+      // 4004 = authentication failed, but which half is not known yet: the
+      // grant may be dead, or the identify may be refused. `expired` is the
+      // safe first answer (it stops the user from retrying), and the presence
+      // host's REST probe refines it through `_noteAuthCheck`. Sticky until a
+      // READY lands, because the page stops retrying on it.
+      authState: ev.code === 4004 ? 'expired' : p === 'ready' ? 'ok' : status.authState,
     };
     notifyStatus();
   }
 }
 
-export function gatewayStart(token: string, activity: PresenceActivity) {
-  desired = { token, activity };
+export function gatewayStart(
+  token: string,
+  activity: PresenceActivity,
+  auth: GatewayAuth = 'user'
+) {
+  // A new credential is a new chance: clear a previous 4004 so the row does
+  // not keep saying "expired" over a login the user just completed.
+  const credChanged = !desired || desired.token !== token || desired.auth !== auth;
+  if (credChanged && status.authState !== 'ok') status = { ...status, authState: 'ok', lastCode: null };
+  desired = { token, activity, auth };
   status.lastStatus = activity.status ? activity.status : 'auto (no status sent)';
   notifyStatus();
   const gap = OP3_GAPS[activity.tier ?? 'screen'];
   scheduleOp3(activity, activity.sig ?? '', Math.max(0, gap - (Date.now() - lastOp3At)));
 }
 
-export function gatewayUpdate(token: string, activity: PresenceActivity) {
-  gatewayStart(token, activity);
+export function gatewayUpdate(
+  token: string,
+  activity: PresenceActivity,
+  auth: GatewayAuth = 'user'
+) {
+  gatewayStart(token, activity, auth);
 }
 
 /** App came back to the foreground: the socket usually died while we were
@@ -378,20 +417,40 @@ export function gatewayRest() {
 /** Credentials just became available (login finished, presence toggled on).
  * Re-assert whatever we last wanted to show — the page may have been sitting
  * closed, and without this the socket only opens on the next screen change. */
-export function gatewayAttach(token: string) {
-  if (desired && desired.token !== token) desired = null;
-  if (desired) gatewayStart(token, desired.activity);
+export function gatewayAttach(token: string, auth: GatewayAuth = 'user') {
+  if (desired && (desired.token !== token || desired.auth !== auth)) desired = null;
+  if (desired) gatewayStart(token, desired.activity, auth);
   else {
-    gatewayStart(token, {
-      name: APP_NAME,
-      type: ACTIVITY_TYPE,
-      details: 'Browsing Miori',
-      state: 'Exploring anime',
-      startTimestamp: Date.now(),
-      status: readSetting('presence.status') === 'auto' ? undefined : readSetting('presence.status'),
-      tier: 'screen',
-    });
+    gatewayStart(
+      token,
+      {
+        name: APP_NAME,
+        type: ACTIVITY_TYPE,
+        details: 'Browsing Miori',
+        state: 'Exploring anime',
+        startTimestamp: Date.now(),
+        status: readSetting('presence.status') === 'auto' ? undefined : readSetting('presence.status'),
+        tier: 'screen',
+      },
+      auth
+    );
   }
+}
+
+/**
+ * The 4004 probe result, from the presence host.
+ *
+ * Discord's close code says "authentication failed" without saying whether the
+ * token or the connection payload was refused. The host asks REST who we are:
+ * a live token means the grant is fine, so the row must say the connection was
+ * refused rather than sending the user to log in again for nothing.
+ */
+export function _noteAuthCheck(tokenValid: boolean) {
+  if (status.authState === 'ok') return;
+  const next: GatewayStatus['authState'] = tokenValid ? 'rejected' : 'expired';
+  if (status.authState === next) return;
+  status = { ...status, authState: next };
+  notifyStatus();
 }
 
 export function gatewayStop() {
@@ -412,7 +471,7 @@ export function gatewayStop() {
   } catch {
     /* ignore */
   }
-  status = { connected: false, ready: false, lastCode: null, lastError: null, phase: 'idle', lastStatus: null };
+  status = { connected: false, ready: false, lastCode: null, lastError: null, phase: 'idle', lastStatus: null, authState: 'ok' };
   notifyStatus();
 }
 
@@ -427,5 +486,5 @@ export function gatewaySetStatus(newStatus: string) {
   desired.activity.tier = 'screen';
   status.lastStatus = newStatus === 'auto' ? 'auto (no status sent)' : newStatus;
   notifyStatus();
-  gatewayStart(desired.token, desired.activity);
+  gatewayStart(desired.token, desired.activity, desired.auth);
 }

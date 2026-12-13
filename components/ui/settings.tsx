@@ -31,7 +31,7 @@
 // split, which was two words for one idea and changed depending on whether the row
 // was a source or a switch.
 
-import { useEffect, memo, type ReactNode } from 'react';
+import { useEffect, memo, Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Easing,
@@ -144,6 +144,7 @@ export function SettingRow({
   toggle,
   selected,
   onSelect,
+  last,
 }: {
   label: string;
   hint?: string;
@@ -159,12 +160,25 @@ export function SettingRow({
   selected?: boolean;
   /** Makes the row a radio. Required alongside `selected` to be pressable. */
   onSelect?: () => void;
+  /**
+   * Set by `SettingSection` on its last child, not by call sites.
+   *
+   * Every row draws its own hairline, which is right for all of them except the
+   * last: that line lands INSIDE the card's bottom rounded edge and reads as a
+   * seam the card does not have. Suppressed here rather than solved with a
+   * separator component, because a separator would be a view per row and this is
+   * a boolean.
+   */
+  last?: boolean;
 }) {
   const { color } = useTheme();
 
   const press =
     onPress ?? (toggle ? () => toggle.onChange(!toggle.value) : onSelect);
   const isSwitch = toggle != null;
+  const divider = last
+    ? null
+    : { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.border.muted };
 
   const content = (
     <>
@@ -195,13 +209,13 @@ export function SettingRow({
         accessibilityRole={isSwitch ? 'switch' : 'radio'}
         accessibilityState={isSwitch ? { checked: toggle.value } : { selected }}
         accessibilityLabel={hint ? `${label}. ${hint}` : label}
-        style={({ pressed }) => [styles.row, { opacity: pressed ? 0.62 : 1 }]}
+        style={({ pressed }) => [styles.row, divider, { opacity: pressed ? 0.62 : 1 }]}
       >
         {content}
       </Pressable>
     );
   }
-  return <View style={styles.row}>{content}</View>;
+  return <View style={[styles.row, divider]}>{content}</View>;
 }
 
 /**
@@ -210,6 +224,70 @@ export function SettingRow({
  * would be the wrong control here: three options fit, and a tap is faster
  * than a menu on a phone.
  */
+/**
+ * One pill of a segmented control, and it FADES between its two states.
+ *
+ * It used to swap colour on the same frame, which on a dark card reads as a
+ * flicker: a white pill appearing where a grey one was is a step change in the
+ * brightest thing on the row. 170ms of colour interpolation — on the UI thread,
+ * so the tap never waits for a render — makes the choice look like it moved
+ * rather than like the screen redrew.
+ *
+ * The cost is bounded by the options, not by the screen: these controls have two
+ * to four pills each and a settings page carries a handful.
+ */
+function SegmentOption({
+  active,
+  label,
+  onPress,
+}: {
+  active: boolean;
+  label: string;
+  onPress: () => void;
+}) {
+  const { color } = useTheme();
+  const fill = useSharedValue(active ? 1 : 0);
+
+  useEffect(() => {
+    fill.value = withTiming(active ? 1 : 0, {
+      duration: 170,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [active, fill]);
+
+  const background = useAnimatedStyle(() => ({
+    backgroundColor: interpolateColor(
+      fill.value,
+      [0, 1],
+      [color.accent.muted, color.accent.base]
+    ),
+  }));
+
+  // The label inverts WITH the fill, at the same rate — a label that snapped
+  // while its pill faded would read as two separate changes.
+  const ink = useAnimatedStyle(() => ({
+    color: interpolateColor(fill.value, [0, 1], [color.text.secondary, color.bg.primary]),
+  }));
+
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="radio"
+      accessibilityState={{ selected: active }}
+      style={({ pressed }) => [
+        styles.pillPress,
+        { opacity: pressed && !active ? 0.7 : 1 },
+      ]}
+    >
+      <Animated.View style={[styles.pill, background]}>
+        <Animated.Text style={[styles.pillText, ink]} numberOfLines={1}>
+          {label}
+        </Animated.Text>
+      </Animated.View>
+    </Pressable>
+  );
+}
+
 export function SettingSegments<T extends string>({
   value,
   options,
@@ -219,49 +297,46 @@ export function SettingSegments<T extends string>({
   options: readonly (readonly [T, string])[];
   onChange: (v: T) => void;
 }) {
-  const { color } = useTheme();
   return (
     <View style={styles.segments}>
-      {options.map(([v, label]) => {
-        const active = v === value;
-        return (
-          <Pressable
-            key={v}
-            onPress={() => onChange(v)}
-            accessibilityRole="radio"
-            accessibilityState={{ selected: active }}
-            style={({ pressed }) => [
-              styles.pill,
-              {
-                backgroundColor: active ? color.accent.base : color.accent.muted,
-                opacity: pressed && !active ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Text
-              style={[
-                styles.pillText,
-                { color: active ? color.bg.primary : color.text.secondary },
-              ]}
-              numberOfLines={1}
-            >
-              {label}
-            </Text>
-          </Pressable>
-        );
-      })}
+      {options.map(([v, label]) => (
+        <SegmentOption
+          key={v}
+          active={v === value}
+          label={label}
+          onPress={() => onChange(v)}
+        />
+      ))}
     </View>
   );
 }
 
 export function SettingSection({ title, children }: { title: string; children: ReactNode }) {
   const { color } = useTheme();
+  // The children are cloned so the last one can drop its divider — see the `last`
+  // note on `SettingRow`. `Children.toArray` drops the nulls a `__DEV__` block
+  // leaves behind, so "last" means the last row that actually renders.
+  const items = Children.toArray(children);
+
   return (
     <View style={styles.section}>
       <Text style={[styles.sectionTitle, { color: color.text.muted }]}>
         {title.toUpperCase()}
       </Text>
-      <View style={[styles.card, { backgroundColor: color.bg.surface }]}>{children}</View>
+      <View
+        style={[
+          styles.card,
+          { backgroundColor: color.bg.surface, borderColor: color.border.muted },
+        ]}
+      >
+        {items.map((child, i) =>
+          isValidElement(child)
+            ? cloneElement(child as ReactElement<{ last?: boolean }>, {
+                last: i === items.length - 1,
+              })
+            : child
+        )}
+      </View>
     </View>
   );
 }
@@ -281,7 +356,8 @@ const styles = StyleSheet.create({
   },
   card: {
     marginHorizontal: spacing.lg,
-    borderRadius: radii.lg,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
     overflow: 'hidden',
   },
   row: {
@@ -290,10 +366,6 @@ const styles = StyleSheet.create({
     gap: spacing.lg,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
-    // Hairline between rows, drawn on the row so the card's own border isn't
-    // needed and the last row's line can be suppressed by the caller.
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(128,128,128,0.18)',
   },
   rowText: {
     flex: 1,
@@ -333,12 +405,16 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     padding: 3,
   },
+  // The hit area is the Pressable, and it is exactly the pill's box — the fill
+  // is inside it so the animated colour and the touch target stay one shape.
+  pillPress: { alignSelf: 'stretch' },
   pill: {
     paddingHorizontal: spacing.md,
     paddingVertical: 6,
     borderRadius: radii.sm,
     minWidth: 52,
     alignItems: 'center',
+    justifyContent: 'center',
   },
   pillText: {
     fontSize: 13,

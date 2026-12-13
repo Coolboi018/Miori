@@ -86,6 +86,16 @@ export function validateManifest(raw: unknown): ValidationResult {
   if (embed !== undefined && (typeof embed !== 'string' || !embed.trim())) {
     return { ok: false, reason: 'bad resolve.embed' };
   }
+  // `stream.decode` names a transform of the extracted value. Only 'base64'
+  // exists, so anything else is a typo, not a feature of a newer build.
+  const stream = (o.resolve as Record<string, unknown> | undefined)?.stream;
+  if (stream !== undefined) {
+    if (!stream || typeof stream !== 'object') return { ok: false, reason: 'bad resolve.stream' };
+    const decode = (stream as Record<string, unknown>).decode;
+    if (decode !== undefined && decode !== 'base64') {
+      return { ok: false, reason: 'bad resolve.stream decode' };
+    }
+  }
   const html = (o.episodes as Record<string, unknown> | undefined)?.html;
   if (html !== undefined) {
     if (!html || typeof html !== 'object') return { ok: false, reason: 'bad episodes.html' };

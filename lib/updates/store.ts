@@ -15,6 +15,7 @@
 //   - a skipped version stays skipped until a NEWER release appears, and a
 //     dismissed prompt stays dismissed until the next launch (memory only).
 
+import { isRunningInExpoGo } from 'expo';
 import Constants from 'expo-constants';
 import { fetchJson } from '@/lib/extensions/fetch';
 import { readSetting, setSetting } from '@/lib/settings/store';
@@ -45,7 +46,12 @@ const GITHUB_HEADERS: Record<string, string> = {
   'User-Agent': 'Miori-Android',
 };
 
-export type UpdateCheckStatus = 'idle' | 'checking' | 'current' | 'available' | 'error';
+/**
+ * `unsupported` is Expo Go. The update installs an APK, which Expo Go cannot
+ * receive — it is a different app. Saying so is honest; letting the launch
+ * check find a release and offer an install that does nothing is not.
+ */
+export type UpdateCheckStatus = 'idle' | 'checking' | 'current' | 'available' | 'error' | 'unsupported';
 export type UpdateInstallStatus = 'idle' | 'downloading' | 'error';
 
 export interface UpdateState {
@@ -131,6 +137,20 @@ export async function checkForUpdate(options: { auto?: boolean } = {}): Promise<
   // A real check always leaves preview behind; otherwise a later install tap
   // would run the simulation against a real release.
   previewMode = false;
+  // Expo Go is not this app's APK: an install there replaces nothing, and the
+  // prompt in a project the user is building would be noise on every launch.
+  if (isRunningInExpoGo()) {
+    patch({
+      status: 'unsupported',
+      release: null,
+      error: null,
+      open: false,
+      install: 'idle',
+      installError: null,
+      progress: 0,
+    });
+    return;
+  }
   patch({ status: 'checking', error: null, install: 'idle', installError: null, progress: 0 });
 
   let release: UpdateRelease | null;

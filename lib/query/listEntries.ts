@@ -26,6 +26,12 @@ import {
   type MediaListStatus,
 } from '@/lib/anilist/lists';
 import { advancesProgress, planProgressSync } from '@/lib/anilist/progress';
+import { isSynced } from '@/lib/progress';
+
+/** How old a cached list entry may be before a progress decision stops trusting
+ * it. Shared by the detail page's query and the sync decision below, so the two
+ * can never disagree about what "fresh" means. */
+export const LIST_ENTRY_STALE_MS = 5 * 60_000;
 import type { MediaDetail } from '@/lib/anilist';
 import { qk } from './keys';
 
@@ -168,7 +174,7 @@ export function useListEntry(
       return fetchEntry(token, id);
     },
     enabled,
-    staleTime: 5 * 60_000,
+    staleTime: LIST_ENTRY_STALE_MS,
   });
 
   // `undefined` while loading, `null` once known to be absent. The sheet needs
@@ -417,8 +423,53 @@ export function useSyncListProgress(mediaId: number) {
        * CURRENT, which is a no-op.
        */
       const key = qk.listEntry(mediaId);
-      const entry = queryClient.getQueryData<ListEntry | null>(key);
       const media = queryClient.getQueryData<MediaDetail>(qk.media(mediaId));
+
+      /**
+       * ASK ANILIST FOR THE NUMBER, not only the cache — this is where a rewatch
+       * used to die.
+       *
+       * The decision below (and the local sync flag) compare against
+       * `entry.progress`. A cached entry can be minutes old, and the viewer can
+       * reset a title on the web or in another client in that time: completed
+       * back to watching, progress back to 1. Deciding from the old number
+       * meant "already past this episode" — nothing written, episode marked
+       * synced — and the account stayed on 1 no matter how much was rewatched.
+       *
+       * One read, and only when a watch actually reached 82%. `staleTime` is the
+       * same 5 minutes the detail page uses, so this is a no-op when that page
+       * has just loaded it: the query is already fresh and nothing is sent. It is
+       * a GET, not a write, and AniList's read budget (90/min) is far from it.
+       *
+       * No network: fall back to the cache and decide as before. The write would
+       * fail too, so throwing here would only delay the player's retry.
+       */
+      let entry = queryClient.getQueryData<ListEntry | null>(key);
+      try {
+        entry = await queryClient.fetchQuery({
+          queryKey: key,
+          queryFn: async (): Promise<ListEntry | null> => {
+            const token = await getToken();
+            if (!token) return null;
+            return fetchEntry(token, mediaId);
+          },
+          staleTime: LIST_ENTRY_STALE_MS,
+        });
+      } catch {
+        /* offline — the cached copy is the best we have */
+      }
+
+      /**
+       * THE LOCAL FLAG, read against that number. It records the progress this
+       * phone reported for the episode, so it only still holds while AniList is
+       * at or past it. A lower number means the viewer reset the entry and the
+       * episode must be allowed to sync again (see `flagStillBlocks`).
+       *
+       * `0` for a title that is no longer on the list: there is no number to
+       * protect, and a watch should put it back.
+       */
+      const flagged = await isSynced(mediaId, episode, entry ? entry.progress : 0);
+      if (flagged && entry) return entry;
 
       /**
        * THE PLAN, not a bare guard — see `planProgressSync`.

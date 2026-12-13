@@ -11,11 +11,13 @@ type Case = { name: string; span: number; offsets: number[] };
 
 const cases: Case[] = [];
 
-// --- HomeSkeleton: rails=2 (home and explore) ------------------------------
+// --- HomeSkeleton: rails=2 (home) ------------------------------------------
 {
   const TILES = 5, RAIL_SPAN = 0.62, RAIL_LEAD = 0.13, LINE_LEAD = 0.06;
+  const HERO_LEAD = 0.05;
   for (const rails of [2]) {
-    const offsets: number[] = [0];
+    // The hero's art, then its kicker, title, meta line and CTA.
+    const offsets: number[] = [0, HERO_LEAD, HERO_LEAD * 2, HERO_LEAD * 3, HERO_LEAD * 4];
     for (let r = 0; r < rails; r++) {
       const base = r * RAIL_LEAD;
       offsets.push(base);
@@ -26,16 +28,54 @@ const cases: Case[] = [];
     }
     cases.push({
       name: `HomeSkeleton rails=${rails}`,
-      span: (rails - 1) * RAIL_LEAD + RAIL_SPAN + LINE_LEAD * 2,
+      span: Math.max(
+        HERO_LEAD * 4,
+        (rails - 1) * RAIL_LEAD + RAIL_SPAN + LINE_LEAD * 2
+      ),
       offsets,
     });
   }
 }
 
-// --- GridSkeleton: rows=2 (search) and rows=3 (explore browse) ------------
+// --- ExploreSkeleton: hero, browse form, three-row grid --------------------
+{
+  const HERO_LEAD = 0.05, BROWSE = 0.26, LABEL_LEAD = 0.05, PILL_SPAN = 0.22;
+  const GRID_ROWS = 3, GRID_COLS = 3;
+  const ROW_SPAN = 0.55, ROW_LEAD = 0.16, LINE_LEAD = 0.05;
+  const GENRE_LABEL = BROWSE + LABEL_LEAD;
+  const GENRE = GENRE_LABEL + LABEL_LEAD;
+  const FILTER_LABEL = GENRE + PILL_SPAN + LABEL_LEAD * 2;
+  const FILTER = FILTER_LABEL + LABEL_LEAD;
+  const COUNT = FILTER + PILL_SPAN + LABEL_LEAD;
+  const GRID = COUNT + LABEL_LEAD;
+
+  const offsets: number[] = [
+    0,
+    HERO_LEAD, HERO_LEAD * 2, HERO_LEAD * 3, HERO_LEAD * 4,
+    BROWSE, BROWSE + LABEL_LEAD,
+    GENRE_LABEL,
+    FILTER_LABEL,
+    COUNT,
+  ];
+  for (let i = 0; i < 5; i++) {
+    offsets.push(GENRE + (i / 4) * PILL_SPAN, FILTER + (i / 4) * PILL_SPAN);
+  }
+  for (let i = 0; i < GRID_COLS * GRID_ROWS; i++) {
+    const row = Math.floor(i / GRID_COLS), col = i % GRID_COLS;
+    const at = GRID + row * ROW_LEAD + (col / (GRID_COLS - 1)) * ROW_SPAN;
+    offsets.push(at, at + LINE_LEAD, at + LINE_LEAD * 2);
+  }
+  cases.push({
+    name: 'ExploreSkeleton',
+    span: GRID + (GRID_ROWS - 1) * ROW_LEAD + ROW_SPAN + LINE_LEAD * 2,
+    offsets,
+  });
+}
+
+// --- GridSkeleton: rows=3 (search) and rows=3/2 (explore browse) ----------
 {
   const ROW_SPAN = 0.55, ROW_LEAD = 0.16, LINE_LEAD = 0.05;
-  for (const [rows, columns] of [[2, 3], [3, 3], [2, 2]] as const) {
+  for (const [rows, columns] of [[3, 3], [2, 2], [3, 2]] as const) {
     const offsets: number[] = [];
     for (let i = 0; i < columns * rows; i++) {
       const row = Math.floor(i / columns), col = i % columns;

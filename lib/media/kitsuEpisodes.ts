@@ -55,7 +55,16 @@ import type { EpisodeInfo } from '@/lib/extensions/types';
 const KITSU = 'https://kitsu.io/api/edge';
 const HEADERS = { Accept: 'application/vnd.api+json' };
 
-const STORE_KEY = 'miori:kitsu-episodes';
+/**
+ * v2 (12 Dec): the store changed meaning, so it starts empty once.
+ *
+ * A restored title marks its pages as FETCHED, so the app never asks Kitsu for
+ * them again. That is correct while the data was gathered the same way — but this
+ * build added the MAL-route mapping, the name fallback and Kitsu-first stills, and
+ * a title cached by the old rules would sit artless forever: `lastOutcome` says
+ * nothing because no request is made. A new key costs one page per title, once.
+ */
+const STORE_KEY = 'miori:kitsu-episodes.v2';
 const CACHE_MAX = 200;
 /** How long a title cools down after a 429 (ms). Global, per-title, in-memory. */
 const COOLDOWN_MS = 90_000;
@@ -83,6 +92,15 @@ const GLOBAL_PAUSE_MS = 60_000;
 
 /** When the requests that actually went out were sent, for the readout. */
 const sentAt: number[] = [];
+
+/**
+ * The last thing Kitsu said, in a word.
+ *
+ * A readout that only counts requests cannot tell "we never asked" apart from
+ * "we asked, and it refused" — and those are different bugs. This is the fact the
+ * Diagnostics row shows.
+ */
+let lastOutcome = 'nothing asked yet';
 
 /** The readout's window: the same minute the pacing is measured over. */
 const RATE_WINDOW_MS = 60_000;
@@ -254,12 +272,29 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/** Run one request — and the body read — under a hard deadline. */
+/**
+ * Run one request — and the body read — under a hard deadline.
+ *
+ * A RACE, NOT ONLY AN ABORT (12 Dec). React Native's `fetch` does not promise to
+ * reject when the signal aborts: once the headers have arrived it can ignore it
+ * while the body read waits forever. The abort alone left the promise pending, so
+ * the request never settled — and because every Kitsu call runs through ONE
+ * serial `gated` chain (below), one such request silenced the whole provider for
+ * the rest of the session: no artwork on any title, and `0/min` in Diagnostics,
+ * with no pause and no error to show. The deadline now REJECTS on its own, so the
+ * caller and the gate always move on.
+ */
 async function withDeadline<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      ctrl.abort();
+      reject(new Error('Kitsu request timed out'));
+    }, REQUEST_TIMEOUT_MS);
+  });
   try {
-    return await run(ctrl.signal);
+    return await Promise.race([run(ctrl.signal), deadline]);
   } finally {
     clearTimeout(timer);
   }
@@ -290,12 +325,95 @@ function gated<T>(task: () => Promise<T>): Promise<T> {
     }
   });
   // Swallow on the CHAIN only: a caller still sees its own rejection, but the
-  // gate stays open for the next task.
-  chain = run.then(
-    () => undefined,
-    () => undefined
-  );
+  // gate stays open for the next task. The floor below is belt and braces for a
+  // task that never settles at all — the gate then stalls for 20s instead of
+  // silencing Kitsu until the app restarts (see `withDeadline`).
+  chain = Promise.race([
+    run.then(
+      () => undefined,
+      () => undefined
+    ),
+    sleep(REQUEST_TIMEOUT_MS * 2.5),
+  ]);
   return run;
+}
+
+/**
+ * Every name an AniList title object carries, for the mapping fallback.
+ *
+ * Exported so the two screens that ask for episode art build the list the same
+ * way — a fallback that searched only the romaji would miss a title Kitsu keeps
+ * under its English name.
+ */
+export function titleNames(
+  title:
+    | { romaji?: string | null; english?: string | null; native?: string | null }
+    | null
+    | undefined
+): string[] {
+  return [title?.romaji, title?.english, title?.native].filter(
+    (t): t is string => typeof t === 'string' && t.trim().length > 0
+  );
+}
+
+/** Fold a title to letters and digits, so punctuation and spacing cannot matter. */
+function normalizeTitle(t: string): string {
+  return t
+    .toLowerCase()
+    .replace(/[‘’'`]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+/**
+ * SECOND CHANCE: find the title by NAME when AniList's mapping is missing.
+ *
+ * Some titles have no mapping row at all. Frieren (`anilist 52991`) is one:
+ * `/mappings?...` answers 200 with an empty `data`, while Kitsu serves the show
+ * as `anime/46474` with full episode artwork. So a missing mapping is not the
+ * same fact as "Kitsu does not have this" — the old code treated it as one and
+ * that title could never get a still.
+ *
+ * EXACT MATCH ONLY, on any of the names the caller supplied. A one-character
+ * difference is a different show ("…2nd Season" is the next title, not this
+ * one), and wrong artwork is worse than the number chip.
+ */
+async function searchKitsuByTitle(titles: readonly string[]): Promise<string | null> {
+  const wanted = new Set(titles.map(normalizeTitle).filter(Boolean));
+  if (!wanted.size) return null;
+  const q = new URLSearchParams({ 'filter[text]': titles[0], 'page[limit]': '5' });
+  try {
+    const { res, json } = await gated(() =>
+      withDeadline(async (signal) => {
+        const res = await fetch(`${KITSU}/anime?${q}`, { headers: HEADERS, signal });
+        const json = res.ok
+          ? ((await res.json()) as {
+              data?: Array<{
+                id?: string;
+                attributes?: { canonicalTitle?: string; titles?: Record<string, string> };
+              }>;
+            })
+          : null;
+        return { res, json };
+      })
+    );
+    if (res.status === 429) {
+      pauseAll(res);
+      return null;
+    }
+    if (!res.ok || !json?.data) return null;
+    for (const row of json.data) {
+      if (!row.id) continue;
+      const a = row.attributes ?? {};
+      const names = [a.canonicalTitle, ...Object.values(a.titles ?? {})].filter(
+        (n): n is string => typeof n === 'string'
+      );
+      if (names.some((n) => wanted.has(normalizeTitle(n)))) return row.id;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -310,7 +428,74 @@ function gated<T>(task: () => Promise<T>): Promise<T> {
  * appear in the response at all and a follow-up request to `links.related` is
  * needed. With it the item is inlined into `included`.
  */
-async function resolveKitsuId(anilistId: number): Promise<string | null> {
+/**
+ * Run one Kitsu request inside the shared gate and deadline.
+ *
+ * Exported so other Kitsu readers (the hero's poster lookup) inherit the same
+ * pacing, the same 429 stand-down and the same "a hung request cannot wedge the
+ * queue" behaviour — Kitsu's limit is per IP for EVERY endpoint, so a second
+ * caller fetching straight to the socket would be spending the same allowance
+ * behind the gate's back.
+ */
+export function kitsuRequest<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  return gated(() => withDeadline(task));
+}
+
+/**
+ * AniList id -> Kitsu anime id, for art that is not episode metadata.
+ *
+ * Same cache, same cooldowns, same three routes (AniList mapping, MAL mapping,
+ * exact name). Exported rather than copied: a second resolver would be a second
+ * place for the mapping rules to drift.
+ */
+export function resolveKitsuAnimeId(
+  anilistId: number,
+  titles: readonly string[] = [],
+  idMal?: number | null
+): Promise<string | null> {
+  return resolveKitsuId(anilistId, titles, idMal);
+}
+
+/** One `/mappings?filter[externalSite]=…` lookup. Gated, bounded, never throws. */
+async function mappingLookup(
+  site: string,
+  externalId: number
+): Promise<{ res: Response; id: string | null }> {
+  const q = new URLSearchParams({
+    'filter[externalSite]': site,
+    'filter[externalId]': String(externalId),
+  });
+  // GATED LIKE EVERY OTHER REQUEST, and that is a fix rather than tidying: this
+  // one used to go straight to the socket, so it was the one path in this module
+  // that ignored `MIN_GAP_MS`. Five detail pages opened in a row were five
+  // mapping requests in a burst — before a single page of artwork was even asked
+  // for. A 429 from one of them then stood down only that title, while the other
+  // four carried on spending the same address's allowance.
+  const { res, json } = await gated(() =>
+    withDeadline(async (signal) => {
+      const res = await fetch(`${KITSU}/mappings?${q}&include=item`, {
+        headers: HEADERS,
+        signal,
+      });
+      // Read the body under the SAME deadline. A fetch that resolves its headers
+      // and then stalls mid-body would otherwise sit in the serial gate with
+      // nothing to time it out.
+      const json = res.ok
+        ? ((await res.json()) as {
+            data?: Array<{ relationships?: { item?: { data?: { id?: string } | null } } }>;
+          })
+        : null;
+      return { res, json };
+    })
+  );
+  return { res, id: json?.data?.[0]?.relationships?.item?.data?.id ?? null };
+}
+
+async function resolveKitsuId(
+  anilistId: number,
+  titles: readonly string[] = [],
+  idMal?: number | null
+): Promise<string | null> {
   // Stand-down: a previous 429 means we do not even try until the cooldown ends.
   // The next user action (page, search) re-fires naturally after that.
   const cool = cooldownUntil.get(anilistId) ?? 0;
@@ -326,54 +511,57 @@ async function resolveKitsuId(anilistId: number): Promise<string | null> {
   }
   pendingIds.add(anilistId);
 
-  const q = new URLSearchParams({
-    'filter[externalSite]': 'anilist/anime',
-    'filter[externalId]': String(anilistId),
-  });
   try {
-    // GATED LIKE EVERY OTHER REQUEST, and that is a fix rather than tidying:
-    // this one went straight to the socket, so it was the one path in this module
-    // that ignored `MIN_GAP_MS`. Five detail pages opened in a row were five
-    // mapping requests in a burst — before a single page of artwork was even
-    // asked for. A 429 from one of them then stood down only that title, while
-    // the other four carried on spending the same address's allowance.
-    const { res, json } = await gated(() =>
-      withDeadline(async (signal) => {
-        const res = await fetch(`${KITSU}/mappings?${q}&include=item`, {
-          headers: HEADERS,
-          signal,
-        });
-        // Read the body under the SAME deadline. A fetch that resolves its
-        // headers and then stalls mid-body would otherwise sit in the serial
-        // gate with nothing to time it out.
-        const json = res.ok
-          ? ((await res.json()) as {
-              data?: Array<{ relationships?: { item?: { data?: { id?: string } | null } } }>;
-            })
-          : null;
-        return { res, json };
-      })
-    );
-    if (res.status === 429) {
-      // Rate-limited: stand down the whole provider AND this title. The title's
-      // own cooldown is kept because it stops one title being re-asked every
-      // time its rows mount; do NOT record a permanent "no mapping" (that would
-      // make the title unreachable for the whole session).
-      pauseAll(res);
-      cooldownUntil.set(anilistId, Date.now() + COOLDOWN_MS);
-      return null;
+    /**
+     * TWO ID NAMESPACES, THEN THE NAME.
+     *
+     * AniList's mapping is the preferred route, because that is the id the app
+     * identifies a title by — but its table has HOLES: Frieren (anilist 52991)
+     * answers 200 with an empty `data` while Kitsu serves the show as 46474.
+     * MAL's table is older and far denser, and both screens already hold
+     * `media.idMal`, so it is the second try. The name search is the last one,
+     * and it only accepts an exact name.
+     *
+     * Each route is one request, and the answer is cached per title, so a title
+     * that needs all three pays for them once in its life.
+     */
+    const routes: Array<[string, number]> = [['anilist/anime', anilistId]];
+    if (idMal && idMal > 0 && idMal !== anilistId) {
+      routes.push(['myanimelist/anime', idMal]);
     }
-    if (!res.ok) {
-      kitsuIds.set(anilistId, null);
-      return null;
+
+    for (const [site, externalId] of routes) {
+      const { res, id } = await mappingLookup(site, externalId);
+      if (res.status === 429) {
+        // Rate-limited: stand down the whole provider AND this title. The title's
+        // own cooldown is kept because it stops one title being re-asked every
+        // time its rows mount; do NOT record a permanent "no mapping" (that
+        // would make the title unreachable for the whole session).
+        pauseAll(res);
+        cooldownUntil.set(anilistId, Date.now() + COOLDOWN_MS);
+        lastOutcome = 'refused (429)';
+        return null;
+      }
+      if (!res.ok) {
+        lastOutcome = `mapping HTTP ${res.status}`;
+        continue;
+      }
+      if (id) {
+        kitsuIds.set(anilistId, id);
+        lastOutcome = site === 'anilist/anime' ? 'mapped' : 'mapped by MAL id';
+        return id;
+      }
     }
-    const id = json?.data?.[0]?.relationships?.item?.data?.id ?? null;
+
+    const id = await searchKitsuByTitle(titles);
     kitsuIds.set(anilistId, id);
+    lastOutcome = id ? 'matched by name' : 'no mapping';
     return id;
   } catch {
     // NOT recorded as "no mapping" — a network failure is not a permanent fact
     // about the title, and caching one would make a title unreachable for the
     // rest of the session by a single dropped connection.
+    lastOutcome = 'mapping request failed';
     return null;
   } finally {
     pendingIds.delete(anilistId);
@@ -492,11 +680,18 @@ async function fetchPage(
       // The page is RELEASED rather than claimed-and-failed. `finally` does that
       // anyway; returning here only says "nothing landed", which the caller
       // already reads as the number chip.
+      lastOutcome = 'refused (429)';
       return;
     }
-    if (!res.ok) return;
+    if (!res.ok) {
+      lastOutcome = `episodes HTTP ${res.status}`;
+      return;
+    }
     const rows = json?.data ?? [];
-    if (!rows.length) return;
+    if (!rows.length) {
+      lastOutcome = 'episode list is empty';
+      return;
+    }
 
     // A NEW object per page, because this is the identity the screen's memo
     // compares against. Mutating in place would leave `mergeKitsuMeta` memoised on
@@ -521,6 +716,10 @@ async function fetchPage(
     }
     cache.set(anilistId, merged);
     fetchedPages.get(anilistId)?.add(page);
+    const withArt = rows.filter((row) =>
+      Boolean((row.attributes as Record<string, any> | undefined)?.thumbnail?.original)
+    ).length;
+    lastOutcome = `ok · page ${page}: ${rows.length} rows, ${withArt} with art`;
     schedulePersist();
   } finally {
     // Released on failure too, so a 429 or a dropped connection leaves the page
@@ -544,9 +743,16 @@ async function fetchPage(
  */
 export async function resolveKitsuEpisodes(
   anilistId: number,
-  episodeNumbers: readonly number[]
+  episodeNumbers: readonly number[],
+  /** The title's names, used only when neither id mapping has the title. */
+  titles: readonly string[] = [],
+  /** AniList's MAL id for the title — Kitsu's MAL mapping table is denser. */
+  idMal?: number | null
 ): Promise<void> {
-  await ensureLoaded();
+  // BOUNDED, not `await ensureLoaded()`. A storage read that never settles must
+  // not hold every later call behind it — and an empty cache is a safe start:
+  // the pages are simply fetched again.
+  await Promise.race([ensureLoaded(), sleep(2_000)]);
   if (!episodeNumbers.length) return;
   if (pauseRemaining() > 0) return;
   const cool = cooldownUntil.get(anilistId) ?? 0;
@@ -568,7 +774,7 @@ export async function resolveKitsuEpisodes(
   }
   if (!wanted.length) return;
 
-  const kitsuId = await resolveKitsuId(anilistId);
+  const kitsuId = await resolveKitsuId(anilistId, titles, idMal);
   // No mapping is a permanent fact, so it IS recorded — unlike a network failure
   // above. Without it every visit re-asks for a title that will never have one.
   if (!kitsuId) {
@@ -664,6 +870,7 @@ export async function clearKitsuEpisodeCache(): Promise<void> {
   // still be paused after the button that promises it is not.
   pausedUntil = 0;
   sentAt.length = 0;
+  lastOutcome = 'nothing asked yet';
   await AsyncStorage.removeItem(STORE_KEY).catch(() => {});
 }
 
@@ -684,17 +891,39 @@ export interface KitsuRateStatus {
   nextSlotMs: number;
   /** How long the whole provider is paused for, or 0. */
   pausedForMs: number;
+  /** Titles with metadata on disk. */
+  titles: number;
+  /** Episode rows known, and how many of them carry a still. */
+  rows: number;
+  withArt: number;
+  /** What Kitsu said last: 'mapped', 'no mapping', 'refused (429)', 'ok · page 1: …'. */
+  last: string;
 }
 
 export function kitsuRateStatus(): KitsuRateStatus {
   const now = Date.now();
   const cutoff = now - RATE_WINDOW_MS;
   while (sentAt.length > 0 && sentAt[0] < cutoff) sentAt.shift();
+  // Counted on read rather than tracked on write: a few thousand keys once a
+  // second while the Diagnostics page is open is cheaper than keeping a second
+  // copy of the truth in step with the cache.
+  let rows = 0;
+  let withArt = 0;
+  for (const meta of cache.values()) {
+    for (const row of Object.values(meta)) {
+      rows += 1;
+      if (row.poster) withArt += 1;
+    }
+  }
   return {
     usedInWindow: sentAt.length,
     perSecond: Math.floor(1000 / MIN_GAP_MS),
     nextSlotMs: Math.max(0, MIN_GAP_MS - (now - lastAt)),
     pausedForMs: pauseRemaining(),
+    titles: cache.size,
+    rows,
+    withArt,
+    last: lastOutcome,
   };
 }
 
@@ -730,7 +959,12 @@ export function mergeKitsuMeta(
     out.push({
       number: e.number,
       title: own || m.title || e.title,
-      poster: e.poster ?? m.poster ?? null,
+      // KITSU FIRST FOR ART (12 Dec, user rule), the source only as the fallback.
+      // Kitsu illustrates the episode itself and is the one provider that has a
+      // still for nearly every row; a scraper's `poster` is a bonus that many of
+      // them never send. The TITLE rule above is the opposite on purpose — a
+      // source title describes the file it is about to play.
+      poster: m.poster ?? e.poster ?? null,
       synopsis: e.synopsis ?? m.synopsis ?? null,
       duration: e.duration ?? (m.length ? m.length * 60 : null),
     });

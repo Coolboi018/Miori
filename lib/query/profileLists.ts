@@ -28,6 +28,12 @@
 //   Watching → Planning → Watching inside `LIST_STALE_MS` costs the requests it
 //   did before (one per tab, the first time) and paints the rest from cache.
 //
+//   RECENT FIRST, ACROSS PAGES. The request asks AniList itself to order the
+//   list (`sort: [UPDATED_TIME_DESC]` in `fetchMediaList`), so every appended
+//   page continues where the last one stopped. That sort is a constant, which is
+//   why it is not part of the query key: the key is still one entry per account
+//   and status.
+//
 // ACCOUNT-SCOPED. Both keys live in `ACCOUNT_SCOPED_KEYS` (`lib/auth/actions.ts`)
 // and in `NO_RESTORE` (`lib/query/persister.ts`): a list is somebody's viewing
 // history, and a profile is their numbers. `cmd/completeSignOut` removes them,

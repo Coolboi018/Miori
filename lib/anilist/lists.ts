@@ -258,8 +258,10 @@ export interface MediaListEntry {
   status: string;
   /** Anime airing status (RELEASING / NOT_YET_RELEASED / …) for the status dot. */
   mediaStatus: string | null;
-  /** Unix timestamp the entry was created — used to sort newest-first. */
+  /** Unix timestamp the entry was added to the list. */
   createdAt?: number;
+  /** Unix timestamp of the last change (progress, score, status). */
+  updatedAt?: number;
 }
 
 /**
@@ -283,10 +285,21 @@ export interface MediaListEntry {
  * option available; the alternative would be a second count query per tab,
  * which is strictly worse.
  *
- * The order is the server's. The client-side `createdAt` sort stays so a page
- * reads newest-first, but pages are appended in server order — paging and a
- * global re-sort are mutually exclusive without a sort argument whose enum
- * values are not worth guessing at on the profile screen.
+ * THE SERVER OWNS THE ORDER, and it is ASKED for it. `sort` is a real argument
+ * on this connection (`[MediaListSort]`), so the request carries
+ * `sort: [UPDATED_TIME_DESC]`: newest activity first, older after it. That is
+ * what makes appended pages line up — each page arrives already in place, and
+ * page 2 continues where page 1 stopped.
+ *
+ * Sorting each page on the client was the old shape and it could not work: the
+ * pages themselves came in the server's default order, so a newest-first sort
+ * inside every chunk produced recent titles scattered through the grid. A sort
+ * on the client has to see every row, and every row is exactly what paging is
+ * there not to fetch.
+ *
+ * The same key is still applied inside a page, as a no-op that keeps a page
+ * honest if the server ever answers in another order (`updatedAt`, then
+ * `createdAt`, then id).
  */
 export interface MediaListPage {
   entries: MediaListEntry[];
@@ -302,13 +315,14 @@ export async function fetchMediaList(
   perPage = 50
 ): Promise<MediaListPage> {
   const q = `
-    query ($userId: Int, $status: MediaListStatus, $chunk: Int, $perChunk: Int) {
+    query ($userId: Int, $status: MediaListStatus, $chunk: Int, $perChunk: Int, $sort: [MediaListSort]) {
       MediaListCollection(
         userId: $userId
         type: ANIME
         status: $status
         chunk: $chunk
         perChunk: $perChunk
+        sort: $sort
       ) {
         lists {
           entries {
@@ -316,6 +330,7 @@ export async function fetchMediaList(
             progress
             score
             createdAt
+            updatedAt
             media {
               id
               episodes
@@ -333,6 +348,11 @@ export async function fetchMediaList(
     status,
     chunk: page,
     perChunk: perPage,
+    // Recent first. `UPDATED_TIME_DESC` is the activity order a viewer reads
+    // these tabs in: `ADDED_TIME_DESC` would put a planned show added last week
+    // above the episode watched an hour ago. One constant, so it is not part of
+    // the query key.
+    sort: ['UPDATED_TIME_DESC'],
   });
   const lists = data.MediaListCollection?.lists ?? [];
   const out: MediaListEntry[] = [];
@@ -348,12 +368,15 @@ export async function fetchMediaList(
         status,
         mediaStatus: e.media.status ?? null,
         createdAt: e.createdAt ?? undefined,
+        updatedAt: e.updatedAt ?? undefined,
       });
     }
   }
-  // Newest first WITHIN THE PAGE: people want what they added recently on top,
-  // not the oldest entry. Fall back to id descending when createdAt is missing.
-  out.sort((a, b) => (b.createdAt ?? b.id) - (a.createdAt ?? a.id));
+  // Newest first WITHIN THE PAGE — the same key the server was asked for, so
+  // this re-orders nothing and only holds if a page ever arrives out of order.
+  // Fall back to `createdAt`, then id, when `updatedAt` is missing.
+  const stamp = (e: MediaListEntry) => e.updatedAt ?? e.createdAt ?? e.id;
+  out.sort((a, b) => stamp(b) - stamp(a));
   return { entries: out, page, hasNextPage: out.length >= perPage };
 }
 

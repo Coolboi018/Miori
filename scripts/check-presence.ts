@@ -71,6 +71,18 @@ function installStubs() {
     getItem: async (k: string) => memStore.get(k) ?? null,
     setItem: async (k: string, v: string) => void memStore.set(k, v),
   });
+  // The OAuth module is imported by `discord` and touches these at module
+  // scope. Stubbed so the check never loads the real native `expo` runtime.
+  stub('expo-web-browser', {
+    maybeCompleteAuthSession: () => {},
+    openAuthSessionAsync: async () => ({ type: 'dismiss' }),
+  });
+  stub('expo-crypto', {
+    CryptoDigestAlgorithm: { SHA256: 'SHA256' },
+    CryptoEncoding: { BASE64: 'base64' },
+    getRandomBytes: (n: number) => new Uint8Array(n),
+    digestStringAsync: async () => '',
+  });
 
   // The gateway capture. One object for the whole run; `reset()` between
   // scenarios so a fresh `discord` module still reports into THIS capture.
@@ -152,11 +164,11 @@ async function main() {
     await presence.setPresenceEnabled(true);
     await presence.saveDiscordToken('a-token-from-the-webview-login');
     // A watch frame, applied.
-    await presence.updatePresence('Watched Show', 1, { artKey: 'a1', artUrl: '', pageUrl: 'u1' });
+    await presence.updatePresence('Watched Show', 1, { artUrl: '', pageUrl: 'u1' });
     await sleep(450);
     check('the watch card applied', lastDetail() === 'Watched Show', lastDetail());
     // The details page asserts on focus (fires before the player's unmount).
-    await presence.updateBrowsing('Detail Page', { artKey: 'a1', artUrl: '', pageUrl: 'u1' });
+    await presence.updateBrowsing('Detail Page', { artUrl: '', pageUrl: 'u1' });
     await sleep(450);
     check('the details card applied', lastDetail() === 'Detail Page', lastDetail());
     // The player unmounts AFTER all of that (pop animation end).
@@ -179,7 +191,7 @@ async function main() {
     // Art resolves well after the idle lands — exactly the window the raw
     // idle used to lose.
     art.set(1500, 'https://uploads.discord/anime-art');
-    await presence.updatePresence('Art Show', 2, { artKey: 'a2', artUrl: 'https://poster', pageUrl: 'u2' });
+    await presence.updatePresence('Art Show', 2, { artUrl: 'https://poster', pageUrl: 'u2' });
     await sleep(450); // watch frame applied; its art upload is now detached
     check('the watch card applied before the release', lastDetail() === 'Art Show', lastDetail());
     presence.releasePresence();
@@ -199,7 +211,7 @@ async function main() {
     capture().length = 0;
     const presence = await freshPresence();
     // A watch frame scheduled and released inside the same coalesce window.
-    await presence.updatePresence('Queued Show', 3, { artKey: 'a3', artUrl: '', pageUrl: 'u3' });
+    await presence.updatePresence('Queued Show', 3, { artUrl: '', pageUrl: 'u3' });
     presence.releasePresence();
     await sleep(1400);
     check(
@@ -210,7 +222,7 @@ async function main() {
 
     // A browse frame queued when the release runs must SURVIVE it (the
     // destination screen owns presence) and no idle may follow.
-    await presence.updateBrowsing('Surviving Page', { artKey: 'a4', artUrl: '', pageUrl: 'u4' });
+    await presence.updateBrowsing('Surviving Page', { artUrl: '', pageUrl: 'u4' });
     presence.releasePresence();
     await sleep(1400);
     check(

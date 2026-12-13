@@ -62,6 +62,7 @@
 import { memo, useEffect } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
+import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   Easing,
   FadeIn,
@@ -160,7 +161,18 @@ export const LoadingStage = memo(function LoadingStage({
           transition={180}
         />
       ) : null}
-      <View style={styles.wash} />
+      {/* A GRADIENT, not a flat wash. One translucent rectangle over the whole
+          frame dimmed the art evenly, so the show's colour field was gone by
+          the time the eye reached the edges — the art was there and said
+          nothing. Dark where the words are, lighter at the edges, keeps the
+          colour readable around the rule without ever putting a bright stop
+          behind a white line. */}
+      <LinearGradient
+        colors={['rgba(6,6,9,0.55)', 'rgba(6,6,9,0.84)', 'rgba(6,6,9,0.92)']}
+        locations={[0, 0.55, 1]}
+        style={StyleSheet.absoluteFill}
+        pointerEvents="none"
+      />
       <View style={styles.lockup}>
         <Text style={styles.line} numberOfLines={1}>
           {line}
@@ -176,12 +188,7 @@ export const LoadingStage = memo(function LoadingStage({
 
 const styles = StyleSheet.create({
   stage: { ...StyleSheet.absoluteFill },
-  art: { ...StyleSheet.absoluteFill, opacity: 0.5 },
-  /**
-   * Dark enough that a bright banner cannot wash out a white rule, light enough
-   * that the art still says which show this is.
-   */
-  wash: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(6,6,9,0.74)' },
+  art: { ...StyleSheet.absoluteFill, opacity: 0.55 },
   /**
    * The bracket: episode above the rule, phase below it. NO vertical pad and no
    * nudge — the rule's middle is the frame's middle by construction, and the two

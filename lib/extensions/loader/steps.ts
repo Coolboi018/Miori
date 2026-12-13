@@ -13,7 +13,7 @@
 // uses, so a steps-only source needs no new build.
 
 import { fetchText } from '../fetch';
-import { jsonPath, regexExtract, renderTemplate } from '../tools';
+import { base64UrlToBytes, jsonPath, regexExtract, renderTemplate, utf8Decode } from '../tools';
 
 export interface ManifestStep {
   url: string;
@@ -76,6 +76,20 @@ export function parseRegexSpec(spec: string): { pattern: string; flags: string }
     if (end > 0) return { pattern: s.slice(1, end), flags: s.slice(end + 1).replace(/[^gimsuy]/g, '') };
   }
   return { pattern: spec, flags: '' };
+}
+
+/**
+ * Standard base64 -> UTF-8 text.
+ *
+ * HiAnime hides the player URL in `data-hash="aHR0cHM6Ly9tZWdhcGxheS5idXp6…"`:
+ * the whole embed page, base64, so a regex can find it but cannot read it.
+ */
+export function base64ToText(input: string): string {
+  try {
+    return utf8Decode(base64UrlToBytes(input.trim()));
+  } catch {
+    return '';
+  }
 }
 
 /** First capture group (or whole match) of `spec` in `text`. Never throws. */
@@ -192,13 +206,20 @@ export function titleScore(hint: string, candidate: string): number {
  * shortest title is the base season rather than a movie or a later season that
  * added words.
  */
-export function closestRow(rows: RegExpMatchArray[], closest: ManifestClosest, hint: string): number {
+export function closestRow(
+  rows: RegExpMatchArray[],
+  closest: ManifestClosest,
+  hint: string | string[]
+): number {
+  const hints = (Array.isArray(hint) ? hint : [hint]).filter((h) => !!h && !!h.trim());
   let best = -1;
   let bestScore = -1;
   let bestLen = Infinity;
   rows.forEach((m, i) => {
     const name = groupOrMatch(m, closest.name) ?? '';
-    const score = titleScore(hint, name);
+    // Best of every known name: a site can list an anime under the English
+    // title while a mini-anime carries the romaji.
+    const score = hints.reduce((acc, h) => Math.max(acc, titleScore(h, name)), 0);
     if (score > bestScore || (score === bestScore && name.length < bestLen)) {
       bestScore = score;
       bestLen = name.length;
@@ -206,6 +227,29 @@ export function closestRow(rows: RegExpMatchArray[], closest: ManifestClosest, h
     }
   });
   return best;
+}
+
+/**
+ * A title read out of an HTML attribute is ENTITY-ESCAPED.
+ *
+ * `<li title="That&#39;s How Love Starts">` is what derived sites really serve,
+ * so a row title reached the episode list as `That&#39;s`. Only the handful of
+ * entities a title can carry is handled; anything unknown is left alone rather
+ * than mangled.
+ */
+function decodeEntities(s: string): string {
+  if (s.indexOf('&') < 0) return s;
+  return s.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g, (m, key: string) => {
+    const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+    if (named[key] !== undefined) return named[key];
+    if (key[0] === '#') {
+      const code = key[1] === 'x' || key[1] === 'X'
+        ? parseInt(key.slice(2), 16)
+        : parseInt(key.slice(1), 10);
+      if (Number.isFinite(code) && code > 0) return String.fromCharCode(code);
+    }
+    return m;
+  });
 }
 
 /**
@@ -227,7 +271,7 @@ export function htmlEpisodes(
     if (seen.has(num)) continue;
     seen.add(num);
     const title = html.title ? groupOrMatch(m, html.title) : null;
-    out.push({ number: num, title: title ?? `Episode ${num}` });
+    out.push({ number: num, title: decodeEntities(title ?? `Episode ${num}`) });
   }
   return out;
 }
@@ -292,7 +336,12 @@ export async function runSteps(
     if (step.closest && pattern) {
       const base = step.jsonPath ? String(jsonPath(json ?? text, step.jsonPath) ?? '') : text;
       const rows = regexMatches(base, pattern);
-      const best = closestRow(rows, step.closest, String(scope.titleRaw ?? ''));
+      const listed = String(scope.titleList ?? '').split('\u0001').filter((t) => !!t);
+      const best = closestRow(
+        rows,
+        step.closest,
+        listed.length ? listed : String(scope.titleRaw ?? '')
+      );
       value = best >= 0 ? groupOrMatch(rows[best], step.closest.value) : null;
     } else if (pattern) value = regexMatch(text, pattern);
     else if (step.jsonPath) value = jsonPath(json ?? text, step.jsonPath);

@@ -3,10 +3,10 @@
     "name": "Miori",
     "slug": "Miori",
     "owner": "coolboi018s-team",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "orientation": "default",
     "icon": "./assets/images/icon.png",
-    "scheme": "miori",
+    "scheme": ["miori", "discord-1527940752099901531"],
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true

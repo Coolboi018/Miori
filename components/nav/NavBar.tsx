@@ -202,7 +202,7 @@ export const NavBar = memo(function NavBar({
           accessibilityRole="button"
           accessibilityLabel="Profile"
           hitSlop={6}
-          radius={24}
+          radius={24} pressScale={0.06}
           tint={alpha(color.text.primary, 0.16)}
           style={[styles.avatarBtn, { backgroundColor: plate, borderColor: 'rgba(255,255,255,0.7)' }]}
         >
@@ -231,7 +231,7 @@ export const NavBar = memo(function NavBar({
         accessibilityRole="button"
         accessibilityLabel="Search"
         hitSlop={6}
-        radius={20}
+        radius={20} pressScale={0.06}
         tint={alpha(color.text.primary, 0.14)}
         style={[styles.iconBtn, { backgroundColor: plate, borderColor: plateBorder }]}
       >
@@ -248,7 +248,7 @@ export const NavBar = memo(function NavBar({
           accessibilityRole="button"
           accessibilityLabel="Notifications"
           hitSlop={6}
-          radius={20}
+          radius={20} pressScale={0.06}
           tint={alpha(color.text.primary, 0.14)}
           style={[styles.iconBtn, { backgroundColor: plate, borderColor: plateBorder }]}
         >
@@ -260,7 +260,7 @@ export const NavBar = memo(function NavBar({
         accessibilityRole="button"
         accessibilityLabel="Settings"
         hitSlop={6}
-        radius={20}
+        radius={20} pressScale={0.06}
         tint={alpha(color.text.primary, 0.14)}
         style={[styles.iconBtn, { backgroundColor: plate, borderColor: plateBorder }]}
       >

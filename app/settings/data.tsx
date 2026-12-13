@@ -15,6 +15,7 @@ import {
   kitsuRateStatus,
   type KitsuRateStatus,
 } from '@/lib/media/kitsuEpisodes';
+import { clearKitsuArtCache } from '@/lib/media/kitsuArt';
 import {
   clearCrashJournal,
   readCrashJournal,
@@ -141,6 +142,9 @@ export default function DataSettings() {
       // fills in episode artwork and titles, so leaving it would mean "clear
       // everything" did not.
       await clearKitsuEpisodeCache();
+      // The hero's poster map is the other live Kitsu cache; leaving it would
+      // mean "clear everything" kept the largest art on the device.
+      await clearKitsuArtCache();
       await Promise.all([Image.clearMemoryCache(), Image.clearDiskCache()]);
       setMsg('All caches cleared. Next launch will fetch everything again.');
       setBudget(budgetStatus());
@@ -152,7 +156,11 @@ export default function DataSettings() {
 
   return (
     <SettingsPage title="Storage & Data">
-      <SettingSection title="Storage">
+      {/* One section, two things a person can clear: what the phone remembers
+          about playback, and what it has downloaded. They used to sit under
+          separate headings, which left "Storage" holding a single row after the
+          presence-artwork cache was removed. */}
+      <SettingSection title="On this phone">
         <SettingRow label="Resume positions" hint="Per-episode watch progress saved on this phone.">
           <Text
             style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
@@ -162,21 +170,9 @@ export default function DataSettings() {
             Clear
           </Text>
         </SettingRow>
-        <SettingRow label="Artwork cache" hint="Discord presence icons resolved for posters.">
-          <Text
-            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-            onPress={() => void clearByPrefix('miori:art:', 'Artwork')}
-            accessibilityRole="button"
-          >
-            Clear
-          </Text>
-        </SettingRow>
-      </SettingSection>
-
-      <SettingSection title="Offline cache">
         <SettingRow
-          label="Everything"
-          hint="Cached AniList responses and poster bitmaps. Clearing this makes the next launch fetch from scratch instead of painting from disk."
+          label="Cached data"
+          hint="AniList responses, episode artwork and poster bitmaps. Clearing this makes the next launch fetch from scratch instead of painting from disk."
         >
           <Text
             style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
@@ -212,7 +208,7 @@ export default function DataSettings() {
               ? 'Episode artwork and titles, paced to Kitsu’s limit.'
               : kitsu.pausedForMs > 0
                 ? `Rate limited. Paused for ${Math.ceil(kitsu.pausedForMs / 1000)}s — episode rows show the number chip until then, which is the same thing they show before any artwork arrives.`
-                : `${kitsu.usedInWindow} in the last minute, paced to ${kitsu.perSecond} a second. Only the rows on screen are ever asked for, so this should stay near zero while nothing is being scrolled.`
+                : `${kitsu.usedInWindow} in the last minute. ${kitsu.titles} titles known, ${kitsu.withArt} of ${kitsu.rows} rows have art. Last: ${kitsu.last}.`
           }
         >
           <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>

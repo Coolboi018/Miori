@@ -84,7 +84,7 @@ import {
   gridTileWidth,
 } from '@/components/anime/MediaGrid';
 import { GridSkeleton } from '@/components/anime/GridSkeleton';
-import { HomeSkeleton } from '@/components/anime/HomeSkeleton';
+import { ExploreSkeleton } from '@/components/anime/ExploreSkeleton';
 import { LoadingBoundary } from '@/components/ui/LoadingBoundary';
 import { CenterLabel, SectionHeader } from '@/components/ui/SectionHeader';
 import { SectionLink } from '@/components/ui/SectionLink';
@@ -949,7 +949,7 @@ export default function ExploreScreen() {
       <NavBar title="Explore" />
       <LoadingBoundary
         loading={sectionsLoading}
-        skeleton={<HomeSkeleton tileStyle={tileStyle} />}
+        skeleton={<ExploreSkeleton screenW={screenW} tileStyle={tileStyle} />}
       >
         <FlatList
           ref={scrollRef}

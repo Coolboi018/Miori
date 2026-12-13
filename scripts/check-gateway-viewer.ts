@@ -11,6 +11,7 @@ import {
   gatewayStop,
   gatewayHint,
   gatewayBadge,
+  _noteAuthCheck,
   _onGatewayEvent,
   _registerPush,
   subscribeGatewayStatus,
@@ -87,6 +88,30 @@ _onGatewayEvent({ kind: 'phase', phase: 'resuming' });
 check('10b. resuming same session', 'Authenticating… · sending: dnd', 'Connecting', 'connecting');
 _onGatewayEvent({ kind: 'phase', phase: 'ready' });
 check('10c. resumed', 'Connected · sending: dnd', 'Ready', 'ready');
+
+// 6d. Dead OAuth grant — Discord closes with 4004. The page stops retrying
+//     (a reconnect would 4004 again), so the row has to name the cause and the
+//     fix instead of showing a bare "Disconnected".
+_onGatewayEvent({ kind: 'phase', phase: 'closed', code: 4004 });
+check('10d. connection refused (4004)', 'Discord sign-in expired — log in again', 'Off', 'off');
+// The presence host probes REST with the same token. A live token means the
+// refusal was the connection, not the grant, and the row must say so instead of
+// sending the user to log in again for nothing.
+_noteAuthCheck(true);
+check(
+  '10d2. probe says the token is fine',
+  'Discord refused the connection — your sign-in is fine',
+  'Off',
+  'off'
+);
+_noteAuthCheck(false);
+check('10d3. probe says the grant is dead', 'Discord sign-in expired — log in again', 'Off', 'off');
+// A completed login is a new credential, and must clear the expired row.
+gatewayStart('Bearer new', { name: 'Miori', type: 0, details: 'Browsing Miori', startTimestamp: Date.now(), tier: 'screen' });
+check('10e. new login clears the expired row', 'Disconnected · sending: auto', 'Off', 'off');
+_onGatewayEvent({ kind: 'phase', phase: 'connecting' });
+_onGatewayEvent({ kind: 'phase', phase: 'ready' });
+check('10f. reconnected after login', 'Connected · sending: auto', 'Ready', 'ready');
 
 // 7. Presence off — full reset.
 gatewayStop();

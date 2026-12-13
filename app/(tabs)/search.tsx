@@ -599,7 +599,12 @@ function SearchEmpty({
   }
 
   // ---- loading ----------------------------------------------------------
-  if (busy) return <GridSkeleton columns={columns} screenW={screenW} tileStyle={tileStyle} />;
+  // THREE rows, not two: a first page is twenty-four results, so three rows is
+  // how far the real grid fills the screen behind this — the tiles land into
+  // rows that are already there. Same sweep `GridSkeleton` always had.
+  if (busy) {
+    return <GridSkeleton columns={columns} screenW={screenW} tileStyle={tileStyle} rows={3} />;
+  }
 
   // ---- nothing matched --------------------------------------------------
   return (
@@ -682,7 +687,7 @@ function SearchChip({ label, onPress }: { label: string; onPress: () => void }) 
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={`Search for ${label}`}
-      radius={9999}
+      radius={9999} pressScale={0.05}
       style={[
         styles.chip,
         {
@@ -707,7 +712,7 @@ function ClearLink({ onPress }: { onPress: () => void }) {
       accessibilityRole="button"
       accessibilityLabel="Clear recent searches"
       hitSlop={8}
-      radius={8}
+      radius={8} pressScale={0.05}
       style={styles.clearLink}
     >
       <Text style={[styles.clearLinkText, { color: color.text.muted }]}>Clear</Text>
@@ -722,7 +727,7 @@ function RetryButton({ label, onPress }: { label: string; onPress: () => void })
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={label}
-      radius={9999}
+      radius={9999} pressScale={0.05}
       style={[styles.retry, { borderColor: color.border.strong }]}
     >
       <AppIcon name="reset" size={14} color={color.text.primary} />

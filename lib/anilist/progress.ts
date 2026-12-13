@@ -85,6 +85,31 @@ export interface ProgressSyncPlan {
   status?: MediaListStatus;
 }
 
+/**
+ * Does this phone's "already reported this episode" flag still hold?
+ *
+ * The flag stores the PROGRESS VALUE that was reported. A value is what makes
+ * it expire correctly: AniList's number is the only truth, and when the viewer
+ * lowers it — completed back to watching at episode 1, on the web or in
+ * another client — every flag above that new number is obsolete and must stop
+ * blocking. A bare boolean flag froze the title at whatever Miori last wrote,
+ * so a rewatch of a reset show reported NOTHING: the player saw the flag set
+ * (it is kept per episode, forever) and never even reached this plan.
+ *
+ * `current` is AniList's number from the cached entry. `undefined` means the
+ * entry is not loaded, and the flag must then be trusted exactly as before —
+ * with no number there is no way to tell a rewatch from a reset, and blocking
+ * is the safe answer because a wrong write rolls the account back.
+ */
+export function flagStillBlocks(
+  reported: number | null | undefined,
+  current?: number | null
+): boolean {
+  if (reported == null || !Number.isFinite(reported)) return false;
+  if (typeof current === 'number' && current < reported) return false;
+  return true;
+}
+
 /** True when the finale rule may fire for this entry's status. */
 function promotableFrom(status: ListEntry['status'] | null | undefined): boolean {
   return status == null || status === 'CURRENT' || status === 'PLANNING';

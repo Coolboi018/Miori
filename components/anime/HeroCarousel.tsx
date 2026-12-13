@@ -11,6 +11,13 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
+import { titleNames } from '@/lib/media/kitsuEpisodes';
+import {
+  ensureKitsuPoster,
+  kitsuArtVersion,
+  peekKitsuPoster,
+  subscribeKitsuArt,
+} from '@/lib/media/kitsuArt';
 import { scoreDisplay, formatLabel } from '@/components/anime/format';
 import { font, motion, radii, spacing } from '@/lib/ui/tokens';
 import { coverAccent } from '@/lib/ui/accent';
@@ -78,6 +85,36 @@ export const HeroCarousel = memo(function HeroCarousel({
   // early on an unfocused tab, which killed the re-arm and froze the carousel
   // permanently. See the effect below.
   const isFocusedNow = useIsFocusedNow();
+
+  /**
+   * A BETTER POSTER FOR THE SLIDES ON SCREEN, WHEN KITSU HAS ONE.
+   *
+   * The hero is the app's biggest art surface and AniList caps covers at 460px,
+   * so it is upscaled on every phone. Kitsu's poster runs to 2048 wide.
+   *
+   * THE COST IS ONE OR TWO REQUESTS PER DWELL, not a sweep: only the current
+   * slide and the next are asked for, both are cached on disk for good, and the
+   * two heroes (home and explore) share one cache. AniList art draws first and is
+   * replaced only when a poster lands — so this can never leave a slide empty.
+   *
+   * The subscription is what re-renders on arrival. It is deliberately the only
+   * state here: the memoised carousel must not re-render for anything else.
+   */
+  const [artVersion, setArtVersion] = useState(0);
+  useEffect(() => subscribeKitsuArt(() => setArtVersion(kitsuArtVersion())), []);
+
+  useEffect(() => {
+    if (!len) return;
+    const current = items[index];
+    const next = items[(index + 1) % len];
+    // No `idMal`: the list query does not select it, so the resolver uses its
+    // AniList mapping and then the exact-name route. Adding it to the hero query
+    // is a free extra request field when this ever needs the MAL route here.
+    if (current) void ensureKitsuPoster(current.id, titleNames(current.title));
+    if (next && next.id !== current?.id) void ensureKitsuPoster(next.id, titleNames(next.title));
+    // `artVersion` is not a dependency on purpose: asking is keyed on the slide,
+    // not on posters landing (which would re-ask what is already cached).
+  }, [index, len, items]);
 
   const [epoch, setEpoch] = useState(0);
   const bump = useCallback(() => setEpoch((e) => e + 1), []);
@@ -171,6 +208,10 @@ export const HeroCarousel = memo(function HeroCarousel({
   ).current;
 
   if (!len) return null;
+  // Read here, so a poster that lands while this carousel is on screen re-renders
+  // it. Without this line `peekKitsuPoster` below would be correct and permanently
+  // stale — the map it reads is mutated in place.
+  void artVersion;
   const near = (i: number) =>
     len <= 3 || i === index || i === (index + 1) % len || i === (index - 1 + len) % len;
 
@@ -178,24 +219,16 @@ export const HeroCarousel = memo(function HeroCarousel({
     <View style={[styles.wrap, { height: HERO_HEIGHT }]} {...pan.panHandlers}>
       {items.map((m, i) =>
         near(i) ? (
-          <Dissolve key={m.id} active={i === index} depth={1} passthrough>
+                      <Dissolve key={m.id} active={i === index} depth={1} passthrough>
             <Image
-              // AniList's largest cover, and nothing else.
+              // KITSU'S POSTER WHEN IT HAS ONE, AniList's extraLarge until then.
               //
-              // This used to be swapped for a Kitsu poster (550x780) once a
-              // background lookup resolved. Removed, and the reason is that the
-              // upgrade was never worth what it cost: home and explore each mount
-              // a hero, so the carousel was issuing lookups to a SECOND provider
-              // on every launch to gain 1.43x the pixels on an image most people
-              // see for five seconds at a time — sixteen requests on a cold start,
-              // plus a persisted mapping store, plus a provider whose real
-              // justification was the full-bleed hero and nothing else.
-              //
-              // AniList caps out at 460px (`extraLarge` returns a `large` URL and
-              // every larger size token 404s), so the hero is up against that
-              // ceiling either way. Swapping providers bought back a fraction of a
-              // stop and cost a round-trip.
-              source={{ uri: m.coverImage?.extraLarge ?? m.coverImage?.large }}
+              // `artVersion` is read so this re-renders when a poster lands; the
+              // lookup itself is asked for two slides at a time — see the effect
+              // above for why that is not the sweep this used to be.
+              source={{
+                uri: peekKitsuPoster(m.id) ?? m.coverImage?.extraLarge ?? m.coverImage?.large,
+              }}
               // Required: without it the image sizes to its intrinsic
               // dimensions instead of filling the slide.
               style={StyleSheet.absoluteFill}

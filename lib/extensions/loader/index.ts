@@ -149,7 +149,41 @@ export async function fetchIndex(
  * on every manual refresh is up to five deadlines spent on a repo we already
  * know the address of.
  */
-export async function fetchRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle | null> {
+/**
+ * One download per repository, JOINED by every caller.
+ *
+ * The launch sweep (`registry.checkForUpdates`) and the Extensions page's manual
+ * refresh are independent entry points into the same files, and they overlap in
+ * practice: the sweep waits EXTENSION_SYNC_DELAY_MS after launch, so opening
+ * Settings inside that window sent a second full walk of the same repository at
+ * the same moment. That is double the requests against a raw-file host — the
+ * limit this app is most likely to hit — and two writers racing on one cache,
+ * where the OLDER answer can land last and win.
+ *
+ * Joining is safe because a bundle is read-only data: whoever asks second gets
+ * the same bytes without another trip and sees the same result, not a stale one.
+ *
+ * Keyed by URL ONLY. `knownBase` is an optimisation (skip the probe walk), not a
+ * different resource, so a joiner may inherit another caller's base and still
+ * receive the identical catalogue. The entry is cleared on settle, so a retry
+ * after a failure probes afresh instead of replaying a cached `null` — which is
+ * exactly what `refreshRepo`'s "index moved" fallback depends on.
+ */
+const inFlight = new Map<string, Promise<RepoBundle | null>>();
+
+export function fetchRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle | null> {
+  const running = inFlight.get(repoUrl);
+  if (running) return running;
+  // Deleted unconditionally: a second fetch can only start after this one has
+  // settled and cleared the key, so there is no newer entry to protect.
+  const run = loadRepo(repoUrl, knownBase).finally(() => {
+    inFlight.delete(repoUrl);
+  });
+  inFlight.set(repoUrl, run);
+  return run;
+}
+
+async function loadRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle | null> {
   const base = knownBase ?? (await resolveBase(repoUrl));
   if (!base) return null;
   const indexRead = await readJson(`${base}/index.json`, INDEX_TIMEOUT_MS, 'extension index');

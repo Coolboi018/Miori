@@ -13,8 +13,16 @@
 //    the row's (see Chrome.tsx's four-slots comment for why the column, not
 //    the chip, owns geometry).
 
-import { memo } from 'react';
+import { memo, useCallback } from 'react';
 import { Pressable, StyleSheet, Text } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { AppIcon } from '@/components/ui/AppIcon';
 import { font, radii } from '@/lib/ui/tokens';
@@ -67,9 +75,29 @@ export const Trigger = memo(function Trigger({
   disabled?: boolean;
   onPress: () => void;
 }) {
+  /**
+   * THE CHIP NODS.
+   *
+   * The fill already changes while held, which is the state; this adds the
+   * physical answer — a 4% dip with a spring back. Small on purpose: these chips
+   * sit in a fixed-width column, and a chip that visibly shrinks away from its
+   * neighbours reads as a wobble in the bar rather than as feedback.
+   */
+  const reduced = useReducedMotion();
+  const held = useSharedValue(0);
+  const motion = useAnimatedStyle(() => ({ transform: [{ scale: 1 - held.value * 0.04 }] }));
+  const onPressIn = useCallback(() => {
+    if (!reduced) held.value = withTiming(1, { duration: 90, easing: Easing.out(Easing.quad) });
+  }, [held, reduced]);
+  const onPressOut = useCallback(() => {
+    if (!reduced) held.value = withSpring(0, { damping: 18, stiffness: 320, mass: 0.6 });
+  }, [held, reduced]);
+
   return (
     <Pressable
       onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
       disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={label}
@@ -82,15 +110,17 @@ export const Trigger = memo(function Trigger({
         pressed && !disabled ? styles.triggerPressed : null,
       ]}
     >
-      <AppIcon
-        name={icon}
-        size={18}
-        color={disabled ? 'rgba(255,255,255,0.35)' : '#fff'}
-        strokeWidth={2}
-      />
-      <Text style={styles.triggerLabel} numberOfLines={1}>
-        {label}
-      </Text>
+      <Animated.View style={[styles.triggerInner, motion]}>
+        <AppIcon
+          name={icon}
+          size={18}
+          color={disabled ? 'rgba(255,255,255,0.35)' : '#fff'}
+          strokeWidth={2}
+        />
+        <Text style={styles.triggerLabel} numberOfLines={1}>
+          {label}
+        </Text>
+      </Animated.View>
     </Pressable>
   );
 });
@@ -103,7 +133,11 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 7,
-    borderRadius: radii.full,
+    // A CHIP, not a pill. See `Chrome.tsx`'s shape hierarchy: circles are for
+    // transport only, so a chip is a soft-cornered box like every other piece of
+    // chrome in the player. Full-round pills here made the bottom bar look like
+    // a second row of buttons.
+    borderRadius: radii.lg,
     backgroundColor: SURFACE.fill,
     // The edge is the whole point: a flat 10% white fill is invisible over a
     // pale sky, and the chip then reads as a label floating on the video. Same
@@ -112,6 +146,15 @@ const styles = StyleSheet.create({
     borderColor: SURFACE.edge,
     maxWidth: '100%',
     alignSelf: 'center',
+  },
+  // The content only: the scale must not move the chip's outer box, or the
+  // neighbour gaps breathe while the finger is down.
+  triggerInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minWidth: 0,
   },
   triggerActive: {
     backgroundColor: SURFACE.fillActive,

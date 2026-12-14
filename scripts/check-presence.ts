@@ -32,6 +32,7 @@
  */
 
 type NodeRequire = {
+  (id: string): Record<string, unknown>;
   resolve(id: string): string;
   cache: Record<string, unknown>;
 };
@@ -49,6 +50,8 @@ const KEYCHAIN = new Map<string, string>();
 const memStore = new Map<string, string>();
 
 function installStubs() {
+  const realConfig = require('../lib/presence/config');
+
   const stub = (id: string, exports: unknown) => {
     const path = require.resolve(id);
     require.cache[path] = {
@@ -61,6 +64,22 @@ function installStubs() {
       paths: [],
     };
   };
+
+  /**
+   * THE TOKEN SWITCH, FORCED ON FOR THIS BATTERY.
+   *
+   * Every scenario here drives the gateway through the LEGACY credential
+   * (`saveDiscordToken`), because that is the transport this file was written
+   * to pin: resume vs identify, the release race, one session. In the app the
+   * switch is off (the OAuth grant is the only credential), and with it off
+   * `getDiscordToken` answers null, so no frame would ever reach the capture and
+   * every case would fail for the wrong reason.
+   *
+   * The real module is loaded first and only this one field is overridden, so the
+   * app id, name and activity type stay the shipped values instead of copies
+   * that can drift.
+   */
+  stub('../lib/presence/config', { ...realConfig, LEGACY_TOKEN_LOGIN: true });
 
   stub('expo-secure-store', {
     getItemAsync: async (k: string) => KEYCHAIN.get(k) ?? null,

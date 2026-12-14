@@ -16,6 +16,7 @@ import type { HlsVariant } from '@/lib/extensions/hls';
 import type { SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { effectiveRate, formatRate, SPEED_STEPS, type SpeedState } from '@/lib/player/speed';
 import { readSourceTrip, sourceSkipHint } from '@/lib/player/sourceLedger';
+import { useSetting } from '@/lib/settings/useSetting';
 
 import type { MenuId } from './Chrome';
 import type { MenuRow } from './Menu';
@@ -326,6 +327,25 @@ export function usePlayerMenuRows({
 
   const subsLabel = tracks.length === 0 || trackIndex < 0 ? 'Off' : (tracks[trackIndex]?.lang ?? tracks[trackIndex]?.label ?? 'On');
 
+  /**
+   * The skip switches, read here only for the ROOT SUMMARY.
+   *
+   * The panel's own view owns the real controls (it reads and writes the same
+   * keys); this read exists so the root row can say "Intro + outro" without
+   * opening it — the root is a summary of the episode's state, and a row that
+   * says nothing there is the one row you have to open to understand.
+   */
+  const autoSkipIntro = useSetting('player.autoSkipIntro');
+  const autoSkipOutro = useSetting('player.autoSkipOutro');
+  const skipHint =
+    autoSkipIntro && autoSkipOutro
+      ? 'Intro + outro'
+      : autoSkipIntro
+        ? 'Intro only'
+        : autoSkipOutro
+          ? 'Outro only'
+          : 'Off';
+
   // The panel's ROOT list — the drill-in entries, each carrying its live value
   // as the hint so the root doubles as an at-a-glance summary of the episode.
   const rootRows: MenuRow[] = useMemo(
@@ -339,10 +359,17 @@ export function usePlayerMenuRows({
         to: 'source',
         group: 'Playback',
       },
+      {
+        key: 'playback',
+        label: 'Auto-skip',
+        hint: skipHint,
+        to: 'playback',
+        group: 'Playback',
+      },
       { key: 'subs', label: 'Subtitles', hint: subsLabel, to: 'subs', group: 'Subtitles' },
       { key: 'subsSettings', label: 'Subtitle settings', hint: 'Size · position · style', to: 'subsSettings', group: 'Subtitles' },
     ],
-    [speed, qualityLabel, sources.length, srcIndex, subsLabel]
+    [speed, qualityLabel, sources.length, srcIndex, subsLabel, skipHint]
   );
 
   return { speedRows, qualityRows, sourceRows, subRows, rootRows, qualityLabel, subsLabel };
@@ -360,6 +387,8 @@ export function menuTitle(m: MenuId): string {
       return 'Source';
     case 'subsSettings':
       return 'Subtitle settings';
+    case 'playback':
+      return 'Auto-skip';
     default:
       return 'Subtitles';
   }

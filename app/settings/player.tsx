@@ -19,12 +19,11 @@
 // Software / Auto, all three of which produced a byte-identical
 // `PlayerTuning`. `scripts/check-player-scrub.ts` pins the absence.
 
-import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 import { clearVideoCacheAsync, setVideoCacheSizeAsync } from 'expo-video';
-import { useRouter } from 'expo-router';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useTheme } from '@/lib/ui/useTheme';
-import { font, spacing } from '@/lib/ui/tokens';
+import { font, radii, spacing } from '@/lib/ui/tokens';
 import {
   PLAYER_BUFFERS,
   PLAYER_CACHES,
@@ -37,7 +36,9 @@ import {
 } from '@/lib/settings/store';
 import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
 import { SettingsPage } from '@/components/settings/SettingsPage';
-import { SettingRow, SettingSection } from '@/components/ui/settings';
+import { RowButton, SettingRow, SettingSection, SettingSegments } from '@/components/ui/settings';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useBusyAction } from '@/lib/ui/useBusyAction';
 import { clearAllResume } from '@/lib/progress';
 import { createRegistry } from '@/lib/extensions/registry';
 
@@ -51,8 +52,10 @@ const TRIGGER_WORDS: Record<(typeof PLAYER_TRIGGER_IDS)[number], { label: string
 
 export default function PlayerSettings() {
   const { color } = useTheme();
-  const router = useRouter();
   const setSetting = useSetSetting();
+  /** "Clear" on resume positions deletes real progress, so it asks and spins. */
+  const { busyKey, run } = useBusyAction();
+  const [resetting, setResetting] = useState(false);
   const buffer = useSetting('player.buffer');
   const autoSkipIntro = useSetting('player.autoSkipIntro');
   const autoSkipOutro = useSetting('player.autoSkipOutro');
@@ -101,24 +104,23 @@ export default function PlayerSettings() {
             Native surface (SurfaceView) can be smoother on weak hardware. If you see
             subtitle/chrome glitches or wrong layering afterwards, switch back to Auto here.
           </Text>
+          {/* The two answers are real buttons now, not a filled box beside bare
+              text: "Try it" is the action this card exists for, and the other
+              answer has to look like a choice rather than like a caption. */}
           <View style={styles.hintActions}>
-            <Pressable
+            <RowButton
+              label="Try it"
+              variant="prominent"
               onPress={() => {
                 setSetting('player.engine', 'native');
                 setSetting('player.surfaceHintDismissed', true);
               }}
-              style={[styles.hintBtn, { backgroundColor: color.accent.base }]}
-            >
-              <Text style={styles.hintBtnText}>Try it</Text>
-            </Pressable>
-            <Pressable
+            />
+            <RowButton
+              label="Don’t show again"
+              variant="neutral"
               onPress={() => setSetting('player.surfaceHintDismissed', true)}
-              style={styles.hintBtnGhost}
-            >
-              <Text style={[styles.hintBtnGhostText, { color: color.text.muted }]}>
-                Don&apos;t show again
-              </Text>
-            </Pressable>
+            />
           </View>
         </View>
       ) : null}
@@ -149,19 +151,35 @@ export default function PlayerSettings() {
         ))}
       </SettingSection>
 
+      {/*
+        PILLS, NOT A CHECK COLUMN.
+
+        Quality, buffer, cache, swipe sides and the video surface are all the same
+        shape of question: a short, closed set, one answer. Drawn as rows with a
+        trailing check, that shape cost a full row per option — five rows here for
+        a setting most people touch once — and the answer was readable only by
+        scanning down a column of glyphs. A segmented track says "pick one of
+        these" in the space of one row, shows the choice where the finger is, and
+        matches the segmented controls already in this app's settings.
+
+        The check rows stay where they earn their space: the SOURCE list, whose
+        options are a variable number with long names.
+      */}
       <SettingSection title="Default quality">
-        <Text style={[styles.bufferHint, { color: color.text.muted }]}>
-          Locked when a source offers it; otherwise the player stays in Auto. The quality menu in the player still overrides it per episode.
-        </Text>
-        {PLAYER_DEFAULT_QUALITIES.map((q) => (
-          <SettingRow
-            key={q.key}
-            label={q.label}
-            hint={q.hint}
-            selected={defaultQuality === q.key}
-            onSelect={() => setSetting('player.defaultQuality', q.key)}
+        <View style={styles.choice}>
+          <SettingSegments
+            stretch
+            // The stored value is a free string (a provider may ship 1440p), so
+            // it is narrowed for the track only.
+            value={defaultQuality as (typeof PLAYER_DEFAULT_QUALITIES)[number]['key']}
+            options={PLAYER_DEFAULT_QUALITIES.map((q) => [q.key, q.label] as const)}
+            onChange={(v) => setSetting('player.defaultQuality', v)}
           />
-        ))}
+          <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+            {PLAYER_DEFAULT_QUALITIES.find((q) => q.key === defaultQuality)?.hint ??
+              'Locked when a source offers it; otherwise the player stays in Auto.'}
+          </Text>
+        </View>
       </SettingSection>
 
       <SettingSection title="Skip">
@@ -192,29 +210,30 @@ export default function PlayerSettings() {
       </SettingSection>
 
       <SettingSection title="Buffer">
-        <Text style={[styles.bufferHint, { color: color.text.muted }]}>Controls video buffered ahead of playback. Higher settings use more memory; earlier timeline seeks may still need to load.</Text>
-        {PLAYER_BUFFERS.map((b) => (
-          <SettingRow
-            key={b.key}
-            label={b.label}
-            hint={b.hint}
-            selected={buffer === b.key}
-            onSelect={() => setSetting('player.buffer', b.key as PlayerBufferKey)}
+        <View style={styles.choice}>
+          <SettingSegments
+            stretch
+            value={buffer}
+            options={PLAYER_BUFFERS.map((b) => [b.key, b.label] as const)}
+            onChange={(v) => setSetting('player.buffer', v as PlayerBufferKey)}
           />
-        ))}
+          <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+            Video held ahead of the playhead. {PLAYER_BUFFERS.find((b) => b.key === buffer)?.hint}.
+          </Text>
+        </View>
       </SettingSection>
 
       {Platform.OS === 'android' ? (
         <SettingSection title="Episode cache">
-          <Text style={[styles.bufferHint, { color: color.text.muted }]}>Keeps stream data on this device for rewinds and replays. Off writes nothing to disk; choosing it also clears what is already cached. Higher limits use more storage. Changes apply the next time the player loads.</Text>
-          {PLAYER_CACHES.map((profile) => (
-            <SettingRow
-              key={profile.key}
-              label={profile.label}
-              hint={profile.hint}
-              selected={cache === profile.key}
-              onSelect={() => {
-                setSetting('player.cache', profile.key as PlayerCacheKey);
+          <View style={styles.choice}>
+            <SettingSegments
+              stretch
+              value={cache}
+              options={PLAYER_CACHES.map((p) => [p.key, p.label] as const)}
+              onChange={(key) => {
+                setSetting('player.cache', key as PlayerCacheKey);
+                const profile = PLAYER_CACHES.find((p) => p.key === key);
+                if (!profile) return;
                 if (profile.key === 'off') {
                   // There is no size to set here: the player simply stops
                   // writing. Reclaim whatever an earlier profile left behind.
@@ -230,7 +249,12 @@ export default function PlayerSettings() {
                 });
               }}
             />
-          ))}
+            <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+              {`Stream data kept for rewinds and replays. ${
+                PLAYER_CACHES.find((p) => p.key === cache)?.hint ?? 'Nothing is written to disk.'
+              }. Changes apply the next time the player loads.`}
+            </Text>
+          </View>
         </SettingSection>
       ) : null}
 
@@ -238,18 +262,18 @@ export default function PlayerSettings() {
           "how the player behaves under my thumb". Two rows, not a swap switch:
           a switch says "the other one" without ever naming either half. */}
       <SettingSection title="Swipe sides">
-        <Text style={[styles.bufferHint, { color: color.text.muted }]}>
-          Slide up or down on the video to change volume or brightness. Volume moves the media volume of the phone (the same one the hardware keys move); brightness only changes this player. Which one you get depends on the half you start the slide on. Swiping up always raises.
-        </Text>
-        {PLAYER_SWIPE_SIDES.map((s) => (
-          <SettingRow
-            key={s.key}
-            label={s.label}
-            hint={s.hint}
-            selected={swipeSides === s.key}
-            onSelect={() => setSetting('player.swipeSides', s.key)}
+        <View style={styles.choice}>
+          <SettingSegments
+            stretch
+            value={swipeSides}
+            options={PLAYER_SWIPE_SIDES.map((s) => [s.key, s.label] as const)}
+            onChange={(v) => setSetting('player.swipeSides', v)}
           />
-        ))}
+          <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+            Slide up or down on the video: one half is volume (the phone’s own media volume),
+            the other is brightness (this player only). Swiping up always raises.
+          </Text>
+        </View>
       </SettingSection>
 
       <SettingSection title="Player controls">
@@ -268,55 +292,85 @@ export default function PlayerSettings() {
         ))}
       </SettingSection>
 
-      <SettingSection title="Advanced">
-        <Text style={[styles.bufferHint, { color: color.text.muted }]}>
-          Video surface. Native (SurfaceView) can be smoother on weak hardware but may glitch
-          overlays; Auto (TextureView) is the safe default.
-        </Text>
-        {PLAYER_ENGINES.map((e) => (
-          <SettingRow
-            key={e.key}
-            label={e.label}
-            hint={e.hint}
-            selected={engine === e.key}
-            onSelect={() => setSetting('player.engine', e.key)}
+      <SettingSection title="Video surface">
+        <View style={styles.choice}>
+          <SettingSegments
+            stretch
+            value={engine}
+            options={PLAYER_ENGINES.map((e) => [e.key, e.label] as const)}
+            onChange={(v) => setSetting('player.engine', v)}
           />
-        ))}
+          <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+            {PLAYER_ENGINES.find((e) => e.key === engine)?.hint}.
+          </Text>
+        </View>
       </SettingSection>
 
       <SettingSection title="Playback data">
         <SettingRow label="Reset resume positions" hint="Forget where you left off in every anime.">
-          <Pressable
-            onPress={async () => {
-              await clearAllResume();
-              router.replace('/settings/player');
-            }}
-            accessibilityRole="button"
-            hitSlop={8}
-          >
-            <Text style={[styles.clearText, { color: color.status.danger }]}>Clear</Text>
-          </Pressable>
+          <RowButton
+            label="Clear"
+            variant="danger"
+            busy={busyKey === 'resume'}
+            onPress={() => setResetting(true)}
+          />
         </SettingRow>
       </SettingSection>
+
+      <ConfirmDialog
+        visible={resetting}
+        danger
+        title="Reset resume positions?"
+        body="Every anime goes back to the start. Your AniList progress and downloads are not touched."
+        confirmLabel="Clear"
+        busy={busyKey === 'resume'}
+        onConfirm={() => {
+          setResetting(false);
+          void run('resume', clearAllResume);
+        }}
+        onCancel={() => setResetting(false)}
+      />
     </SettingsPage>
   );
 }
 
 const styles = StyleSheet.create({
-  bufferHint: { fontSize: 13, lineHeight: 18, paddingHorizontal: spacing.md, paddingBottom: spacing.sm },
-  clearText: { fontFamily: font.semibold, fontSize: 14 },
-  hintCard: {
-    margin: spacing.md,
-    padding: spacing.md,
-    borderRadius: 12,
-    borderWidth: 1,
+  // The note under a section title. Padding matches the rows' `lg` so the
+  // paragraph starts on the same left edge as the label below it — at `md` it
+  // sat 4pt in and read as slightly indented.
+  bufferHint: {
+    fontSize: 13,
+    lineHeight: 18,
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+  },
+  /** A segmented control as the whole row, with its chosen option explained. */
+  choice: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
     gap: spacing.sm,
   },
-  hintTitle: { fontFamily: font.semibold, fontSize: 14 },
-  hintBody: { fontSize: 13, lineHeight: 18 },
-  hintActions: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.xs },
-  hintBtn: { paddingHorizontal: spacing.md, paddingVertical: spacing.xs, borderRadius: 8 },
-  hintBtnText: { color: '#000', fontFamily: font.semibold, fontSize: 13 },
-  hintBtnGhost: { paddingHorizontal: spacing.sm, paddingVertical: spacing.xs },
-  hintBtnGhostText: { fontSize: 13 },
+  choiceHint: {
+    fontSize: 12,
+    lineHeight: 17,
+    paddingHorizontal: spacing.xs,
+  },
+  // Same card language as `SettingSection`: the page's card radius and a
+  // hairline, not this screen's own 12/1px pair.
+  hintCard: {
+    marginHorizontal: spacing.lg,
+    marginTop: spacing.xxl,
+    padding: spacing.lg,
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    gap: spacing.xs,
+  },
+  hintTitle: { fontFamily: font.semibold, fontSize: 15 },
+  hintBody: { fontSize: 12, lineHeight: 17, marginTop: 2 },
+  hintActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginTop: spacing.md,
+  },
 });

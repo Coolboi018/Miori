@@ -221,6 +221,18 @@ import {
 } from '@/lib/net/connectivity';
 import { useNetworkStatus } from '@/lib/net/network';
 
+/**
+ * HOW MANY "Change source" TAPS ONE EPISODE GETS.
+ *
+ * Two, not unlimited. The walk wraps, so before this the button could hop
+ * forever through the same handful of dead sources — each hop a resolve plus its
+ * 14-second first-frame window — and the card looked the same at the start and
+ * the end. After two hops the honest answer is "this will not play here", and
+ * the card says so with Try again and an exit instead of one more invitation to
+ * repeat itself. Reset by moving to another episode, not by a retry.
+ */
+const CHANGE_SOURCE_HOPS = 2;
+
 /** Seconds between resume writes. Matches the old page; not worth churning. */
 const SAVE_EVERY = 10;
 /**
@@ -5306,7 +5318,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       errorRef.current = OFFLINE_MESSAGE;
       return;
     }
-    void load({ fresh: true });
+    /**
+     * A RETRY IS A FETCH, NEVER A NAVIGATION.
+     *
+     * `load({ fresh: true })` drops the resolve cache and re-probes every
+     * extension — the same path an episode open takes — and it clears `error`
+     * itself on its first line, so the card closes and the loading stage takes
+     * over. Nothing here may route: a viewer who pressed "Try again" asked for
+     * another attempt at THIS episode, and sending them home would throw away
+     * the episode and the position they were watching.
+     *
+     * The `.catch` is a floor, not a handler: `load` already handles its own
+     * failures and writes `error`, but a rejection escaping a press handler is
+     * an uncaught exception, and a failed retry must not cost more than a card.
+     */
+    void load({ fresh: true }).catch((e: unknown) => {
+      if (__DEV__) console.warn('[player] retry failed:', e);
+    });
   }, [load, resetAutoRecovery]);
 
   /**
@@ -5323,11 +5351,25 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * and covers it, so without its own button the source list would be one tap
    * further away than the only decision actually worth making here.
    */
+  /**
+   * The per-episode hop budget. Reset when the EPISODE changes (a new episode
+   * has its own sources and its own chances) and never by a retry — that is the
+   * whole point of the cap: a failing stretch cannot buy more hops by failing
+   * again.
+   */
+  const [sourceHops, setSourceHops] = useState(0);
+  useEffect(() => {
+    setSourceHops(0);
+  }, [epNum]);
+
   const onChangeSource = useCallback(() => {
     // A fresh decision by the viewer: the budget and every automatic verdict
     // about this connection restart with it.
     budgetRef.current = freshBudget();
     resetAutoRecovery();
+    // SPEND ONE OF THE TWO HOPS this episode gets. The card hides the button at
+    // zero (see `changeSourceLeft`), so the walk cannot be restarted forever.
+    setSourceHops((n) => n + 1);
     const i = srcIndexRef.current;
     if (sourcesRef.current.length > 1) {
       armResume();
@@ -5356,7 +5398,33 @@ const applyResumePosition = useCallback((resumeAt: number) => {
        * resolves by label (see `pickedLabel`) before it builds a source.
        */
       sourceChosenRef.current = true;
-      setSrcIndex((i + 1) % sourcesRef.current.length);
+      /**
+       * NEVER THE SAME SOURCE TWICE, AND PREFER ONE THAT IS NOT ALREADY DEAD.
+       *
+       * `(i + 1) % length` alone wrapped straight back around on a two-source
+       * list, so a second tap on "Change source" could hand the viewer the same
+       * server that had just refused them. This walks the list from the current
+       * index and takes the first entry the session is NOT already skipping
+       * (`isSourceSkipped` — the ledger's verdict), falling back to the next one
+       * in order when every alternative is skipped. The card caps this at two
+       * hops anyway; this is what makes each of those two mean something.
+       */
+      const list = sourcesRef.current;
+      const order = list.map((_, k) => (i + 1 + k) % list.length);
+      // `isSourceSkipped` reads the ledger, and this handler is a press — an
+      // exception here would be uncaught, so one bad entry must cost a hop of
+      // preference, not the screen.
+      const usable = (k: number) => {
+        try {
+          const extId = list[k]?.extId;
+          return extId ? !isSourceSkipped(extId) : false;
+        } catch {
+          return false;
+        }
+      };
+      const next =
+        order.find((k) => k !== i && usable(k)) ?? order.find((k) => k !== i) ?? i;
+      setSrcIndex(next);
     } else {
       void load({ fresh: true });
     }
@@ -5919,7 +5987,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     setPanelOpen(true);
   }, []);
   const onToggleSettingsMenu = useCallback(() => {
-    setMenu(menu === 'root' || menu === 'subsSettings' ? null : 'root');
+    setMenu(menu === 'root' || menu === 'subsSettings' || menu === 'playback' ? null : 'root');
   }, [menu]);
   const onTrackWidth = useCallback((w: number) => {
     trackWidthRef.current = w;
@@ -6101,13 +6169,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // under it — the arbitration cost, paid for seeks that never flash the
       // overlay. A tap in the middle (dead band) still toggles instantly.
       onTap: () => {
-        if (locked) {
-          // A locked frame's tap only ever reveals the unlock button; it must
-          // not toggle the chrome or unlocking would be a two-tap operation
-          // with an invisible first step.
-          onToggleLock();
-          return;
-        }
+        /**
+         * LOCKED: A TAP DOES NOTHING. It certainly does not unlock.
+         *
+         * This used to call `onToggleLock()`, with a comment claiming the tap
+         * "only reveals the unlock button". It did not reveal anything — it
+         * unlocked. So the lock was defeated by any stray touch of the frame:
+         * a phone in a pocket, a thumb resting on the screen, a brush against a
+         * sleeve. That is the one thing the lock exists to prevent, and it also
+         * made the button pointless, because reaching for it was already an
+         * unlock.
+         *
+         * The unlock button is ALWAYS mounted while locked (`UnlockAffordance`
+         * below), so there is nothing for a tap to reveal. Leaving it alone is
+         * both the honest behaviour and the safe one: a thumb across the frame
+         * must never unlock it.
+         */
+        if (locked) return;
         toggleControls();
       },
       // A pair produces ONLY its seek — no chrome flip, no cleanup to race.
@@ -6124,7 +6202,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }),
     [
       locked,
-      onToggleLock,
       toggleControls,
       onGestureSeek,
       onHoldStart,
@@ -6547,7 +6624,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         onEpisodes={onOpenEpisodes}
         onLock={onToggleLock}
         onSettings={onToggleSettingsMenu}
-        settingsActive={menu === 'root' || menu === 'subsSettings'}
+        settingsActive={menu === 'root' || menu === 'subsSettings' || menu === 'playback'}
         onPip={onPip}
         pipAvailable={pipSupported}
         locked={locked}
@@ -6738,6 +6815,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           headline={failure ? failure.headline : error}
           detail={failure && failure.detail !== failure.headline ? failure.detail : null}
           sourceCount={sources.length}
+          changeSourceLeft={CHANGE_SOURCE_HOPS - sourceHops}
           onRetry={onRetry}
           onChangeSource={onChangeSource}
           onBack={onBack}

@@ -868,10 +868,19 @@ check(
 );
 check(
   'the error card offers a way OUT, not only a way to retry',
+  // Re-drawn on 14 Dec (card + `CardButton`): the ghost exit is `btnGhost`
+  // now, and the card takes one more prop (`changeSourceLeft`) before `onBack`.
   /onPress=\{onBack\}/.test(cards) &&
-    /errorBtnGhost/.test(cards) &&
-    /<PlaybackErrorCard[\s\S]{0,400}?onBack=\{onBack\}/.test(screen),
+    /btnGhost/.test(cards) &&
+    /<PlaybackErrorCard[\s\S]{0,800}?onBack=\{onBack\}/.test(screen),
   'on iOS there is no hardware back button and this route has no header'
+);
+check(
+  'Try again re-fetches the streams rather than leaving the screen',
+  // 14 Dec: the card's primary action must be a `load({ fresh: true })` — the
+  // same path an episode open takes — and it must never route.
+  /void load\(\{ fresh: true \}\)\.catch/.test(screen),
+  'a retry that navigates home throws away the episode and the position the viewer was watching'
 );
 check(
   'a malformed route is refused before it writes anything',

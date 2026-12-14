@@ -1,11 +1,13 @@
 import { useCallback, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Image } from 'expo-image';
 import { useFocusEffect } from 'expo-router';
 import { useTheme } from '@/lib/ui/useTheme';
-import { font, radii, spacing } from '@/lib/ui/tokens';
-import { SettingRow, SettingSection } from '@/components/ui/settings';
+import { font, spacing } from '@/lib/ui/tokens';
+import { RowButton, SettingRow, SettingSection } from '@/components/ui/settings';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useBusyAction } from '@/lib/ui/useBusyAction';
 import { SettingsPage } from '@/components/settings/SettingsPage';
 import { gatewayStatus, type GatewayStatus } from '@/lib/presence/discord';
 import { clearCache, queryClient } from '@/lib/query/client';
@@ -16,6 +18,7 @@ import {
   type KitsuRateStatus,
 } from '@/lib/media/kitsuEpisodes';
 import { clearKitsuArtCache } from '@/lib/media/kitsuArt';
+import { clearPresenceArtCache } from '@/lib/presence/art';
 import {
   clearCrashJournal,
   readCrashJournal,
@@ -145,6 +148,7 @@ export default function DataSettings() {
       // The hero's poster map is the other live Kitsu cache; leaving it would
       // mean "clear everything" kept the largest art on the device.
       await clearKitsuArtCache();
+      await clearPresenceArtCache();
       await Promise.all([Image.clearMemoryCache(), Image.clearDiskCache()]);
       setMsg('All caches cleared. Next launch will fetch everything again.');
       setBudget(budgetStatus());
@@ -154,6 +158,24 @@ export default function DataSettings() {
     }
   }, []);
 
+  /**
+   * BOTH CLEAR ROWS ASK FIRST. "Clear" here deletes real data — watch positions
+   * are the only record of where someone is in an episode, and the cache is what
+   * makes the app open instantly. One tap should not undo either, and the row's
+   * label is a word away from its neighbour's.
+   */
+  const { busyKey, run } = useBusyAction();
+  const [confirm, setConfirm] = useState<null | {
+    title: string;
+    body: string;
+    label: string;
+    action: () => void;
+  }>(null);
+
+  const clearResume = () => {
+    void run('resume', () => clearByPrefix('miori:pos:', 'Resume'));
+  };
+
   return (
     <SettingsPage title="Storage & Data">
       {/* One section, two things a person can clear: what the phone remembers
@@ -162,25 +184,37 @@ export default function DataSettings() {
           presence-artwork cache was removed. */}
       <SettingSection title="On this phone">
         <SettingRow label="Resume positions" hint="Per-episode watch progress saved on this phone.">
-          <Text
-            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-            onPress={() => void clearByPrefix('miori:pos:', 'Resume')}
-            accessibilityRole="button"
-          >
-            Clear
-          </Text>
+          <RowButton
+            label="Clear"
+            variant="danger"
+            busy={busyKey === 'resume'}
+            onPress={() =>
+              setConfirm({
+                title: 'Clear resume positions?',
+                body: 'Every episode goes back to 0:00. Nothing else on the phone is touched.',
+                label: 'Clear',
+                action: clearResume,
+              })
+            }
+          />
         </SettingRow>
         <SettingRow
           label="Cached data"
           hint="AniList responses, episode artwork and poster bitmaps. Clearing this makes the next launch fetch from scratch instead of painting from disk."
         >
-          <Text
-            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-            onPress={() => void clearEverything()}
-            accessibilityRole="button"
-          >
-            Clear
-          </Text>
+          <RowButton
+            label="Clear"
+            variant="danger"
+            busy={busyKey === 'cached'}
+            onPress={() =>
+              setConfirm({
+                title: 'Clear cached data?',
+                body: 'AniList responses, episode artwork and poster images are deleted. The next launch downloads them again, which is slower once.',
+                label: 'Clear',
+                action: () => void run('cached', clearEverything),
+              })
+            }
+          />
         </SettingRow>
       </SettingSection>
 
@@ -225,13 +259,13 @@ export default function DataSettings() {
                 : `${describeCrash(crashes[0])}. Written by the app itself, so it is readable without a cable — and the stack is below.`
           }
         >
-          <Text
-            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-            onPress={() => void clearCrashes()}
-            accessibilityRole="button"
-          >
-            {crashes && crashes.length > 0 ? 'Clear' : 'None'}
-          </Text>
+          <RowButton
+            label={crashes && crashes.length > 0 ? 'Clear' : 'None'}
+            variant="danger"
+            disabled={!crashes || crashes.length === 0}
+            busy={busyKey === 'crashes'}
+            onPress={() => void run('crashes', clearCrashes)}
+          />
         </SettingRow>
         {crashes && crashes.length > 0 ? (
           <View style={{ paddingHorizontal: spacing.lg, paddingBottom: spacing.md }}>
@@ -272,19 +306,36 @@ export default function DataSettings() {
               : 'Presence socket state.'
           }
         >
-          <Pressable
-            onPress={async () => {
-              const { updateBrowsing } = await import('@/lib/presence/discord');
-              await updateBrowsing('Presence self-test');
-              setTimeout(() => setGw(gatewayStatus()), 3000);
+          <RowButton
+            label="Test"
+            variant="neutral"
+            onPress={() => {
+              void (async () => {
+                const { updateBrowsing } = await import('@/lib/presence/discord');
+                await updateBrowsing('Presence self-test');
+                setTimeout(() => setGw(gatewayStatus()), 3000);
+              })();
             }}
-            accessibilityRole="button"
-            style={{ backgroundColor: color.accent.muted, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, borderRadius: radii.full }}
-          >
-            <Text style={{ color: color.text.primary, fontSize: 14, fontFamily: font.semibold }}>Test</Text>
-          </Pressable>
+          />
         </SettingRow>
       </SettingSection>
+
+      {confirm ? (
+        <ConfirmDialog
+          visible
+          danger
+          title={confirm.title}
+          body={confirm.body}
+          confirmLabel={confirm.label}
+          busy={busyKey != null}
+          onConfirm={() => {
+            const action = confirm.action;
+            setConfirm(null);
+            action();
+          }}
+          onCancel={() => setConfirm(null)}
+        />
+      ) : null}
 
       {msg ? (
         <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.sm }}>

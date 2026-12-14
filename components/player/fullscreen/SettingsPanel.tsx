@@ -87,11 +87,20 @@ import {
   type SubtitlePositionKey,
   type SubtitleSizeKey,
 } from '@/lib/settings/store';
+import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
+import { SettingToggle } from '@/components/ui/settings';
 import { SUBTITLE_TYPEGRAPHY } from '@/lib/subtitles/style';
 import { formatSubtitleDelay } from '@/lib/subtitles/vtt';
 
 /** The views the panel can show. The screen's `menu` state is this union. */
-export type PanelView = 'root' | 'speed' | 'quality' | 'source' | 'subs' | 'subsSettings';
+export type PanelView =
+  | 'root'
+  | 'speed'
+  | 'quality'
+  | 'source'
+  | 'subs'
+  | 'subsSettings'
+  | 'playback';
 
 export interface SubsStyleValue {
   size: SubtitleSizeKey;
@@ -309,6 +318,55 @@ const SpeedChip = memo(function SpeedChip({
   );
 });
 
+/**
+ * A SWITCH ROW, in the panel's own language.
+ *
+ * The panel's rows are "choose one" rows; these two are booleans, and a boolean
+ * drawn as a tick in a list of ticks reads as "this one is chosen" instead of
+ * "this is on". The control is therefore the app's own `SettingToggle` — the
+ * same switch the Settings page draws — so a viewer who learned one screen
+ * already knows the other. The row owns the hit area and the switch is inert on
+ * purpose (see `components/ui/settings.tsx`): two targets for one value is how
+ * a tap toggles twice.
+ */
+function ToggleRow({
+  label,
+  hint,
+  value,
+  onChange,
+  divider = false,
+}: {
+  label: string;
+  hint: string;
+  value: boolean;
+  onChange: (v: boolean) => void;
+  divider?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={() => onChange(!value)}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: value }}
+      accessibilityLabel={hint ? `${label}. ${hint}` : label}
+      style={({ pressed }) => [
+        styles.item,
+        divider ? styles.itemDivider : null,
+        pressed ? styles.itemPressed : null,
+      ]}
+    >
+      <View style={styles.toggleText}>
+        <Text style={styles.itemLabel} numberOfLines={1}>
+          {label}
+        </Text>
+        <Text style={styles.toggleHint} numberOfLines={2}>
+          {hint}
+        </Text>
+      </View>
+      <SettingToggle value={value} />
+    </Pressable>
+  );
+}
+
 /** A captioned group box — the unit every list on the card is built from. */
 function Group({
   label,
@@ -496,6 +554,21 @@ export const SettingsPanel = memo(function SettingsPanel({
   const isSpeed = view === 'speed';
   const isSubsSettings = view === 'subsSettings';
   const isRoot = view === 'root';
+  const isPlayback = view === 'playback';
+  /**
+   * MID-EPISODE SKIP SWITCHES.
+   *
+   * "I am at the opening and I do not want it" is a decision people make WHILE
+   * watching, and until now the only way to act on it was to leave the player,
+   * open Settings, find Player, scroll — by which time the intro is over. These
+   * read and write `player.autoSkipIntro` / `player.autoSkipOutro` through the
+   * same store as the settings page, so a change here IS the app default, and a
+   * change on the settings page shows up here on the next frame. No copy of the
+   * value lives in this panel.
+   */
+  const setSetting = useSetSetting();
+  const autoSkipIntro = useSetting('player.autoSkipIntro');
+  const autoSkipOutro = useSetting('player.autoSkipOutro');
   const selectedKey =
     shown && !isSpeed && !isRoot && !isSubsSettings
       ? (shown.rows.find((r) => r.selected && !r.disabled)?.key ?? null)
@@ -880,6 +953,41 @@ export const SettingsPanel = memo(function SettingsPanel({
                   </View>
                 </Group>
               </ScrollView>
+            ) : isPlayback ? (
+              <ScrollView
+                style={styles.list}
+                contentContainerStyle={styles.content}
+                bounces={false}
+                showsVerticalScrollIndicator={false}
+              >
+                <Group label="While watching">
+                  <ToggleRow
+                    label="Auto-skip intro"
+                    value={autoSkipIntro}
+                    onChange={(v) => setSetting('player.autoSkipIntro', v)}
+                    hint={
+                      autoSkipIntro
+                        ? 'Jumps past the opening once per episode'
+                        : 'Openings play in full; Skip still works'
+                    }
+                    divider
+                  />
+                  <ToggleRow
+                    label="Auto-skip outro"
+                    value={autoSkipOutro}
+                    onChange={(v) => setSetting('player.autoSkipOutro', v)}
+                    hint={
+                      autoSkipOutro
+                        ? 'Jumps past the ending when it starts'
+                        : 'Endings play in full; Skip still works'
+                    }
+                  />
+                </Group>
+                <Text style={styles.toggleNote}>
+                  These are the same switches as Settings › Player, so changing them here is
+                  the default for every episode.
+                </Text>
+              </ScrollView>
             ) : isRoot ? (
               <ScrollView
                 style={styles.list}
@@ -1097,6 +1205,20 @@ const styles = StyleSheet.create({
   itemLabelSelected: {
     fontFamily: font.semibold,
     color: '#fff',
+  },
+  toggleText: { flex: 1, minWidth: 0, gap: 2 },
+  toggleHint: {
+    color: 'rgba(255,255,255,0.45)',
+    fontFamily: font.regular,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  toggleNote: {
+    color: 'rgba(255,255,255,0.4)',
+    fontFamily: font.regular,
+    fontSize: 11,
+    lineHeight: 15,
+    paddingHorizontal: 6,
   },
   itemHint: {
     flexShrink: 1,

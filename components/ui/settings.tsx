@@ -32,7 +32,7 @@
 // was a source or a switch.
 
 import { useEffect, memo, Children, cloneElement, isValidElement, type ReactElement, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   Easing,
   interpolateColor,
@@ -41,6 +41,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, radii, spacing } from '@/lib/ui/tokens';
 
@@ -240,10 +241,13 @@ function SegmentOption({
   active,
   label,
   onPress,
+  stretch = false,
 }: {
   active: boolean;
   label: string;
   onPress: () => void;
+  /** Share the track evenly instead of hugging the label. */
+  stretch?: boolean;
 }) {
   const { color } = useTheme();
   const fill = useSharedValue(active ? 1 : 0);
@@ -277,10 +281,20 @@ function SegmentOption({
       style={({ pressed }) => [
         styles.pillPress,
         { opacity: pressed && !active ? 0.7 : 1 },
+        stretch && styles.pillPressStretch,
       ]}
     >
-      <Animated.View style={[styles.pill, background]}>
-        <Animated.Text style={[styles.pillText, ink]} numberOfLines={1}>
+      <Animated.View style={[styles.pill, stretch && styles.pillStretch, background]}>
+        {/* A stretched pill gets a fixed share of the card, so a long label
+            ("Brightness · Volume") would ellipsize on a narrow phone. Shrinking
+            the text to fit keeps the whole word visible, which matters more
+            than the two points of size. */}
+        <Animated.Text
+          style={[styles.pillText, ink]}
+          numberOfLines={1}
+          adjustsFontSizeToFit={stretch}
+          minimumFontScale={0.82}
+        >
           {label}
         </Animated.Text>
       </Animated.View>
@@ -292,10 +306,20 @@ export function SettingSegments<T extends string>({
   value,
   options,
   onChange,
+  stretch = false,
 }: {
   value: T;
   options: readonly (readonly [T, string])[];
   onChange: (v: T) => void;
+  /**
+   * Equal-width pills across the card.
+   *
+   * Off, a pill hugs its label, which is right in a row beside a switch and
+   * wrong when the track IS the control: three ragged pills in a 340pt card
+   * look like buttons that happen to be there. On, the track reads as one
+   * control divided into choices, which is what it is.
+   */
+  stretch?: boolean;
 }) {
   return (
     <View style={styles.segments}>
@@ -304,6 +328,7 @@ export function SettingSegments<T extends string>({
           key={v}
           active={v === value}
           label={label}
+          stretch={stretch}
           onPress={() => onChange(v)}
         />
       ))}
@@ -338,6 +363,84 @@ export function SettingSection({ title, children }: { title: string; children: R
         )}
       </View>
     </View>
+  );
+}
+
+/**
+ * THE ROW BUTTON — the trailing action of a settings row, as a real button.
+ *
+ * WHY. Every action on these screens used to be bare coloured text: "Log out",
+ * "Clear", "Switch", "Open". Text that happens to be tappable has no edge, no
+ * fill and no height, so it does not read as a control next to a switch that
+ * clearly is one — and on a row whose label is also a sentence, the eye cannot
+ * tell which part to press. The fix is shape, not colour: a pill with a plate.
+ *
+ * THREE VARIANTS, CHOSEN BY MEANING:
+ *   neutral   — the default. A quiet tint plate, primary ink.
+ *   danger    — the same plate in red with red ink (Clear, Log out, Reset).
+ *   prominent — filled with the accent and inverted ink. For the ONE action the
+ *               row exists for when nothing is set up yet: Log in.
+ *
+ * 32pt tall is deliberate: it sits inside a row without growing it, and the
+ * `hitSlop` below gives the finger the 44pt it needs without the plate looking
+ * like a banner. The press is `RoundedPressable`'s wash plus a 5% spring — the
+ * same feedback the nav plates use, so a tap feels the same everywhere.
+ */
+export function RowButton({
+  label,
+  onPress,
+  variant = 'neutral',
+  disabled = false,
+  busy = false,
+}: {
+  label: string;
+  onPress: () => void;
+  variant?: 'neutral' | 'danger' | 'prominent';
+  disabled?: boolean;
+  /**
+   * The action is running. The label is replaced by a spinner and the button
+   * stops taking taps — a sign-out does three round-trips, and a button that
+   * still looks ready invites a second one.
+   */
+  busy?: boolean;
+}) {
+  const { color } = useTheme();
+  const prominent = variant === 'prominent';
+  const danger = variant === 'danger';
+
+  const fill = prominent
+    ? color.accent.base
+    : danger
+      ? 'rgba(248,113,113,0.15)'
+      : color.accent.muted;
+  const ink = prominent
+    ? color.bg.primary
+    : danger
+      ? color.status.danger
+      : color.text.primary;
+
+  return (
+    <RoundedPressable
+      onPress={onPress}
+      disabled={disabled || busy}
+      radius={radii.full}
+      pressScale={0.05}
+      hitSlop={8}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: disabled || busy, busy }}
+      accessibilityLabel={label}
+      style={{ opacity: disabled ? 0.45 : 1 }}
+    >
+      <View style={[styles.rowButton, { backgroundColor: fill }]}>
+        {busy ? (
+          <ActivityIndicator size="small" color={ink} />
+        ) : (
+          <Text style={[styles.rowButtonText, { color: ink }]} numberOfLines={1}>
+            {label}
+          </Text>
+        )}
+      </View>
+    </RoundedPressable>
   );
 }
 
@@ -408,6 +511,8 @@ const styles = StyleSheet.create({
   // The hit area is the Pressable, and it is exactly the pill's box — the fill
   // is inside it so the animated colour and the touch target stay one shape.
   pillPress: { alignSelf: 'stretch' },
+  pillPressStretch: { flex: 1 },
+  pillStretch: { minWidth: 0, paddingHorizontal: spacing.sm },
   pill: {
     paddingHorizontal: spacing.md,
     paddingVertical: 6,
@@ -419,5 +524,20 @@ const styles = StyleSheet.create({
   pillText: {
     fontSize: 13,
     fontFamily: font.semibold,
+  },
+  // Same width class as the switch (46) and the check slot (18): short labels
+  // share one left edge down the column instead of a ragged trailing margin.
+  rowButton: {
+    height: 32,
+    minWidth: 64,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rowButtonText: {
+    fontSize: 13,
+    fontFamily: font.semibold,
+    letterSpacing: 0.2,
   },
 });

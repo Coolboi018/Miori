@@ -75,6 +75,7 @@ import {
 import Animated, {
   useAnimatedProps,
   useAnimatedStyle,
+  useAnimatedReaction,
   useDerivedValue,
   useSharedValue,
   withTiming,
@@ -95,6 +96,15 @@ import { font, radii } from '@/lib/ui/tokens';
  */
 const TRACK_H = 3;
 const HIT_H = 28;
+
+/**
+ * How long a committed seek may outrank the live playhead. Long enough for a
+ * segment fetch to land on a slow connection; short enough that a seek which
+ * never arrives hands the bar back to the player rather than freezing it.
+ */
+const HOLD_MS = 1600;
+/** How close the playhead must get to the target to count as arrived, in seconds. */
+const SETTLE_S = 1.25;
 
 /**
  * Track height while a finger is on the bar.
@@ -235,6 +245,67 @@ export const ProgressBar = memo(function ProgressBar({
    * not a place a shared value is expected to be read.
    */
   const draggingSV = useSharedValue(0);
+
+  /**
+   * THE POSITION THAT WAS JUST ASKED FOR, HELD UNTIL THE PLAYER AGREES.
+   *
+   * THE BUG THIS FIXES (14 Dec): "the knob goes back to the old position, then
+   * jumps to the new place, in a few milliseconds."
+   *
+   * That is exactly what the code did. On release the preview is dropped
+   * (`scrub.value = -1`) and `playedFraction` falls back to the live playhead —
+   * which is still the OLD time, because the seek has only been REQUESTED. A
+   * frame or two later `timeUpdate` reports the target and the bar jumps forward.
+   * Every tap and every drag therefore showed a snap-back to where the viewer
+   * started. Nothing in the bar was wrong; it was honestly drawing a playhead the
+   * player had not moved yet.
+   *
+   * So the chosen target outlives the gesture: from release until the playhead
+   * arrives within `SETTLE_S` of it, or `HOLD_MS` passes. The timeout is not
+   * optional — a seek that never lands (a dead source, a paused pipeline) must
+   * not freeze the bar on a position the player never reached.
+   */
+  const pending = useSharedValue(-1);
+  const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const holdSeek = useCallback(
+    (target: number) => {
+      // Unmeasurable is not a position — same rule `scrubTarget` states, applied
+      // again because this value outlives the gesture and is divided by
+      // `duration` on the UI thread.
+      if (!Number.isFinite(target) || target < 0) return;
+      pending.value = target;
+      if (holdTimer.current) clearTimeout(holdTimer.current);
+      holdTimer.current = setTimeout(() => {
+        holdTimer.current = null;
+        pending.value = -1;
+      }, HOLD_MS);
+    },
+    [pending]
+  );
+
+  useEffect(
+    () => () => {
+      if (holdTimer.current) clearTimeout(holdTimer.current);
+    },
+    []
+  );
+
+  /**
+   * The playhead CAUGHT UP with the target, so the hold is over.
+   *
+   * A reaction rather than an interval: `position` is already on the UI thread,
+   * so this costs one comparison per tick and no timer. `SETTLE_S` is wider than
+   * the commit seek's own tolerance (`SCRUB_AFTER` = 1s) so a seek that legally
+   * lands a keyframe ahead still counts as arrived instead of being ignored until
+   * the timeout.
+   */
+  useAnimatedReaction(
+    () => position.value,
+    (p) => {
+      if (pending.value >= 0 && Math.abs(p - pending.value) <= SETTLE_S) pending.value = -1;
+    }
+  );
 
   /**
    * Whether a drag is live, IN REACT — the one React-level fact the render
@@ -394,6 +465,9 @@ export const ProgressBar = memo(function ProgressBar({
           // the video restarting. See `seekTo`.)
           const target = secondsAt(localXRef.current);
           onSeek(target);
+          // Hold the chosen time across the drop, so the knob and the clock do not
+          // snap back to the playhead the player has not moved yet.
+          if (target != null) holdSeek(target);
           scrub.value = -1;
           setScrubbing(false);
         },
@@ -409,7 +483,7 @@ export const ProgressBar = memo(function ProgressBar({
         // sticks mid-bar.
         onPanResponderTerminationRequest: () => false,
       }),
-    [secondsAt, onSeek, scrub, setScrubbing]
+    [secondsAt, onSeek, scrub, setScrubbing, holdSeek]
   );
 
   /**
@@ -468,6 +542,11 @@ export const ProgressBar = memo(function ProgressBar({
     if (scrub.value >= 0) {
       if (duration <= 0) return 0;
       return Math.min(1, Math.max(0, scrub.value / duration));
+    }
+    // A seek that has not landed yet: show where it is GOING. See `pending`.
+    if (pending.value >= 0) {
+      if (duration <= 0) return 0;
+      return Math.min(1, Math.max(0, pending.value / duration));
     }
     if (!positionKnown || duration <= 0) return 0;
     return Math.min(1, Math.max(0, position.value / duration));
@@ -538,7 +617,9 @@ export const ProgressBar = memo(function ProgressBar({
     // been resumed yet is not. Announcing `now: 0` to a screen reader is the same
     // false claim, and it has the added problem that a non-visual user has no way
     // to tell it from a real position.
-    const seconds = scrub.value >= 0 ? scrub.value : positionKnown ? position.value : 0;
+    // One chain, one line: a drag preview, then a seek that has not landed yet,
+    // then the live playhead — and only when it is known.
+    const seconds = scrub.value >= 0 ? scrub.value : pending.value >= 0 ? pending.value : positionKnown ? position.value : 0;
     return {
       accessibilityValue: {
         min: 0,
@@ -602,6 +683,7 @@ export const ProgressBar = memo(function ProgressBar({
       <ClockRow
         position={position}
         scrub={scrub}
+        pending={pending}
         duration={d}
         positionKnown={positionKnown}
         dragging={dragging}
@@ -625,12 +707,15 @@ export const ProgressBar = memo(function ProgressBar({
 const ClockRow = memo(function ClockRow({
   position,
   scrub,
+  pending,
   duration,
   positionKnown,
   dragging,
 }: {
   position: SharedValue<number>;
   scrub: SharedValue<number>;
+  /** The seek target the player has not reached yet — see `pending` above. */
+  pending: SharedValue<number>;
   duration: number;
   positionKnown: boolean;
   /**
@@ -655,12 +740,13 @@ const ClockRow = memo(function ClockRow({
     const id = setInterval(() => {
       // Shared values are readable from JS synchronously, so this reads the
       // same source the animated styles do rather than a second copy of it.
-      const seconds = scrub.value >= 0 ? scrub.value : position.value;
+      const seconds =
+        scrub.value >= 0 ? scrub.value : pending.value >= 0 ? pending.value : position.value;
       const next = Math.round(seconds);
       setShown((prev) => (next === prev ? prev : next));
     }, 500);
     return () => clearInterval(id);
-  }, [position, scrub]);
+  }, [position, scrub, pending]);
 
   return (
     <View style={styles.clockRow}>
@@ -737,10 +823,23 @@ const ScrubBubble = memo(function ScrubBubble({
   trackWidth: SharedValue<number>;
   duration: number;
 }) {
-  const [label, setLabel] = useState('');
+  /**
+   * THE CHIP'S FIRST FRAME HAS ITS TEXT.
+   *
+   * It used to start as `''` and fill in on the interval's first tick, which is
+   * up to `BUBBLE_REFRESH_MS` of a blank tag sitting over the knob — and on a
+   * slow device the mount, the layout and the first tick stack up, which is the
+   * "the time shows up about a second late" report. Reading the shared value is
+   * legal in a lazy initialiser (it is JS, not render output) and gives the chip
+   * its number before it is ever drawn.
+   */
+  const [label, setLabel] = useState(() => {
+    const seconds = scrub.value;
+    return seconds >= 0 ? formatClock(Math.max(0, Math.round(seconds))) : '';
+  });
 
   useEffect(() => {
-    const id = setInterval(() => {
+    const read = () => {
       const seconds = scrub.value;
       // A null can't reach here (grant/move skip it), but a release CAN land
       // between two interval ticks — scrub is already -1 — so this returns
@@ -748,7 +847,11 @@ const ScrubBubble = memo(function ScrubBubble({
       if (seconds < 0) return;
       const next = formatClock(Math.max(0, Math.round(seconds)));
       setLabel((prev) => (next === prev ? prev : next));
-    }, BUBBLE_REFRESH_MS);
+    };
+    // Once now, then on the timer: nobody should see a blank tag for its first
+    // tenth of a second.
+    read();
+    const id = setInterval(read, BUBBLE_REFRESH_MS);
     return () => clearInterval(id);
   }, [scrub]);
 

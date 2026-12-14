@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
+import Animated, {
+  FadeInDown,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { font, radii, spacing } from '@/lib/ui/tokens';
@@ -7,6 +15,7 @@ import { useTheme } from '@/lib/ui/useTheme';
 import { pushOnce } from '@/lib/nav/pushOnce';
 import { getLastDiscordUserId, rememberDiscordUserId, setPresenceEnabled } from '@/lib/presence/discord';
 import { connectDiscordOAuth } from '@/lib/presence/oauth';
+import { LEGACY_TOKEN_LOGIN } from '@/lib/presence/config';
 
 // "Connect Discord" via OAuth2 + PKCE.
 //
@@ -33,6 +42,44 @@ export default function DiscordLoginScreen() {
   const [busy, setBusy] = useState(true);
   const [connected, setConnected] = useState(false);
   const done = useRef(false);
+
+  /**
+   * THE MOTION ON THIS SCREEN, and why it is only three things.
+   *
+   * This card is the first thing a new user sees, and it is a mostly-static
+   * block of text — so "smooth" here is not more animation, it is the three
+   * moments that otherwise read as a jump:
+   *
+   *   1. the card arriving (fade + 12px rise, 220 ms);
+   *   2. the status line CHANGING (a short crossfade instead of text swapping
+   *      under a still finger);
+   *   3. the primary button answering the finger (a 3% press-in spring).
+   *
+   * All three are on the UI thread, all three are cheap, and all three are off
+   * when the system asks for reduced motion. No blur, no gradient, no per-frame
+   * layout work — this screen has to open instantly on a 4 GB phone.
+   */
+  const reduced = useReducedMotion();
+  const press = useSharedValue(0);
+  const statusFade = useSharedValue(1);
+  const checkPop = useSharedValue(1);
+
+  useEffect(() => {
+    statusFade.value = 0;
+    statusFade.value = withTiming(1, { duration: 180 });
+  }, [status, error, statusFade]);
+
+  useEffect(() => {
+    if (!connected || reduced) return;
+    checkPop.value = 0.6;
+    checkPop.value = withSpring(1, { damping: 9, stiffness: 320 });
+  }, [connected, reduced, checkPop]);
+
+  const buttonMotion = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - press.value * 0.03 }],
+  }));
+  const statusMotion = useAnimatedStyle(() => ({ opacity: statusFade.value }));
+  const checkMotion = useAnimatedStyle(() => ({ transform: [{ scale: checkPop.value }] }));
 
   const run = useCallback(async () => {
     if (done.current) return;
@@ -89,7 +136,10 @@ export default function DiscordLoginScreen() {
       </Pressable>
 
       <View style={styles.center}>
-        <View
+        <Animated.View
+          entering={
+            reduced ? undefined : FadeInDown.duration(220).damping(20).stiffness(200)
+          }
           style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
         >
           <View style={[styles.pill, { backgroundColor: color.accent.muted }]}>
@@ -100,13 +150,31 @@ export default function DiscordLoginScreen() {
           <Text style={[styles.title, { color: color.text.primary }]}>
             {connected ? 'Discord connected' : fresh ? 'Switch Discord account' : 'Connect Discord'}
           </Text>
+          {/*
+            THE CONSENT SCREEN IS BIGGER THAN THIS APP (14 Dec).
+
+            `sdk.social_layer_presence` is not a presence-only scope: Discord
+            documents it as the "default presence scopes", and the bundle is
+            account linking PLUS the friend system and relationships PLUS rich
+            presence (and, because invites ride on presence, game invites). So
+            Discord's screen lists your friends list, blocked users and invites
+            whatever we ask for. There is no narrower scope: `activities.write`
+            is not available to apps.
+
+            The old sentence ("It cannot read your messages, friends or servers")
+            was therefore false about the PERMISSION, even though it is true
+            about this app: nothing in `lib/presence` calls a relationship, friend
+            or invite endpoint. Say the true thing instead — the grant is wider
+            than the use, and that is Discord's packaging, not a hidden feature.
+          */}
           <Text style={[styles.body, { color: color.text.secondary }]}>
-            Miori shows the anime you are watching on your Discord profile. It cannot read your
-            messages, friends or servers.
+            Miori shows the anime you are watching on your Discord profile. Discord also lists
+            friends and invites on its permission screen, because rich presence ships inside
+            the Discord Social SDK. Miori never uses them, and you can remove it any time.
           </Text>
 
           <View style={styles.points}>
-            {['Updates while you watch', 'Remove it any time in Discord'].map((line) => (
+            {['Updates while you watch', 'Only the watching card is used'].map((line) => (
               <View key={line} style={styles.point}>
                 <AppIcon name="check" size={14} color={color.status.success} />
                 <Text style={[styles.pointText, { color: color.text.secondary }]}>{line}</Text>
@@ -120,32 +188,49 @@ export default function DiscordLoginScreen() {
             {busy ? (
               <ActivityIndicator size="small" color={color.text.secondary} />
             ) : (
-              <AppIcon
-                name={error ? 'alert' : 'check'}
-                size={16}
-                color={error ? color.status.danger : color.status.success}
-              />
+              /* The success tick lands with a small pop; a paused tick for an
+                 error is a still icon, so the motion means something. */
+              <Animated.View style={error ? undefined : checkMotion}>
+                <AppIcon
+                  name={error ? 'alert' : 'check'}
+                  size={16}
+                  color={error ? color.status.danger : color.status.success}
+                />
+              </Animated.View>
             )}
-            <Text
+            <Animated.Text
               style={[
                 styles.status,
                 { color: error ? color.status.danger : color.text.secondary },
+                statusMotion,
               ]}
               numberOfLines={4}
             >
               {error ?? status}
-            </Text>
+            </Animated.Text>
           </View>
 
           {!busy && !connected ? (
             <Pressable
-              style={[styles.button, { backgroundColor: color.text.primary }]}
               onPress={() => void run()}
+              onPressIn={() => {
+                press.value = withTiming(1, { duration: 90 });
+              }}
+              onPressOut={() => {
+                press.value = reduced
+                  ? withTiming(0, { duration: 120 })
+                  : withSpring(0, { damping: 18, stiffness: 220 });
+              }}
               accessibilityRole="button"
+              accessibilityLabel={error ? 'Try again' : 'Open Discord'}
             >
-              <Text style={[styles.buttonText, { color: color.bg.primary }]}>
-                {error ? 'Try again' : 'Open Discord'}
-              </Text>
+              <Animated.View
+                style={[styles.button, { backgroundColor: color.text.primary }, buttonMotion]}
+              >
+                <Text style={[styles.buttonText, { color: color.bg.primary }]}>
+                  {error ? 'Try again' : 'Open Discord'}
+                </Text>
+              </Animated.View>
             </Pressable>
           ) : null}
 
@@ -158,9 +243,18 @@ export default function DiscordLoginScreen() {
               {connected ? 'Done' : 'Cancel'}
             </Text>
           </Pressable>
-        </View>
+        </Animated.View>
 
-        {!busy && !connected ? (
+        {/*
+          THE TOKEN LOGIN IS HIDDEN, NOT DELETED (14 Dec).
+
+          `app/discord-login-legacy.tsx` still exists, its route is still in the
+          root stack, and `saveDiscordToken` still works — but nothing reads an
+          account token any more (see `LEGACY_TOKEN_LOGIN`), so offering the
+          link would only send people to a login that cannot connect. Flip that
+          constant and this block comes back by itself.
+        */}
+        {LEGACY_TOKEN_LOGIN && !busy && !connected ? (
           <Pressable
             style={styles.legacy}
             onPress={() => pushOnce('/discord-login-legacy', fresh ? { fresh: '1' } : undefined)}

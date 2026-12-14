@@ -22,7 +22,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { SubtitleOverlay } from '@/components/player/SubtitleOverlay';
 import { SettingsPage } from '@/components/settings/SettingsPage';
 import { AppIcon } from '@/components/ui/AppIcon';
-import { SettingRow, SettingSection } from '@/components/ui/settings';
+import { RowButton, SettingRow, SettingSection } from '@/components/ui/settings';
 import {
   SUBTITLE_BACKGROUNDS,
   SUBTITLE_COLORS,
@@ -237,20 +237,14 @@ export default function SubtitleSettings() {
             <Text style={[styles.sliderLabel, styles.syncLabelText, { color: themeColor.text.muted }]}>
               {formatSubtitleDelay(subsDelayMs)}
             </Text>
+            {/* The same pill as every other settings action, instead of this
+                screen's own hand-built chip — one button style, one feel. */}
             {subsDelayMs !== 0 ? (
-              <Pressable
+              <RowButton
+                label="Reset"
+                variant="danger"
                 onPress={() => setSetting('subs.delayMs', 0)}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="Reset subtitle sync"
-                style={({ pressed }) => [
-                  styles.resetBtn,
-                  { backgroundColor: themeColor.bg.elevated },
-                  pressed ? styles.resetPressed : null,
-                ]}
-              >
-                <Text style={[styles.resetLabel, { color: themeColor.accent.base }]}>Reset</Text>
-              </Pressable>
+              />
             ) : null}
           </View>
           <Slider
@@ -399,19 +393,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginBottom: spacing.sm,
-  },
-  /** A quiet chip rather than the accent: it undoes a correction, it is not a CTA. */
-  resetBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.sm,
-  },
-  resetPressed: {
-    opacity: 0.6,
-  },
-  resetLabel: {
-    fontSize: 12,
-    fontFamily: font.semibold,
   },
   syncLabelText: {
     marginBottom: 0,

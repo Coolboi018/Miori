@@ -625,8 +625,19 @@ console.log('\nthe clock does not lie about a position it does not have');
   );
   check(
     'the accessibility readout is gated too',
-    /scrub\.value >= 0 \? scrub\.value : positionKnown \? position\.value : 0/.test(bar),
+    // Extended 14 Dec with the held seek: drag preview → unlanded target → live
+    // playhead. The gate on `positionKnown` is the part this check exists for.
+    /scrub\.value >= 0 \? scrub\.value : pending\.value >= 0 \? pending\.value : positionKnown \? position\.value : 0/.test(
+      bar
+    ),
     'a non-visual user has no way to tell a false 0 from a real position'
+  );
+  check(
+    'a committed seek is held past the preview drop',
+    /onSeek\(target\);[\s\S]{0,400}if \(target != null\) holdSeek\(target\);[\s\S]{0,120}scrub\.value = -1;/.test(
+      bar
+    ),
+    'dropping the preview before the player has moved is the knob snapping back to the old time'
   );
 
   // ⚠️ NO SHARED VALUE IS READ DURING RENDER — this warning shipped twice.

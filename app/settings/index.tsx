@@ -5,7 +5,7 @@
 // instant to open. Row data is a flat array; adding a category is one entry.
 //
 // HOW IT IS BUILT, AND WHY IT COSTS NOTHING TO LOOK LIKE THIS. There is no
-// animation on this screen and no blur. What makes it read as designed is
+// animation on this screen and no blur (presses answer with a fill, not a fade). What makes it read as designed is
 // stacking: a static gradient glow behind the header, cards with a real
 // hairline and a larger radius, icon tiles with a lit top edge, and a type
 // scale where the title, the row label and the row hint are three clearly
@@ -183,7 +183,9 @@ export default function SettingsIndex() {
             styles.profile,
             {
               borderColor: color.border.muted,
-              opacity: pressed ? 0.75 : 1,
+              // Same idea as the rows, quieter: the card already carries a
+              // gradient and a shadow, so it only dips enough to answer.
+              opacity: pressed ? 0.9 : 1,
             },
           ]}
         >
@@ -244,7 +246,13 @@ export default function SettingsIndex() {
                       borderBottomWidth: StyleSheet.hairlineWidth,
                       borderBottomColor: color.border.muted,
                     },
-                    { opacity: pressed ? 0.65 : 1 },
+                    // A PRESSED ROW LIGHTS, it does not fade. Dimming the whole
+                    // row to 65% took the text with it, so the row read as
+                    // disabled for as long as the finger was down — the one
+                    // moment its label has to stay readable. A fill under the
+                    // text says "picked" and leaves the words alone. The card
+                    // clips it, so the first and last rows follow its corners.
+                    pressed && { backgroundColor: color.bg.surfaceHover },
                   ]}
                 >
                   {/* The icon tile is the row's colour, so it gets the light too:

@@ -1,9 +1,12 @@
+import { useState } from 'react';
 import { Text } from 'react-native';
 import { font } from '@/lib/ui/tokens';
 import { pushOnce } from '@/lib/nav/pushOnce';
 import { useTheme } from '@/lib/ui/useTheme';
 import { resetSettings } from '@/lib/settings/useSetting';
-import { SettingRow, SettingSection } from '@/components/ui/settings';
+import { RowButton, SettingRow, SettingSection } from '@/components/ui/settings';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useBusyAction } from '@/lib/ui/useBusyAction';
 import { SettingsPage } from '@/components/settings/SettingsPage';
 import {
   checkForUpdate,
@@ -18,6 +21,15 @@ export default function AboutSettings() {
   const { color } = useTheme();
 
   const update = useUpdateState();
+
+  /**
+   * "Restore defaults" puts every preference back, including the ones a person
+   * set on purpose — theme, player, subtitles. It is one tap from a page nobody
+   * opens by accident, so it asks, and the confirm button spins while it runs so
+   * a slow write cannot be double-tapped.
+   */
+  const { busyKey, run } = useBusyAction();
+  const [confirming, setConfirming] = useState(false);
 
   const onPressUpdate = () => {
     // Already know about one → re-open the card; otherwise ask.
@@ -34,18 +46,14 @@ export default function AboutSettings() {
           </Text>
         </SettingRow>
         <SettingRow label="Check for updates" hint={updateStatusLine(update)} onPress={onPressUpdate}>
-          <Text style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}>
-            {updateActionLabel(update)}
-          </Text>
+          <RowButton
+            label={updateActionLabel(update)}
+            variant="prominent"
+            onPress={onPressUpdate}
+          />
         </SettingRow>
         <SettingRow label="Diagnostics" hint="Legacy account + socket debug page.">
-          <Text
-            style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
-            onPress={() => pushOnce('/modal')}
-            accessibilityRole="button"
-          >
-            Open
-          </Text>
+          <RowButton label="Open" variant="neutral" onPress={() => pushOnce('/modal')} />
         </SettingRow>
         {/* Dev only: the card without a published release or a build. Same
             parser, same component — only the payload is fake. */}
@@ -55,9 +63,7 @@ export default function AboutSettings() {
             hint="Debug only — renders the popup with a fake release, no network."
             onPress={() => previewUpdateCard()}
           >
-            <Text style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}>
-              Preview
-            </Text>
+            <RowButton label="Preview" variant="neutral" onPress={() => previewUpdateCard()} />
           </SettingRow>
         ) : null}
         {__DEV__ ? (
@@ -66,23 +72,38 @@ export default function AboutSettings() {
             hint="Debug only — a six-section changelog, to prove it scrolls instead of growing the card."
             onPress={() => previewUpdateCard('long')}
           >
-            <Text style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}>
-              Preview
-            </Text>
+            <RowButton
+              label="Preview"
+              variant="neutral"
+              onPress={() => previewUpdateCard('long')}
+            />
           </SettingRow>
         ) : null}
       </SettingSection>
       <SettingSection title="Reset">
         <SettingRow label="Restore defaults" hint="Puts every setting back to how it shipped.">
-          <Text
-            style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-            onPress={resetSettings}
-            accessibilityRole="button"
-          >
-            Reset
-          </Text>
+          <RowButton
+            label="Reset"
+            variant="danger"
+            busy={busyKey === 'reset'}
+            onPress={() => setConfirming(true)}
+          />
         </SettingRow>
       </SettingSection>
+
+      <ConfirmDialog
+        visible={confirming}
+        danger
+        title="Restore default settings?"
+        body="Theme, player, subtitle and layout choices go back to how they shipped. Accounts, downloads and watch progress are not touched."
+        confirmLabel="Reset"
+        busy={busyKey === 'reset'}
+        onConfirm={() => {
+          setConfirming(false);
+          void run('reset', resetSettings);
+        }}
+        onCancel={() => setConfirming(false)}
+      />
     </SettingsPage>
   );
 }

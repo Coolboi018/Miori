@@ -51,10 +51,17 @@ function post(o){try{window.ReactNativeWebView.postMessage(JSON.stringify(o));}c
 // RESUMEs instead of IDENTIFYing a second session — two cards.
 function postSession(){if(sessionId)post({kind:'session',sessionId:sessionId,seq:seq});}
 function payload(a){
-  var act={name:(a&&a.name)||'Miori',type:(a&&a.type)||0,details:((a&&a.details)||'Browsing').slice(0,128),timestamps:{start:(a&&a.startTimestamp)||Date.now()}};
+  var act={name:(a&&a.name)||'Miori',type:(a&&a.type)||0,details:((a&&a.details)||'Browsing').slice(0,128)};
+  // Timestamps are OPT-IN. This used to default the start to Date.now(), so a
+  // frame that deliberately carried no clock (a PAUSED episode — Discord would
+  // otherwise count up past the paused position) got one anyway and the timer
+  // ran on. No start means Discord draws no elapsed counter at all.
+  var ts={};
+  if(a&&a.startTimestamp)ts.start=a.startTimestamp;
+  if(a&&a.endTimestamp)ts.end=a.endTimestamp;
+  if(ts.start||ts.end)act.timestamps=ts;
   var st=a&&a.state?String(a.state).slice(0,128):'';
   if(st)act.state=st;
-  if(a&&a.endTimestamp)act.timestamps.end=a.endTimestamp;
   if(a&&(a.largeImage||a.smallImage)){
     act.assets={};
     if(a.largeImage){act.assets.large_image=a.largeImage;act.assets.large_text=String(a.largeText||'').slice(0,128);}

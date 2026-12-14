@@ -36,8 +36,10 @@ import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   Easing,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withRepeat,
+  withSpring,
   withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
@@ -47,7 +49,7 @@ import { SURFACE } from './playerStyles';
 import { ProgressBar, type SkipWindow } from './ProgressBar';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { formatEpisodeNumber } from '@/lib/player/format';
-import { font } from '@/lib/ui/tokens';
+import { font, radii } from '@/lib/ui/tokens';
 import { useSetting } from '@/lib/settings/useSetting';
 
 const TOP_BAR_H = 52;
@@ -109,7 +111,63 @@ export const BOTTOM_BAR_H = 157;
  * (the user just asked for them) and unhurried to leave (nothing is being
  * gained by yanking them).
  */
-// (removed unused fade constants)
+/**
+ * THE CHROME TRANSITION, actually implemented.
+ *
+ * This file's header has described a slide since the beginning and the code has
+ * only ever faded — `opacity: visible ? 1 : 0` on both wraps. The fade is right
+ * on its own; what it misses is the small directional cue that says WHICH WAY
+ * the bars went: the top bar lifts 10pt as it leaves, the bottom bar drops 14pt.
+ * Short because these are tiles of chrome, not pages — 14pt is already a tenth
+ * of the bar.
+ *
+ * ONE shared value per bar, driven by the same `visible` flag the store already
+ * publishes, so a tap that shows the chrome still takes exactly one re-render.
+ * `withTiming` rather than a spring: a bar that overshoots its own edge shows a
+ * strip of gradient where the video should be. Out is slower than in — hiding is
+ * not urgent, and a fast vanish reads as a glitch.
+ */
+function useChromeMotion(visible: boolean, distance: number) {
+  const reduced = useReducedMotion();
+  const shown = useSharedValue(visible ? 1 : 0);
+
+  useEffect(() => {
+    shown.value = withTiming(visible ? 1 : 0, {
+      duration: visible ? 180 : 240,
+      easing: visible ? Easing.out(Easing.cubic) : Easing.in(Easing.quad),
+    });
+  }, [visible, shown]);
+
+  return useAnimatedStyle(() => ({
+    opacity: shown.value,
+    transform: [{ translateY: (1 - shown.value) * (reduced ? 0 : distance) }],
+  }));
+}
+
+/**
+ * THE PRESS ANSWER for every control in the chrome.
+ *
+ * These buttons used to dip to 60% opacity, which dims the GLYPH — the one thing
+ * the finger is aiming at — and makes a control look disabled for as long as it
+ * is held. A 6% scale plus a light lift is the gesture every platform player
+ * gives: the button acknowledges the touch and stays legible. UI thread, 90ms in,
+ * a spring out.
+ */
+function usePressMotion() {
+  const reduced = useReducedMotion();
+  const held = useSharedValue(0);
+  const motion = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - held.value * 0.06 }],
+    opacity: 1 - held.value * 0.1,
+  }));
+  const onPressIn = useCallback(() => {
+    if (!reduced) held.value = withTiming(1, { duration: 90, easing: Easing.out(Easing.quad) });
+  }, [held, reduced]);
+  const onPressOut = useCallback(() => {
+    if (!reduced) held.value = withSpring(0, { damping: 18, stiffness: 320, mass: 0.6 });
+  }, [held, reduced]);
+  return { motion, onPressIn, onPressOut };
+}
 
 /**
  * Why the centre shows a bare ring.
@@ -181,6 +239,8 @@ export const TopBar = memo(function TopBar({
   insets: EdgeInsets;
 }) {
   const visible = useChromeVisible();
+  // The bar lifts as it fades — see `useChromeMotion`.
+  const slide = useChromeMotion(visible, -10);
 
   const subtitle = episodeLabel
     ? `Episode ${formatEpisodeNumber(episode)} · ${episodeLabel}`
@@ -233,8 +293,8 @@ export const TopBar = memo(function TopBar({
           paddingLeft: insets.left,
           paddingRight: insets.right,
           paddingTop: insets.top,
-          opacity: visible ? 1 : 0,
         },
+        slide,
       ]}
       pointerEvents={visible ? 'box-none' : 'none'}
     >
@@ -311,6 +371,25 @@ export const CenterTransport = memo(function CenterTransport({
 }) {
   const chromeVisible = useChromeVisible();
   const visible = chromeVisible || buffering;
+  /**
+   * The transport SCALES in instead of just appearing.
+   *
+   * On a paused screen this is the only thing on the frame that moves, and it is
+   * where the eye already is. 94% → 100% on the UI thread, timed rather than
+   * sprung so it never overshoots past the ring it sits inside.
+   */
+  const reduced = useReducedMotion();
+  const shown = useSharedValue(visible ? 1 : 0);
+  useEffect(() => {
+    shown.value = withTiming(visible ? 1 : 0, {
+      duration: visible ? 200 : 220,
+      easing: visible ? Easing.out(Easing.cubic) : Easing.in(Easing.quad),
+    });
+  }, [visible, shown]);
+  const appearance = useAnimatedStyle(() => ({
+    opacity: shown.value,
+    transform: [{ scale: reduced ? 1 : 0.94 + shown.value * 0.06 }],
+  }));
 
   // Buffering replaces the transport rather than sitting under it. See the
   // header: the button is useless mid-rebuffer and its presence suggests it is
@@ -318,7 +397,7 @@ export const CenterTransport = memo(function CenterTransport({
   // decision above the component.
   if (buffering) {
     return (
-      <Animated.View style={[styles.centerBox, { opacity: visible ? 1 : 0 }]} pointerEvents={visible ? 'box-none' : 'none'}>
+      <Animated.View style={[styles.centerBox, appearance]} pointerEvents={visible ? 'box-none' : 'none'}>
         {/* Tappable: pausing a buffering video stops the fetch and clears the
             ring, exactly like YouTube/ExoPlayer where the center affordance is
             the control even while loading. Only the ring itself is the target —
@@ -342,7 +421,7 @@ export const CenterTransport = memo(function CenterTransport({
   if (off) return null;
 
   return (
-    <Animated.View style={[styles.centerBox, { opacity: visible ? 1 : 0 }]} pointerEvents={visible ? 'box-none' : 'none'}>
+    <Animated.View style={[styles.centerBox, appearance]} pointerEvents={visible ? 'box-none' : 'none'}>
       <Animated.View style={styles.centerRow}>
         <TransportButton
           icon="skipBack"
@@ -351,15 +430,7 @@ export const CenterTransport = memo(function CenterTransport({
           label="Previous episode"
           size={34}
         />
-        <Pressable
-          onPress={onPlayPause}
-          accessibilityRole="button"
-          accessibilityLabel={playing ? 'Pause' : 'Play'}
-          hitSlop={14}
-          style={({ pressed }) => [styles.playButton, pressed ? styles.playPressed : null]}
-        >
-          <AppIcon name={playing ? 'pause' : 'play'} size={40} color="#fff" strokeWidth={2} />
-        </Pressable>
+        <PlayButton playing={playing} onPress={onPlayPause} />
         <TransportButton
           icon="skipForward"
           onPress={onNext}
@@ -369,6 +440,38 @@ export const CenterTransport = memo(function CenterTransport({
         />
       </Animated.View>
     </Animated.View>
+  );
+});
+
+/**
+ * The centre play/pause disc.
+ *
+ * Split out of `CenterTransport` for one reason: the press animation needs a
+ * shared value, and holding it in the transport would rebuild it every time the
+ * transport re-renders (which is every chrome toggle). A component keeps the
+ * value with the button it belongs to.
+ */
+const PlayButton = memo(function PlayButton({
+  playing,
+  onPress,
+}: {
+  playing: boolean;
+  onPress: () => void;
+}) {
+  const { motion, onPressIn, onPressOut } = usePressMotion();
+  return (
+    <Pressable
+      onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
+      accessibilityRole="button"
+      accessibilityLabel={playing ? 'Pause' : 'Play'}
+      hitSlop={14}
+    >
+      <Animated.View style={[styles.playButton, motion]}>
+        <AppIcon name={playing ? 'pause' : 'play'} size={40} color="#fff" strokeWidth={2} />
+      </Animated.View>
+    </Pressable>
   );
 });
 
@@ -385,28 +488,30 @@ const TransportButton = memo(function TransportButton({
   label: string;
   size: number;
 }) {
+  const { motion, onPressIn, onPressOut } = usePressMotion();
   return (
     <Pressable
       onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
       disabled={!enabled}
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ disabled: !enabled }}
       hitSlop={12}
-      style={({ pressed }) => [
-        styles.transportButton,
-        pressed && enabled ? styles.transportPressed : null,
-      ]}
+      style={styles.transportButton}
     >
       {/* Greyed rather than hidden when disabled. A gap in the transport row
           shifts the play button off-centre, and a play button that moves is a
           play button that gets mis-tapped. */}
-      <AppIcon
-        name={icon}
-        size={size}
-        color={enabled ? '#fff' : 'rgba(255,255,255,0.3)'}
-        strokeWidth={2}
-      />
+      <Animated.View style={enabled ? motion : undefined}>
+        <AppIcon
+          name={icon}
+          size={size}
+          color={enabled ? '#fff' : 'rgba(255,255,255,0.3)'}
+          strokeWidth={2}
+        />
+      </Animated.View>
     </Pressable>
   );
 });
@@ -434,7 +539,15 @@ export const ActivityRing = memo(function ActivityRing() {
 // Bottom bar
 // ---------------------------------------------------------------------------
 
-export type MenuId = 'speed' | 'quality' | 'source' | 'subs' | 'root' | 'subsSettings' | null;
+export type MenuId =
+  | 'speed'
+  | 'quality'
+  | 'source'
+  | 'subs'
+  | 'root'
+  | 'subsSettings'
+  | 'playback'
+  | null;
 
 /**
  * The bottom-bar trigger columns — the four chips a user can hide. The
@@ -593,6 +706,8 @@ export const BottomBar = memo(function BottomBar({
    * replaced, so none of them may be pressed.
    */
   const visible = chromeVisible && !off;
+  // The bar drops as it fades, the opposite of the top bar's lift.
+  const slide = useChromeMotion(visible, 14);
 
   /**
    * Only the parts of the timeline that change slowly are React state now.
@@ -618,6 +733,7 @@ export const BottomBar = memo(function BottomBar({
   // which reflowed the row as a side effect of stream state. A hidden chip
   // reflows the row once, when its owner changes the setting, and never again
   // while watching.
+  const muteMotion = usePressMotion();
   const hiddenRaw = useSetting('player.hiddenControls');
   const hidden = useMemo(() => {
     try {
@@ -681,8 +797,8 @@ export const BottomBar = memo(function BottomBar({
           paddingLeft: insets.left,
           paddingRight: insets.right,
           paddingBottom: insets.bottom,
-          opacity: visible ? 1 : 0,
         },
+        slide,
       ]}
       pointerEvents={visible ? 'box-none' : 'none'}
     >
@@ -790,17 +906,20 @@ export const BottomBar = memo(function BottomBar({
 
           <Pressable
             onPress={onMute}
+            onPressIn={muteMotion.onPressIn}
+            onPressOut={muteMotion.onPressOut}
             accessibilityRole="button"
             accessibilityLabel={muted ? 'Unmute' : 'Mute'}
             hitSlop={10}
-            style={({ pressed }) => [styles.roundButton, pressed ? styles.playPressed : null]}
           >
-            <AppIcon
-              name={muted ? 'volumeOff' : 'volumeOn'}
-              size={20}
-              color="#fff"
-              strokeWidth={2}
-            />
+            <Animated.View style={[styles.roundButton, muteMotion.motion]}>
+              <AppIcon
+                name={muted ? 'volumeOff' : 'volumeOn'}
+                size={20}
+                color="#fff"
+                strokeWidth={2}
+              />
+            </Animated.View>
           </Pressable>
         </View>
       </View>
@@ -824,20 +943,21 @@ const IconButton = memo(function IconButton({
   /** Paints the pressed-in pill (e.g. the gear while its panel is open). */
   active?: boolean;
 }) {
+  const { motion, onPressIn, onPressOut } = usePressMotion();
   return (
     <Pressable
       onPress={onPress}
+      onPressIn={onPressIn}
+      onPressOut={onPressOut}
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ selected: active }}
       hitSlop={10}
-      style={({ pressed }) => [
-        styles.iconButton,
-        active ? styles.iconButtonActive : null,
-        pressed ? styles.playPressed : null,
-      ]}
+      style={[styles.iconButton, active ? styles.iconButtonActive : null]}
     >
-      <AppIcon name={icon} size={22} color="#fff" strokeWidth={2} />
+      <Animated.View style={motion}>
+        <AppIcon name={icon} size={21} color="#fff" strokeWidth={2.1} />
+      </Animated.View>
     </Pressable>
   );
 });
@@ -890,7 +1010,9 @@ const styles = StyleSheet.create({
   centerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 34,
+    // Wider than before (34): the discs have edges now, so they need the room to
+    // read as three separate surfaces rather than as one cluster.
+    gap: 40,
   },
   playButton: {
     width: 76,
@@ -907,17 +1029,11 @@ const styles = StyleSheet.create({
     borderColor: SURFACE.edge,
   },
   
-  playPressed: {
-    opacity: 0.6,
-  },
   transportButton: {
     width: 52,
     height: 52,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  transportPressed: {
-    opacity: 0.6,
   },
   ring: {
     width: 56,
@@ -956,14 +1072,15 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   roundButton: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    // The mute is chrome, not transport: same rounded square as the top bar.
+    width: 36,
+    height: 36,
+    borderRadius: radii.lg,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: SURFACE.fill,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: SURFACE.edge,
+    borderColor: SURFACE.edgeSoft,
   },
   triggers: {
     flex: 1,
@@ -982,21 +1099,44 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  /**
+   * THE SHAPE HIERARCHY (14 Dec, after the "I do not like the buttons" report).
+   *
+   * Every control used to be a circle or a full pill: five 38pt circles in the top
+   * bar, a sixth for mute, pills for every chip. Read together that is a row of
+   * identical dots — nothing says which shape matters, so nothing does. Three
+   * shapes now, each with one job:
+   *
+   *   ROUNDED SQUARE (12pt) — chrome and utility: back, pip, episodes, lock, gear,
+   *                           mute. They are all the same kind of thing, so they
+   *                           all share one outline.
+   *   PILL                — a chip that carries a WORTH (label + value): speed,
+   *                           quality, source, subtitles.
+   *   CIRCLE              — exactly one: play/pause. The only control the eye is
+   *                           meant to land on first, and the only round thing.
+   *
+   * A 36pt square also reads larger than a 38pt circle at the same padding, so
+   * the glyphs gained touch area while the bar got quieter.
+   */
   iconButton: {
-    width: 38,
-    height: 38,
+    width: 36,
+    height: 36,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 19,
+    borderRadius: radii.lg,
+    backgroundColor: SURFACE.fill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: SURFACE.edgeSoft,
   },
   iconButtonActive: {
-    backgroundColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: SURFACE.fillActive,
+    borderColor: SURFACE.edge,
   },
   /** The transition back arrow's legibility disc — see `TopBar`'s `off` mode. */
   gateBack: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 36,
+    height: 36,
+    borderRadius: radii.lg,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: SURFACE.disc,

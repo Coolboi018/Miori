@@ -13,6 +13,7 @@ import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
 import { mediaTitle, type MediaItem } from '@/lib/anilist';
 import { titleNames } from '@/lib/media/kitsuEpisodes';
 import {
+  KITSU_HERO_POSTERS,
   ensureKitsuPoster,
   kitsuArtVersion,
   peekKitsuPoster,
@@ -100,10 +101,17 @@ export const HeroCarousel = memo(function HeroCarousel({
    * The subscription is what re-renders on arrival. It is deliberately the only
    * state here: the memoised carousel must not re-render for anything else.
    */
+  // Off since 14 Dec: `KITSU_HERO_POSTERS` is false, so neither effect does
+  // anything and no Kitsu request leaves the phone. Kept whole so the switch in
+  // `lib/media/kitsuArt` is the only thing that has to change to bring it back.
   const [artVersion, setArtVersion] = useState(0);
-  useEffect(() => subscribeKitsuArt(() => setArtVersion(kitsuArtVersion())), []);
+  useEffect(() => {
+    if (!KITSU_HERO_POSTERS) return;
+    return subscribeKitsuArt(() => setArtVersion(kitsuArtVersion()));
+  }, []);
 
   useEffect(() => {
+    if (!KITSU_HERO_POSTERS) return;
     if (!len) return;
     const current = items[index];
     const next = items[(index + 1) % len];
@@ -227,7 +235,10 @@ export const HeroCarousel = memo(function HeroCarousel({
               // lookup itself is asked for two slides at a time — see the effect
               // above for why that is not the sweep this used to be.
               source={{
-                uri: peekKitsuPoster(m.id) ?? m.coverImage?.extraLarge ?? m.coverImage?.large,
+                uri:
+                  (KITSU_HERO_POSTERS ? peekKitsuPoster(m.id) : null) ??
+                  m.coverImage?.extraLarge ??
+                  m.coverImage?.large,
               }}
               // Required: without it the image sizes to its intrinsic
               // dimensions instead of filling the slide.

@@ -13,6 +13,7 @@ import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
 import * as WebBrowser from 'expo-web-browser';
 import { DISCORD_APP_ID } from './config';
+import { withDeadline } from './deadline';
 
 // Required on Android for `openAuthSessionAsync` to resolve when the browser
 // redirects back into the app. Harmless on iOS/web.
@@ -114,16 +115,22 @@ async function postForm(endpoint: string, params: Record<string, string>): Promi
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
   try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body,
-      signal: ctrl.signal,
-    });
-    const text = await res.text();
+    // Raced, not only aborted: a stalled body after the headers would otherwise
+    // leave the login screen on "Connecting…" for good. See `withDeadline`.
+    const res = await withDeadline(
+      fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body,
+        signal: ctrl.signal,
+      }),
+      REQ_TIMEOUT,
+      'Discord token request'
+    );
+    const text = await withDeadline(res.text(), REQ_TIMEOUT, 'Discord token request');
     if (!res.ok) {
       // Honour Discord's own wait when it sends one (429). `Retry-After` is in
       // seconds; the JSON body's `retry_after` is too, and is more precise.
@@ -272,10 +279,14 @@ export async function fetchOAuthUser(accessToken: string): Promise<OAuthDiscordU
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
   try {
-    const res = await fetch(USER_ENDPOINT, {
-      headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-      signal: ctrl.signal,
-    });
+    const res = await withDeadline(
+      fetch(USER_ENDPOINT, {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        signal: ctrl.signal,
+      }),
+      REQ_TIMEOUT,
+      'Discord user request'
+    );
     if (res.status === 401) throw new Error('Discord authorization expired — connect again');
     if (res.status === 429) throw new Error('Discord rate limit — try again in a moment');
     if (!res.ok) throw new Error(`Discord user request failed (${res.status})`);

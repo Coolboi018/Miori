@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
 import { font, spacing } from '@/lib/ui/tokens';
-import { Text, View } from 'react-native';
+import { ActivityIndicator, Text, View } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { pushOnce } from '@/lib/nav/pushOnce';
 import { useTheme } from '@/lib/ui/useTheme';
-import { SettingRow, SettingSection, SettingSegments } from '@/components/ui/settings';
+import { RowButton, SettingRow, SettingSection } from '@/components/ui/settings';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useBusyAction } from '@/lib/ui/useBusyAction';
+import Animated, {
+  FadeIn,
+  interpolateColor,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import { SettingsPage } from '@/components/settings/SettingsPage';
 import { completeSignOut } from '@/lib/auth/actions';
-import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
-import { PRESENCE_STATUSES } from '@/lib/settings/store';
 import { gatewayBadge, gatewayHint, gatewayStatus, subscribeGatewayStatus } from '@/lib/presence/gateway';
 
 import { useViewer } from '@/lib/auth/queries';
@@ -26,13 +34,12 @@ import {
 
 export default function AccountsSettings() {
   const { color } = useTheme();
+  const reduced = useReducedMotion();
 
   const [duser, setDuser] = useState<DiscordUser | null>(null);
   const [presenceOn, setPresenceOn] = useState(false);
   const [oauth, setOauth] = useState(false);
   const [checking, setChecking] = useState(true);
-  const presenceStatus = useSetting('presence.status');
-  const setPresenceStatus = useSetSetting();
   const [gw, setGw] = useState(() => gatewayStatus());
   const gwBadge = gatewayBadge(gw);
   const gwTone = gwBadge.tone;
@@ -47,6 +54,69 @@ export default function AccountsSettings() {
    * the silent success it replaced.
    */
   const [msg, setMsg] = useState<string | null>(null);
+
+  /**
+   * CONFIRM FIRST, WORK SECOND.
+   *
+   * Signing out is one tap away and cannot be undone from here: the token is
+   * gone and presence stops until the browser round-trip is done again. That is
+   * worth one question. `busyKey` then names the action while it runs, so the
+   * button spins and a second tap cannot start a second sign-out.
+   */
+  const { busyKey, run } = useBusyAction();
+  const [confirm, setConfirm] = useState<null | {
+    title: string;
+    body: string;
+    label: string;
+    action: () => void;
+  }>(null);
+
+  const signOutAniList = useCallback(() => {
+    void run('anilist-out', async () => {
+      // No local `setViewer(null)`. `completeSignOut` drops the cache key and
+      // publishes the change, so this screen's `useViewer` returns null on the
+      // next render — which is also what makes every OTHER screen showing this
+      // account update.
+      try {
+        await completeSignOut();
+        setMsg(null);
+      } catch (e) {
+        // Still signed in, and saying so is the whole point: the token is on the
+        // device whatever this screen's state says.
+        setMsg(e instanceof Error ? e.message : 'Sign out failed');
+      }
+    });
+  }, [run]);
+
+  const signOutDiscord = useCallback(() => {
+    void run('discord-out', async () => {
+      // The neutral presence frame is best-effort. It USED to be awaited
+      // unguarded, so a Discord hiccup on that one network call threw,
+      // `clearDiscordToken` never ran, and the screen reported nothing while the
+      // user sat there still "logged in". A stale presence is cosmetic; holding
+      // a token is not.
+      await clearPresence(true).catch(() => {});
+      await disconnectDiscord();
+      await setPresenceEnabled(false);
+      setDuser(null);
+      setPresenceOn(false);
+      setOauth(false);
+      setMsg(null);
+    });
+  }, [run]);
+
+  const switchDiscord = useCallback(() => {
+    void run('discord-switch', async () => {
+      await clearPresence(true).catch(() => {});
+      await disconnectDiscord();
+      await setPresenceEnabled(false);
+      setDuser(null);
+      setPresenceOn(false);
+      setOauth(false);
+      setMsg(null);
+      pushOnce('/discord-login', { fresh: '1' });
+    });
+  }, [run]);
 
   // The shared entry. This screen used to hold its own `viewer` state and fetch it on
   // mount, which meant opening it straight after the account modal fired a second
@@ -94,35 +164,31 @@ export default function AccountsSettings() {
           label={checking ? 'Checking…' : viewer ? viewer.name : 'Not logged in'}
           hint={viewer ? `ID ${viewer.id} — progress syncs to your list` : 'Log in to sync episode progress.'}
         >
-          {viewer ? (
-            <Text
-              style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-              onPress={async () => {
-                // No local `setViewer(null)`. `completeSignOut` drops the cache key
-                // and publishes the change, so this screen's `useViewer` returns null
-                // on the next render — which is also what makes every OTHER screen
-                // showing this account update.
-                try {
-                  await completeSignOut();
-                  setMsg(null);
-                } catch (e) {
-                  // Still signed in, and saying so is the whole point: the token is
-                  // on the device whatever this screen's state says.
-                  setMsg(e instanceof Error ? e.message : 'Sign out failed');
-                }
-              }}
-              accessibilityRole="button"
-            >
-              Log out
-            </Text>
+          {/* The label already says "Checking…"; this is the same fact in the
+              place the eye goes for the answer — the trailing column, where the
+              button will be. */}
+          {checking ? (
+            <ActivityIndicator size="small" color={color.text.muted} />
+          ) : viewer ? (
+            <RowButton
+              label="Log out"
+              variant="danger"
+              busy={busyKey === 'anilist-out'}
+              onPress={() =>
+                setConfirm({
+                  title: 'Log out of AniList?',
+                  body: 'Your list stays on AniList. This phone forgets the token and stops syncing until you log in again.',
+                  label: 'Log out',
+                  action: signOutAniList,
+                })
+              }
+            />
           ) : (
-            <Text
-              style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
+            <RowButton
+              label="Log in"
+              variant="prominent"
               onPress={() => pushOnce('/login')}
-              accessibilityRole="button"
-            >
-              Log in
-            </Text>
+            />
           )}
         </SettingRow>
       </SettingSection>
@@ -133,34 +199,25 @@ export default function AccountsSettings() {
           hint={duser ? 'Shows Watching status while you play.' : 'Log in to show what you watch.'}
         >
           {duser ? (
-            <Text
-              style={{ color: color.status.danger, fontSize: 15, fontFamily: font.semibold }}
-              onPress={async () => {
-                // The neutral presence frame is best-effort. It USED to be awaited
-                // unguarded, so a Discord hiccup on that one network call threw,
-                // `clearDiscordToken` never ran, and the screen reported nothing
-                // while the user sat there still "logged in" with no feedback. A
-                // stale presence is cosmetic; holding a token is not.
-                await clearPresence(true).catch(() => {});
-                await disconnectDiscord();
-                await setPresenceEnabled(false);
-                setDuser(null);
-                setPresenceOn(false);
-                setOauth(false);
-                setMsg(null);
-              }}
-              accessibilityRole="button"
-            >
-              Log out
-            </Text>
+            <RowButton
+              label="Log out"
+              variant="danger"
+              busy={busyKey === 'discord-out'}
+              onPress={() =>
+                setConfirm({
+                  title: 'Log out of Discord?',
+                  body: 'Miori removes the token from this phone and stops showing your status. Your Discord account is not changed.',
+                  label: 'Log out',
+                  action: signOutDiscord,
+                })
+              }
+            />
           ) : (
-            <Text
-              style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
+            <RowButton
+              label="Log in"
+              variant="prominent"
               onPress={() => pushOnce('/discord-login')}
-              accessibilityRole="button"
-            >
-              Log in
-            </Text>
+            />
           )}
         </SettingRow>
         {oauth && gw.authState === 'expired' && !duser ? (
@@ -171,17 +228,27 @@ export default function AccountsSettings() {
             label="Discord sign-in expired"
             hint="Log in again to show your status."
           >
-            <Text
-              style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
+            <RowButton
+              label="Log in again"
+              variant="prominent"
               onPress={() => pushOnce('/discord-login')}
-              accessibilityRole="button"
-            >
-              Log in again
-            </Text>
+            />
           </SettingRow>
         ) : null}
+        {/*
+          THE ROWS ARRIVE, they do not blink in.
+
+          The Discord token and the user behind it come from storage and then
+          from the network on focus, so everything below the account row mounts
+          a beat AFTER the screen is on display. Whoever is looking has already
+          taken in a two-row card by then, so the extra rows would otherwise
+          appear mid-glance — a jump in the one place the eye is resting. 180 ms
+          of opacity costs nothing and reads as "that loaded" rather than "the
+          screen redrew".
+        */}
         {duser ? (
-          <>
+          <Animated.View entering={reduced ? undefined : FadeIn.duration(180)}>
+            <>
             <SettingRow
               label="Rich presence"
               hint="Update Discord while watching."
@@ -198,59 +265,129 @@ export default function AccountsSettings() {
                 },
               }}
             />
-            <SettingRow
-              label="Status"
-              hint={oauth ? 'This session only.' : 'Whole account while connected.'}
-            >
-              <SettingSegments
-                value={presenceStatus}
-                options={PRESENCE_STATUSES.map((s) => [s.key, s.label] as const)}
-                onChange={(v) => setPresenceStatus('presence.status', v)}
-              />
-            </SettingRow>
+            {/*
+              NO STATUS ROW (14 Dec).
+
+              The selector only ever did one useful thing: write the account's
+              own status through `PATCH /users/@me/settings-proto`. That write
+              needs a user-settings scope the OAuth presence grant does not
+              carry, so under the sanctioned login it could only ever move THIS
+              session's dot — a control that looks account-wide and is not.
+              The token path that could do it is off (see `LEGACY_TOKEN_LOGIN`),
+              so the row is gone rather than left lying.
+
+              The code is kept: `lib/presence/accountStatus.ts`,
+              `gatewaySetStatus` and the `presence.status` setting all still
+              exist, and the gateway still reads that setting for its OP3. Put
+              this row back beside the Rich presence row once the token path
+              returns, and the account-wide PATCH resumes with it.
+            */}
             <SettingRow label="Gateway" hint={gatewayHint(gw)}>
-              <Text
-                style={{
-                  color: gwTone === 'ready' ? '#4ade80' : gwTone === 'connecting' ? '#fbbf24' : '#f87171',
-                  fontSize: 13,
-                  fontFamily: font.semibold,
-                }}
-              >
-                {gwBadge.label}
-              </Text>
+              <GatewayBadge tone={gwTone} label={gwBadge.label} />
             </SettingRow>
+            {/* `last` is set by hand here: this block is one child of
+                `SettingSection`, so its clone reaches the WRAPPER, not the
+                rows — without this the row under "Switch account" drew a
+                hairline right on the card's bottom edge. */}
             <SettingRow
               label="Switch account"
               hint="Wipe this account and log in as someone else."
+              last
             >
-              <Text
-                style={{ color: color.accent.base, fontSize: 15, fontFamily: font.semibold }}
-                onPress={async () => {
-                  await clearPresence(true).catch(() => {});
-                  await disconnectDiscord();
-                  await setPresenceEnabled(false);
-                  setDuser(null);
-                  setPresenceOn(false);
-                  setOauth(false);
-                  setMsg(null);
-                  pushOnce('/discord-login', { fresh: '1' });
-                }}
-                accessibilityRole="button"
-              >
-                Switch
-              </Text>
+              <RowButton
+                label="Switch"
+                variant="neutral"
+                busy={busyKey === 'discord-switch'}
+                onPress={() =>
+                  setConfirm({
+                    title: 'Switch Discord account?',
+                    body: 'The current account is disconnected first, then Discord opens to connect another one.',
+                    label: 'Switch',
+                    action: switchDiscord,
+                  })
+                }
+              />
             </SettingRow>
-          </>
+            </>
+          </Animated.View>
         ) : null}
       </SettingSection>
 
+      {/* A FAILURE, so it is drawn as one. This line used to be muted grey — the
+          same colour as every hint on the page — which made the one sentence
+          that matters ("still signed in") the easiest thing on the screen to
+          miss. The plate says "something did not happen" before the words do. */}
+      {confirm ? (
+        <ConfirmDialog
+          visible
+          danger
+          title={confirm.title}
+          body={confirm.body}
+          confirmLabel={confirm.label}
+          busy={busyKey != null}
+          onConfirm={() => {
+            const action = confirm.action;
+            setConfirm(null);
+            action();
+          }}
+          onCancel={() => setConfirm(null)}
+        />
+      ) : null}
+
       {msg ? (
         <View style={{ paddingHorizontal: spacing.lg, paddingVertical: spacing.sm }}>
-          <Text style={{ color: color.text.muted, fontSize: 13, fontFamily: font.medium }}>
-            {msg}
-          </Text>
+          <View
+            style={{
+              backgroundColor: 'rgba(248,113,113,0.12)',
+              borderRadius: 12,
+              paddingHorizontal: spacing.md,
+              paddingVertical: spacing.sm,
+            }}
+          >
+            <Text style={{ color: color.status.danger, fontSize: 13, fontFamily: font.medium }}>
+              {msg}
+            </Text>
+          </View>
         </View>
       ) : null}
     </SettingsPage>
+  );
+}
+
+/**
+ * The Gateway state word, with its colour CROSSFADED between states.
+ *
+ * The badge used to swap red → amber → green on the frame the status changed,
+ * which is a step change in the brightest thing on the row and reads as a flash
+ * on an otherwise quiet screen. 220 ms of colour interpolation on the UI thread
+ * makes the connection look like it MOVED between states rather than like the
+ * screen redrew. Same reasoning, and the same rate, as `SegmentOption` in
+ * `components/ui/settings`.
+ *
+ * The index is the tone, so the fade always travels in the same direction: red
+ * (off) → amber (connecting) → green (ready).
+ */
+function GatewayBadge({
+  tone,
+  label,
+}: {
+  tone: 'off' | 'connecting' | 'ready';
+  label: string;
+}) {
+  const index = tone === 'ready' ? 2 : tone === 'connecting' ? 1 : 0;
+  const at = useSharedValue(index);
+
+  useEffect(() => {
+    at.value = withTiming(index, { duration: 220 });
+  }, [index, at]);
+
+  const ink = useAnimatedStyle(() => ({
+    color: interpolateColor(at.value, [0, 1, 2], ['#f87171', '#fbbf24', '#4ade80']),
+  }));
+
+  return (
+    <Animated.Text style={[{ fontSize: 13, fontFamily: font.semibold }, ink]}>
+      {label}
+    </Animated.Text>
   );
 }

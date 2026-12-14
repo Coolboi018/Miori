@@ -68,7 +68,9 @@ export const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: radii.full,
+    // Soft-cornered, like every other floating surface in the player; the only
+    // full circle left is the play button. See `Chrome.tsx`'s shape hierarchy.
+    borderRadius: radii.lg,
     backgroundColor: SURFACE.fillActive,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: SURFACE.edge,

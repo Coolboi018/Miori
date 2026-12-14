@@ -12,7 +12,8 @@ import {
   type PresenceActivity,
 } from './gateway';
 import { resolveArt } from './art';
-import { ACTIVITY_TYPE, APP_NAME, DISCORD_APP_ID } from './config';
+import { withDeadline } from './deadline';
+import { ACTIVITY_TYPE, APP_NAME, DISCORD_APP_ID, LEGACY_TOKEN_LOGIN } from './config';
 import {
   clearOAuthSession,
   getOAuthAccessToken,
@@ -49,7 +50,14 @@ async function timedFetch(url: string, init: RequestInit = {}): Promise<Response
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    // Raced as well as aborted: the Accounts screen awaits this, and a promise
+    // that never settles would leave it on "Checking…" with no way out. See
+    // `withDeadline`.
+    return await withDeadline(
+      fetch(url, { ...init, signal: ctrl.signal }),
+      REQ_TIMEOUT,
+      'Discord request'
+    );
   } finally {
     clearTimeout(timer);
   }
@@ -88,12 +96,18 @@ async function getLegacyToken(): Promise<string | null> {
  * gateway IDENTIFY token — the two are the same on purpose:
  *   - OAuth grant  -> `Bearer <access>` (REST wants the scheme; IDENTIFY wants
  *     the same string)
- *   - legacy token -> the bare account token
+ *   - legacy token -> the bare account token, ONLY while `LEGACY_TOKEN_LOGIN`
+ *     is on (it is off: see that constant)
  * Callers that need the raw access token should use `getOAuthAccessToken`.
+ *
+ * The legacy read stays here, one line below the return, so restoring the old
+ * login is that single constant and nothing else. With it off, a phone holding
+ * only the old credential reports "not connected" rather than using it.
  */
 export async function getDiscordToken(): Promise<string | null> {
   const oauth = await getOAuthAccessToken();
   if (oauth) return `Bearer ${oauth}`;
+  if (!LEGACY_TOKEN_LOGIN) return null;
   return getLegacyToken();
 }
 
@@ -324,12 +338,16 @@ let frameSeq = 0;
 
 /** Apply the poster to the activity without holding the frame pipeline.
  *
- * Nothing is uploaded any more — Discord proxies the URL itself (see
- * `resolveArt`), so this resolves immediately. It stays detached and
- * seq-guarded for the two reasons that still hold: the first frame must never
- * wait on artwork, and a frame that has since been superseded must not
- * re-assert its poster (the "back from the player, the episode is on my profile
- * again" report). */
+ * ONE REQUEST PER NEW POSTER, once ever. Discord does not render a bare URL in
+ * `assets.large_image`; it renders an `mp:` media-proxy asset, so `resolveArt`
+ * registers the URL with the app (and caches the answer). That is why the
+ * credential goes along — the device report of 14 Dec was a card that showed
+ * the app icon everywhere because every poster was skipped as "already a URL".
+ *
+ * It stays detached and seq-guarded for the two reasons that still hold: the
+ * first frame must never wait on artwork, and a frame that has since been
+ * superseded must not re-assert its poster (the "back from the player, the
+ * episode is on my profile again" report). */
 function upgradeArt(
   token: string,
   auth: 'oauth' | 'user',
@@ -340,7 +358,7 @@ function upgradeArt(
   if (!media?.artUrl) return;
   void (async () => {
     try {
-      const largeImage = (await resolveArt(media.artUrl)) ?? undefined;
+      const largeImage = (await resolveArt(media.artUrl, token)) ?? undefined;
       if (!largeImage || seq !== frameSeq) return; // user already moved on
       gatewayStart(token, build(largeImage), auth);
     } catch {
@@ -474,7 +492,14 @@ async function applyFrame(f: Frame, seq: number): Promise<void> {
     type: ACTIVITY_TYPE,
     details: title.slice(0, 100),
     state,
-    startTimestamp: start,
+    // NO CLOCK WHILE PAUSED. Discord counts UP from `start`, so the paused card's
+    // counter used to keep running past the position in its own text — the
+    // "Episode 4 • 12:31 / 24:00 (Paused)" card with a timer marching on. There
+    // is no pause state in the gateway, so the honest fix is to send no start
+    // while paused: the card shows the position in words and no timer. It comes
+    // back the moment `playing` does (a resend, because that flips the
+    // signature). The `end` is already dropped while paused for the same reason.
+    startTimestamp: playing ? start : undefined,
     status: readSetting('presence.status') === 'auto' ? undefined : readSetting('presence.status'),
     ...(end ? { endTimestamp: end } : {}),
     ...(DISCORD_APP_ID ? { applicationId: DISCORD_APP_ID } : {}),

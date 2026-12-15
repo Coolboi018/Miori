@@ -594,38 +594,6 @@ interface SettingsSchema {
    * tick, tightened separately, so the default here stays a true zero.
    */
   'subs.delayMs': number;
-  /**
-   * URLs of extension repositories (GitHub raw or compatible). Empty = none.
-   * Manifests are fetched from `<url>/index.json`. The default is the project's
-   * own repository, so a fresh install has sources without pasting anything;
-   * a user can still add or remove a repository.
-   * Multiple repos are supported; manifests are merged (first repo wins on id
-   * collision).
-   */
-  'extensions.repoUrls': string[];
-  /**
-   * Which sources each repository is allowed to RUN, keyed by the repository
-   * URL exactly as it was added. A repository with NO entry here installs all
-   * of its manifests — that is what makes this key backwards compatible with
-   * the builds that had no notion of installing a source at all.
-   *
-   * Installation is policy, never storage: every manifest a repo ships stays in
-   * the cache either way, so uninstalling a source is a settings write and
-   * never a re-download. An id that no longer exists in the repo is ignored by
-   * the registry, which re-filters through the manifests it actually has.
-   */
-  'extensions.repoAllowlists': Record<string, string[]>;
-  /**
-   * Whether the launch sweep installs new source versions on its own.
-   *
-   * On by default: a source that quietly broke upstream is the normal reason a
-   * user opens this page, and making them tap through it every time turns a
-   * fix into a chore. The sweep runs a few seconds after launch rather than
-   * during it (see `EXTENSION_SYNC_DELAY_MS`), so it never competes with the
-   * first screen's requests. Off makes the sweep report-only: the updates show
-   * on the Extensions page and wait for a tap.
-   */
-  'extensions.autoUpdate': boolean;
   /** Discord Rich Presence status shown while the app is connected. */
   'presence.status': PresenceStatusKey;
   /**
@@ -679,9 +647,6 @@ export const DEFAULTS: SettingsSchema = {
   // Zero is "as authored". A non-zero default would silently re-time every
   // track on an install that never asked for it.
   'subs.delayMs': 0,
-  'extensions.repoUrls': ['https://github.com/Coolboi018/Miori-Extensions'],
-  'extensions.repoAllowlists': {},
-  'extensions.autoUpdate': true,
   'presence.status': 'auto',
   'updates.skippedVersion': '',
 };
@@ -874,24 +839,6 @@ export function isKnownValue(key: SettingKey, value: unknown): boolean {
       value <= SUBTITLE_DELAY_MAX
     );
   }
-  if (key === 'extensions.repoUrls') {
-    // Array of free-form URL strings. Empty is allowed: it means no repository
-    // (only the compiled-in fallbacks then run).
-    return Array.isArray(value) && value.every((v) => typeof v === 'string');
-  }
-  if (key === 'extensions.repoAllowlists') {
-    // Explicit branch, because the default is `{}` and `allowedValues` would
-    // read that as "no legal values at all" — every stored allowlist would be
-    // judged unknown and reset, silently re-installing every source on launch.
-    // Shape: object whose values are arrays of id strings.
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    return Object.values(value as Record<string, unknown>).every(
-      (ids) => Array.isArray(ids) && ids.every((id) => typeof id === 'string')
-    );
-  }
-  if (key === 'extensions.autoUpdate') {
-    return typeof value === 'boolean';
-  }
   if (key === 'presence.status') {
     return PRESENCE_STATUSES.some((s) => s.key === value);
   }
@@ -933,11 +880,6 @@ export async function hydrateSettings(): Promise<void> {
       if (isKnownValue(key, v)) {
         (next as unknown as Record<string, unknown>)[key] = v;
       }
-    }
-    // Migration: old single-URL setting -> new array setting.
-    const oldUrl = parsed['extensions.repoUrl'];
-    if (typeof oldUrl === 'string' && oldUrl.trim() && Array.isArray(next['extensions.repoUrls']) && next['extensions.repoUrls'].length === 0) {
-      (next as unknown as Record<string, unknown>)['extensions.repoUrls'] = [oldUrl.trim()];
     }
     // Migration (22 Nov): `auto` is the default again, and ONCE per install a
     // stored Mega is moved back to it. Mega is where the previous build's

@@ -302,9 +302,16 @@ function renderHeaders(
  *
  * Throws on a network failure or a non-2xx, exactly like the single-request
  * path — the caller treats that as "this page failed", not as a half-filled
- * result. A step whose extraction finds nothing saves an empty string, so a
- * missing value shows up as a broken URL in the next step rather than as a
- * silent wrong answer.
+ * result.
+ *
+ * A STEP THAT EXTRACTS NOTHING AND SAVES IT THROWS (15 Dec). It used to save
+ * an empty string and let the next step run with a hole in its URL. That is
+ * how HiAnime played a random episode of another anime for an episode it did
+ * not list: `data-number="13"` had no row, `{epid}` became `''`, and
+ * `episode/servers?episodeId=` answered with SOME episode that the embed
+ * happily played. An empty saved value is not an answer — it means the chain
+ * lost the item (a title with no result, an episode the source has not added)
+ * and the only honest outcome is a failed resolve.
  */
 export async function runSteps(
   steps: ManifestStep[],
@@ -346,7 +353,13 @@ export async function runSteps(
     } else if (pattern) value = regexMatch(text, pattern);
     else if (step.jsonPath) value = jsonPath(json ?? text, step.jsonPath);
     else value = json ?? text;
-    if (step.save) scope = { ...scope, [step.save]: toVar(value) };
+    if (step.save) {
+      const saved = toVar(value);
+      if (typeof value === 'string' ? !value.trim() : saved === '') {
+        throw new Error(`${label}: step ${i + 1} found no {${step.save}}`);
+      }
+      scope = { ...scope, [step.save]: saved };
+    }
   }
 
   return { text, json, vars: scope };

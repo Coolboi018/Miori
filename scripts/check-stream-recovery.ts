@@ -178,6 +178,41 @@ section('2. slow is not dead: wait while the buffer is still filling');
     20_000
   );
   check('…but a buffer that never finishes filling is answered', impatient.action.kind, 'reload');
+
+  /**
+   * THE 15 DEC REPORT: "a hiccup should just run from where it was, like
+   * YouTube — not reload the stream." During a hiccup the native pipeline is
+   * still buffering (`status === 'loading'`), which is the network-wait shape,
+   * not a wedged decoder. The ladder must wait it out however long it takes —
+   * ExoPlayer owns the failure and reports `error` when it gives up.
+   */
+  const hiccup = decideRecovery(
+    initialRecovery(),
+    { ahead: 0, frozenMs: 16_000, growing: false, buffering: true },
+    20_000
+  );
+  check('a network hiccup (pipeline still buffering) WAITS', hiccup.action, {
+    kind: 'wait',
+    because: 'buffering',
+  });
+  check(
+    '…however long the hiccup lasts — past the stall window and the downloading patience',
+    decideRecovery(
+      initialRecovery(),
+      { ahead: 0, frozenMs: 10 * 60_000, growing: false, buffering: true },
+      20_000
+    ).action.kind,
+    'wait'
+  );
+  check(
+    'MUTATION — the SAME frozen picture with the pipeline NOT buffering still reloads (a wedged decoder)',
+    decideRecovery(
+      initialRecovery(),
+      { ahead: 0, frozenMs: 16_000, growing: false, buffering: false },
+      20_000
+    ).action.kind,
+    'reload'
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +391,20 @@ verify(
   'a stall goes into the recovery ladder',
   /recoverStreamRef\.current\(/.test(screen),
   'hopping on the first stall is what made a slow connection unable to recover'
+);
+verify(
+  'a stall passes the pipeline buffering state into the ladder (15 Dec)',
+  /recoverStreamRef\.current\([\s\S]{0,200}player\.status === 'loading'/.test(screen) &&
+    /decideRecovery\([\s\S]{0,120}\{ ahead, frozenMs, growing, buffering \}/.test(screen),
+  'without it a network hiccup looks like a dead pipeline and reloads the stream at 15s'
+);
+verify(
+  'a reconnect after a short hiccup resumes the attached stream without a reload (15 Dec)',
+  /const pipelineAlive =[\s\S]{0,220}player\.status === 'readyToPlay' \|\| player\.status === 'loading'/.test(
+    screen
+  ) &&
+    /if \(pipelineAlive\)[\s\S]{0,400}player\.play\(\)/.test(screen),
+  'replacing the item after every offline blink throws away the prepared stream and shows a black frame'
 );
 verify(
   'the ring covers a recovery window',
@@ -556,7 +605,7 @@ section('8. separate audio + the ABR ceiling');
   // section 6 already read.
   verify(
     'the screen never loads a bare variant of a separate-audio master (that is the silent picture)',
-    /const separateAudio = !!list\?\.length && list\[0\]\?\.separateAudio === true/.test(screen) &&
+    /const separateAudio = picked\?\.separateAudio === true/.test(screen) &&
       /const ceilingOnly = !!picked && \(separateAudio \|\|/.test(screen) &&
       /const variantUrl = picked && !ceilingOnly/.test(screen),
     'Katana: video, no sound, no error'
@@ -574,8 +623,10 @@ section('8. separate audio + the ABR ceiling');
     /const recoverStream = useCallback[\s\S]*?recoverStreamRef\.current = recoverStream/.exec(screen)?.[0] ?? '';
   verify(
     'a picked rung on a separate-audio master is applied as a ceiling',
-    /player\.maxResolution = ceilingOnly \? capFor\(picked\) : null/.test(screen),
-    'a variant swap both mutes the picture and throws away the buffer'
+    /applyCeiling\(player, ceilingOnly \? capFor\(picked\) : null\)/.test(screen) &&
+      !/player\.maxResolution\s*=/.test(screen) &&
+      /import \{ applyCeiling, capFor/.test(screen),
+    'a variant swap both mutes the picture and throws away the buffer; every ceiling write must be crash-guarded'
   );
   verify(
     'a run with nothing new to open never re-opens the item',
@@ -632,14 +683,16 @@ section('8. separate audio + the ABR ceiling');
 
   const filmu = readFileSync(`${ROOT}/lib/extensions/filmu/index.ts`, 'utf8');
   verify(
-    'filmu still offers the dub rows (a sub-only matrix collapsed to one row)',
-    /dub: \/dub\/i\.test\(serverId\)/.test(filmu) && !/if \(\/dub\/i\.test\(serverId\)\) return;/.test(filmu),
-    'dropping them threw away audio-bearing rows before the probe ran'
+    'filmu drops dub rows from the sub matrix',
+    /if \(\/dub\/i\.test\(serverId\)\) return;/.test(filmu) &&
+      !/dub: \/dub\/i\.test\(serverId\)/.test(filmu),
+    'the app has no audio-language choice, so dub rows must not appear in the source list'
   );
   verify(
-    'sub rows come before dub rows',
-    /candidates\.sort\(\(a, b\) => Number\(a\.dub\) - Number\(b\.dub\)\)/.test(filmu),
-    'the subbed copy is the one a subtitle viewer wants first'
+    'filmu labels the remaining sub rows by server only',
+    /label: serverLabel\(serverId\) \?\? s\.label \?\? 'Katana'/.test(filmu) &&
+      !/candidates\.sort/.test(filmu),
+    'sub rows keep their server order and no dub sort is needed'
   );
 }
 

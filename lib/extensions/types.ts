@@ -84,7 +84,6 @@ export interface ExtensionCapabilities {
   subtitles?: boolean;
   skipMarkers?: boolean;
   thumbnails?: boolean;
-  dub?: boolean;
 }
 
 export interface Extension {

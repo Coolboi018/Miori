@@ -152,7 +152,7 @@ export async function fetchIndex(
 /**
  * One download per repository, JOINED by every caller.
  *
- * The launch sweep (`registry.checkForUpdates`) and the Extensions page's manual
+ * The launch sweep (`registry.syncExtensions`) and the Extensions page's manual
  * refresh are independent entry points into the same files, and they overlap in
  * practice: the sweep waits EXTENSION_SYNC_DELAY_MS after launch, so opening
  * Settings inside that window sent a second full walk of the same repository at

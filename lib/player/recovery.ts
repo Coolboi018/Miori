@@ -71,7 +71,7 @@
 
 export type RecoveryAction =
   /** Do nothing but keep the ring up. */
-  | { kind: 'wait'; because: 'cooldown' | 'downloading' }
+  | { kind: 'wait'; because: 'cooldown' | 'downloading' | 'buffering' }
   /** Re-open the same source, same position, same quality. */
   | { kind: 'reload' }
   /** Step to the next source in the walk, at the same quality. */
@@ -195,6 +195,22 @@ export interface StallEvidence {
   frozenMs: number;
   /** `bufferedPosition` advanced since the previous sample. */
   growing: boolean;
+  /**
+   * The native pipeline is still BUFFERING (expo-video `status === 'loading'`)
+   * — it is waiting on the network, not wedged on a decoder.
+   *
+   * A NETWORK HICCUP IS NOT A WEDGE (15 Dec). During a hiccup the playhead is
+   * frozen and `bufferedPosition` reads 0 while buffering, so the old evidence
+   * ("not growing") looked identical to a dead pipeline and re-opened the
+   * item at 15s. YouTube-style behaviour is to leave the prepared stream alone:
+   * ExoPlayer retries the segment itself and continues from the same position
+   * the moment bytes return, with no black frame and no reload. If the network
+   * never returns the native player gives up on its own and reports `error`,
+   * which the screen's existing failover / error card path already answers.
+   *
+   * Optional so a check can build evidence without it; read only as `=== true`.
+   */
+  buffering?: boolean;
 }
 
 export interface RecoveryDecision {
@@ -232,6 +248,18 @@ export function decideRecovery(
   // ticking monitor will call this every second for as long as the stall lasts.
   if (state.lastActionAt !== 0 && now - state.lastActionAt < RECOVERY_COOLDOWN_MS) {
     return { action: { kind: 'wait', because: 'cooldown' }, state };
+  }
+
+  // ── Rule 1a: the native pipeline is still buffering. Wait. ────────────────
+  //
+  // A network hiccup: the player is attached, waiting on the network itself
+  // (expo-video `status === 'loading'`). Reloading here throws away the prepared
+  // stream and shows a black frame for a hiccup the native player would have
+  // ridden out. Leave it alone — the ring stays up and playback continues from
+  // the same position when the connection returns. No timer on this side owns
+  // the failure: ExoPlayer reports `error` when it truly gives up.
+  if (ev.buffering === true) {
+    return { action: { kind: 'wait', because: 'buffering' }, state };
   }
 
   // ── Rule 1: still downloading. Wait. ─────────────────────────────────────

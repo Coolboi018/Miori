@@ -814,10 +814,20 @@ check(
   'the applier seated the remembered height on the source that owns it and moved srcIndex back one commit after the pick — the sheet closed, the stream reloaded, and the chip still named the old source'
 );
 check(
-  'the keep-awake flag is written only when it changes',
+  'the keep-awake lock is written only when it changes, through expo-keep-awake',
   /if \(awakeWrittenRef\.current === on\) return;/.test(screen) &&
-    !/player\.keepScreenOnWhilePlaying = screenAwake/.test(screen),
-  'expo-video ADDS an ExoPlayer listener on every write of `true` and can only remove the newest one (VideoPlayerKeepAwake), so a repeated write on the switch path leaks a listener that survives the screen'
+    /activateKeepAwakeAsync\(AWAKE_TAG\)/.test(screen) &&
+    /deactivateKeepAwake\(AWAKE_TAG\)/.test(screen) &&
+    !/player\.keepScreenOnWhilePlaying = on/.test(screen),
+  'expo-video releases its own lock on every onIsPlayingChanged(false) (the pause of an episode switch, an underrun) and ADDS an ExoPlayer listener on every write of `true`, so the scrape stage lost its lock and a re-assert leaked a listener'
+);
+check(
+  'keep-awake is off for a paused player and never loses the scrape stage',
+  /const screenAwake =/.test(screen) &&
+    /playing \|\|\s*stageUp \|\|\s*\(desiredPlayingRef\.current &&\s*\(health\.kind === 'rebuffering' \|\| health\.kind === 'stalled'\)\)/.test(
+      screen
+    ),
+  'pausing must let the display sleep (the health verdict can lag one tick), but a scrape the viewer is waiting on must hold the lock'
 );
 check(
   'the health tick stands down while an episode switch is pending',
@@ -939,7 +949,7 @@ check(
 );
 check(
   'the quality chip reports the resolution actually playing',
-  /videoTrack\?\.size\.height \?\? null/.test(screen),
+  /const height = videoTrack\?\.size\?\.height;[\s\S]{0,220}setLiveHeight\(/.test(screen),
   '"Auto" is a claim about a mechanism; the height is a statement about the download'
 );
 

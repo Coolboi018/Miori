@@ -93,10 +93,10 @@ function openLink(url: string) {
 }
 
 const STEPS = [
-  'Open the repository below and copy its link.',
-  'In Miori: Settings → Extensions → Sources.',
-  'Paste the link, tap Add, then Check for updates.',
-  'Install the sources you want — the player picks them up on the next episode.',
+  'The official Miori-Extensions repo is always linked in the app.',
+  'Miori fetches new sources and updates automatically at launch.',
+  'Settings → Extensions → Refresh catalogue fetches the list now.',
+  'Every source runs when this app build has its engine tools.',
 ];
 
 const STACK = ['Expo SDK 58', 'React Native 0.88', 'TypeScript', 'expo-video', 'Reanimated 4', 'AniList GraphQL'];
@@ -211,11 +211,11 @@ export default function DeveloperSettings() {
           <CardTitle icon="info" text="What Miori is" />
           <Text style={[styles.body, { color: color.text.secondary }]}>
             An anime tracker and player for one person’s phone. It reads your AniList list, plays
-            episodes straight from community sources through installable extensions, and keeps the
-            rest out of the way: no ads, no analytics, no account on anybody’s server.
+            episodes straight from the official source list, and keeps the rest out of the way:
+            no ads, no analytics, no account on anybody’s server.
           </Text>
           <Text style={[styles.body, styles.bodyLast, { color: color.text.muted }]}>
-            Miori ships no video of its own. Streams come from the sources you install, and your
+            Miori ships no video of its own. Streams come from the official source list, and your
             phone talks to them directly.
           </Text>
         </Card>
@@ -223,7 +223,7 @@ export default function DeveloperSettings() {
 
       <Rise index={2}>
         <Card>
-          <CardTitle icon="database" text="Add the extension repo" />
+          <CardTitle icon="database" text="Official extension repo" />
           <Row onPress={() => openLink(EXTENSIONS_URL)}>
             <Text style={[styles.mono, { color: color.text.primary }]} numberOfLines={1}>
               {EXTENSIONS_REPO}
@@ -261,7 +261,8 @@ export default function DeveloperSettings() {
 
           <Text style={[styles.body, styles.bodyLast, { color: color.text.muted }]}>
             A repo is a set of JSON manifests plus the shared toolbox, so a new source is a pull
-            request — not a new app build. Miori validates a repo before it installs anything from it.
+            request — not a new app build. The app links this official repo only; there is no repo
+            link to paste or remove, and every source the build can run is active.
           </Text>
 
           <Row onPress={() => openLink(ISSUES_URL)}>

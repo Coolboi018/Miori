@@ -61,7 +61,7 @@ const SECTIONS: Section[] = [
       { key: 'appearance', title: 'Appearance', hint: 'Theme · tile design · tab bar', icon: 'settings', tile: '#5e5ce6' },
       { key: 'player', title: 'Player', hint: 'Speed · seeking · audio · buffer', icon: 'play', tile: '#0a84ff' },
       { key: 'subtitles', title: 'Subtitles', hint: 'Language · size · position', icon: 'subtitles', tile: '#bf5af2' },
-      { key: 'extensions', title: 'Extensions', hint: 'Source repositories', icon: 'database', tile: '#ff6b6b' },
+      { key: 'extensions', title: 'Extensions', hint: 'Official source list', icon: 'database', tile: '#ff6b6b' },
     ],
   },
   {

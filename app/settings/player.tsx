@@ -84,10 +84,8 @@ export default function PlayerSettings() {
   };
 
   // The source picker's options are the extensions that would ACTUALLY be
-  // in the player's registry — built-ins plus whatever repos the user has
-  // loaded. The factories are cheap object constructors (no network), so
-  // building them here is free. A repo added mid-session shows up next time
-  // this screen mounts.
+  // in the player's registry — the fixed official source list. The factories
+  // are cheap object constructors (no network), so building them here is free.
   const sourceOptions = useMemo(
     () => createRegistry().map((e) => ({ id: e.id, label: e.label })),
     []

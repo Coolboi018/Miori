@@ -20,6 +20,8 @@ import { filmuFlow, filmuMatch } from './filmu';
 import { anikotoFlow, anikotoMatch, anikotoEpisodes } from './anikoto';
 import { zokoFlow, zokoMatch, zokoEpisodes } from './zoko';
 import { anipmFlow, anipmMatch, anipmEpisodes } from './anipm';
+import { gotakuFlow, gotakuMatch, gotakuEpisodes } from './gotaku';
+import { anigatoFlow, anigatoMatch, anigatoEpisodes } from './anigato';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -107,6 +109,12 @@ export const cryptoTools: Record<string, ToolFn> = {
   'anipm-flow': (anilistId: number, ep: number, idMal?: number | null) => anipmFlow(anilistId, ep, idMal),
   'anipm-match': (anilistId: number, idMal?: number | null) => anipmMatch(anilistId, idMal),
   'anipm-episodes': (anilistId: number, idMal?: number | null) => anipmEpisodes(anilistId, idMal),
+  'gotaku-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => gotakuFlow(anilistId, ep, idMal, hint),
+  'gotaku-match': (anilistId: number, idMal?: number | null, hint?: any) => gotakuMatch(anilistId, idMal, hint),
+  'gotaku-episodes': (anilistId: number, idMal?: number | null, hint?: any) => gotakuEpisodes(anilistId, idMal, hint),
+  'anigato-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => anigatoFlow(anilistId, ep, idMal, hint),
+  'anigato-match': (anilistId: number, idMal?: number | null, hint?: any) => anigatoMatch(anilistId, idMal, hint),
+  'anigato-episodes': (anilistId: number, idMal?: number | null, hint?: any) => anigatoEpisodes(anilistId, idMal, hint),
 };
 
 export const TOOLS: Record<string, ToolFn> = {

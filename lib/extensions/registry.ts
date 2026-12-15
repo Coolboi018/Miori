@@ -1,19 +1,12 @@
-// Extension registry — installed sources + ordered failover.
+// Extension registry — fixed official catalogue + automatic updates.
 //
-// v3: sources are INSTALLED, not merely downloaded. A repository is a
-// catalogue: every manifest it ships is cached, and the settings allowlist
-// (`extensions.repoAllowlists`) decides which of them the app actually runs.
-// An uninstalled manifest stays visible on the Extensions page and is never
-// registered, so adding a repository no longer means running every source in
-// it — the reason a repo of five providers used to turn all five on at once.
-//
-// BACKWARDS COMPATIBILITY IS THE MISSING ALLOWLIST. A repository with no entry
-// means "all of its manifests are installed", which is exactly how the previous
-// version behaved; the first time a user toggles something, an explicit list is
-// written. A stored settings blob therefore never needs migrating.
-//
-// Nothing here talks to a source directly: the player asks the registry, and
-// the registry keeps the `extId` tag `resolveEpisode` has always stamped.
+// The official repository (OFFICIAL_REPO_URL) is the single source of truth.
+// There is no add-repo flow, no per-source switch and no remove button:
+// every manifest the official repo ships is active in the build that can run
+// its tools. Launch and the manual refresh button both call `refreshRepo`,
+// which fetches the catalogue and commits new, updated and removed sources.
+// A source that needs a tool this build does not have is skipped until a new
+// app build ships that tool.
 
 import type { Extension, ExtensionCapabilities, ResolveHint, WatchSource } from './types';
 import { fetchRepo, normalizeRepoUrl, type RepoBundle } from './loader';
@@ -21,85 +14,24 @@ import { manifestToExtensionSafe } from './loader/engine';
 import { missingTools } from './loader/tools';
 import { BUILTIN_MANIFESTS } from './builtin';
 import { readLegacyCache, readRepos, writeRepos, type StoredRepo } from './loader/repoStore';
-import { readSetting, setSetting } from '../settings/store';
 import { unreachableMessage } from '../player/failure';
 
+export const OFFICIAL_REPO_URL = 'https://github.com/Coolboi018/Miori-Extensions';
+
 /**
- * How long after launch the automatic check waits.
- *
- * Deliberately not zero: the first seconds of a launch belong to the home
- * rails, the session read and the persisted-cache restore, and an update sweep
- * fired into that window competes with them for radio time. A cold start with
- * nothing cached skips the delay (see `app/_layout.tsx`) because there the
- * sweep is not a background nicety — it is what makes the first play work.
+ * How long after launch the automatic refresh waits when there is already a
+ * cached catalogue. A cold start with nothing cached fetches immediately
+ * (see `app/_layout.tsx`) because there the fetch is what makes the first
+ * episode playable.
  */
 export const EXTENSION_SYNC_DELAY_MS = 4000;
 
-/** Cached repo records, keyed by the repository URL as the user entered it. */
-let repos: Record<string, StoredRepo> = {};
+/** The cached official repository record, if any. */
+let repo: StoredRepo | null = null;
 /** Extensions actually running, in failover order. */
 let installed: Extension[] = [];
-/** Installed extension id -> the repository URL that supplied it. */
+/** Installed extension id -> the repository URL that supplied it ('' = built in). */
 let origins = new Map<string, string>();
-/** Bundles fetched by the last `checkForUpdates`, not yet written to the cache. */
-let pending: Record<string, StoredRepo> = {};
-/** Bundles fetched by `previewRepo`, awaiting the user's install choice. */
-const previews = new Map<string, RepoBundle>();
-
-// ---------------------------------------------------------------------------
-// Settings-backed policy
-// ---------------------------------------------------------------------------
-
-function repoUrls(): string[] {
-  return (readSetting('extensions.repoUrls') ?? []).map((u) => (u ?? '').trim()).filter(Boolean);
-}
-
-/** A repo's explicit allowlist, or null when it has none (= install all). */
-function allowedFor(url: string): string[] | null {
-  const map = readSetting('extensions.repoAllowlists') ?? {};
-  const list = map[url];
-  return Array.isArray(list) ? list : null;
-}
-
-function writeAllowlist(url: string, ids: string[]): void {
-  setSetting('extensions.repoAllowlists', {
-    ...(readSetting('extensions.repoAllowlists') ?? {}),
-    [url]: ids,
-  });
-}
-
-/**
- * Keep an explicit allowlist in step with a NEW catalogue.
- *
- * TWO RULES, BOTH FROM HOW THE LIST IS USED:
- *
- * 1. A SOURCE THE USER HAS NEVER SEEN STARTS ON. The list only exists because
- *    the user turned something OFF, so an id that was not in the previous
- *    catalogue cannot be one of those. Leaving it out made every source the
- *    owner added later arrive switched off — invisible on the Installed tab,
- *    which reads as "it did not install" (it did not: it was never allowed).
- *
- * 2. An id the repository no longer serves is dropped, so a stale entry cannot
- *    sit there and re-enable anything if that id ever returns.
- *
- * No list at all needs nothing: that repository installs everything anyway.
- */
-function reconcileAllowlist(
-  url: string,
-  before: Record<string, unknown>,
-  after: Record<string, unknown>
-): void {
-  const allow = allowedFor(url);
-  if (!allow) return;
-  // An EMPTY list is a decision too — "Install none" on a repository that is
-  // parked to read later. Turning its new sources on would undo that choice.
-  if (!allow.length) return;
-  const next = new Set(allow.filter((id) => Object.prototype.hasOwnProperty.call(after, id)));
-  for (const id of Object.keys(after)) {
-    if (!Object.prototype.hasOwnProperty.call(before, id)) next.add(id);
-  }
-  writeAllowlist(url, [...next]);
-}
 
 interface SourceMeta {
   id: string;
@@ -131,60 +63,57 @@ function storedFrom(bundle: RepoBundle): StoredRepo {
   };
 }
 
+/** Which cached record belongs to the official repository. */
+function isOfficialRecord(url: string, record: StoredRepo): boolean {
+  const key = `${url} ${record.base}`.toLowerCase();
+  return key.includes('coolboi018/miori-extensions');
+}
+
+function pickOfficialRepo(map: Record<string, StoredRepo>): StoredRepo | null {
+  if (map[OFFICIAL_REPO_URL]) return map[OFFICIAL_REPO_URL];
+  let best: StoredRepo | null = null;
+  for (const [url, record] of Object.entries(map)) {
+    if (!isOfficialRecord(url, record)) continue;
+    if (!best || record.fetchedAt > best.fetchedAt) best = record;
+  }
+  return best;
+}
+
 /**
- * Rebuild the running set from the cache + allowlists.
+ * Rebuild the running set from the cached official catalogue.
  *
- * Settings order is the failover order, and the FIRST repository wins on an id
- * collision — the same rule the multi-repo loader has always had, now applied
- * at install time instead of download time.
+ * Every manifest the repo ships is active; an unreadable or tool-missing
+ * manifest is skipped. The compiled-in filmu/mega fallback only appears when
+ * there is no cached catalogue at all (first launch before the first fetch).
  */
 function rebuild(): void {
   const next: Extension[] = [];
   const nextOrigins = new Map<string, string>();
   const seen = new Set<string>();
-  for (const url of repoUrls()) {
-    const repo = repos[url];
-    if (!repo) continue;
-    const allow = allowedFor(url);
+  if (repo) {
     for (const [id, raw] of Object.entries(repo.manifests)) {
       if (seen.has(id)) continue;
-      if (allow && !allow.includes(id)) continue;
-      // This build cannot run it — a source newer than the app. Skipped with a
-      // reason in the loader; skipped here too, because a cached manifest never
-      // passes through the loader again.
       if (missingTools(raw).length) continue;
-      const ext = manifestToExtensionSafe(raw, url);
+      const ext = manifestToExtensionSafe(raw, OFFICIAL_REPO_URL);
       if (!ext) continue;
       // Dedupe on the PROVIDER id the extension reports, not only the map key.
-      // A cache written by an older build can hold the same manifest under a
-      // filename key (`filmu.json`) as well as its id; both then register as
-      // `filmu` — two probes per resolve, two verdicts, and two identical rows
-      // in the picker (which keys rows by provider).
       if (seen.has(ext.id)) continue;
       seen.add(ext.id);
       next.push(ext);
-      nextOrigins.set(ext.id, url);
+      nextOrigins.set(ext.id, OFFICIAL_REPO_URL);
     }
   }
-  // Last resort: the two sources the app always ships (see `builtin.ts`).
-  //
-  // ONLY WHEN THERE IS NO CACHED CATALOGUE AT ALL. This used to be "skipped when
-  // any cached repository lists that id", which meant deleting `filmu.json` (or
-  // `mega.json`) from a repository did nothing: the id left the cache, the
-  // built-in copy came back, and the source the user had just removed was on the
-  // Installed tab again after the next refresh. A configured repository is
-  // authoritative for its sources — including its removals.
-  const anyCachedRepo = Object.values(repos).some(
-    (repo) => Object.keys(repo.manifests).length > 0
-  );
-  for (const [id, raw] of Object.entries(BUILTIN_MANIFESTS)) {
-    if (anyCachedRepo) break;
-    if (seen.has(id)) continue;
-    if (missingTools(raw).length) continue;
-    const ext = manifestToExtensionSafe(raw, '');
-    if (!ext || seen.has(ext.id)) continue;
-    seen.add(ext.id);
-    next.push(ext);
+  const anyCachedRepo = !!repo && Object.keys(repo.manifests).length > 0;
+  if (!anyCachedRepo) {
+    for (const [id, raw] of Object.entries(BUILTIN_MANIFESTS)) {
+      if (seen.has(id)) continue;
+      if (missingTools(raw).length) continue;
+      const ext = manifestToExtensionSafe(raw, '');
+      if (!ext || seen.has(ext.id)) continue;
+      seen.add(ext.id);
+      next.push(ext);
+      nextOrigins.set(ext.id, '');
+    }
   }
   installed = next;
   origins = nextOrigins;
@@ -203,7 +132,7 @@ export function createRegistry(): Extension[] {
 }
 
 export interface InstalledSourceInfo extends SourceMeta {
-  /** The repository URL this source was installed from ('' if unknown). */
+  /** The repository URL this source was installed from ('' if built in). */
   repoUrl: string;
 }
 
@@ -218,14 +147,12 @@ export function getInstalledSources(): InstalledSourceInfo[] {
 }
 
 export interface RepoSourceState extends SourceMeta {
-  /** In this repo's allowlist (or the repo has none, so everything is). */
+  /** True when this build can run the source and it is part of the fixed set. */
   installed: boolean;
   /** Tools this manifest wants that this APP does not have. Non-empty means
    *  the source needs a newer build — the row says so instead of a switch. */
   missing: string[];
-  /** A repository earlier in the list already provides this id, so this copy
-   *  cannot take effect. Shown as a hint rather than hidden — the toggle still
-   *  records the user's intent for the day the other repo is removed. */
+  /** Retained for screen compatibility; the single official repo never shadows. */
   shadowedBy: string | null;
 }
 
@@ -256,91 +183,34 @@ export function repoName(baseOrUrl: string): string {
 }
 
 export function getRepoStates(): RepoState[] {
-  return repoUrls().map((url) => {
-    const repo = repos[url];
-    const allow = allowedFor(url);
-    const sources: RepoSourceState[] = Object.entries(repo?.manifests ?? {})
-      .map(([id, raw]) => {
-        const meta = sourceMeta(id, raw);
-        const enabled = !allow || allow.includes(id);
-        const owner = origins.get(id);
-        return {
-          ...meta,
-          installed: enabled,
-          missing: missingTools(raw),
-          shadowedBy: enabled && owner && owner !== url ? repoName(repos[owner]?.base ?? owner) : null,
-        };
-      })
-      .sort((a, b) => a.label.localeCompare(b.label));
-    return {
-      url,
-      name: repoName(repo?.base || url),
-      base: repo?.base ?? normalizeRepoUrl(url),
+  const sources: RepoSourceState[] = Object.entries(repo?.manifests ?? {})
+    .map(([id, raw]) => {
+      const meta = sourceMeta(id, raw);
+      const missing = missingTools(raw);
+      return {
+        ...meta,
+        installed: missing.length === 0,
+        missing,
+        shadowedBy: null,
+      };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label));
+  return [
+    {
+      url: OFFICIAL_REPO_URL,
+      name: repoName(repo?.base || OFFICIAL_REPO_URL),
+      base: repo?.base ?? normalizeRepoUrl(OFFICIAL_REPO_URL),
       version: repo?.version ?? 0,
       fetchedAt: repo?.fetchedAt ?? 0,
       changelog: repo?.changelog,
       sources,
-    };
-  });
+    },
+  ];
 }
 
 // ---------------------------------------------------------------------------
-// Install / uninstall
+// Refresh / sync
 // ---------------------------------------------------------------------------
-
-export interface RepoPreview {
-  /** Exactly what the user pasted — the key everything is stored under. */
-  url: string;
-  base: string;
-  version: number;
-  changelog?: string;
-  sources: SourceMeta[];
-  skipped: Array<{ file: string; reason: string }>;
-}
-
-/** Fetch a repository WITHOUT adding it, so the user can choose its sources. */
-export async function previewRepo(input: string): Promise<RepoPreview> {
-  const url = input.trim();
-  const bundle = await fetchRepo(url);
-  if (!bundle) throw new Error('No readable index.json at that address');
-  previews.set(url, bundle);
-  return {
-    url,
-    base: bundle.base,
-    version: bundle.version,
-    changelog: bundle.changelog,
-    sources: Object.entries(bundle.manifests)
-      .map(([id, raw]) => sourceMeta(id, raw))
-      .sort((a, b) => a.label.localeCompare(b.label)),
-    skipped: bundle.skipped,
-  };
-}
-
-/** Add the previewed repository, installing exactly `ids`. */
-export async function installPreview(preview: RepoPreview, ids: string[]): Promise<void> {
-  const bundle = previews.get(preview.url);
-  if (!bundle) throw new Error('Preview expired — fetch the repository again');
-  const url = preview.url;
-
-  repos[url] = storedFrom(bundle);
-  const urls = repoUrls();
-  if (!urls.includes(url)) setSetting('extensions.repoUrls', [...urls, url]);
-  writeAllowlist(url, ids.filter((id) => Object.prototype.hasOwnProperty.call(bundle.manifests, id)));
-  await writeRepos(repos);
-  previews.delete(url);
-  rebuild();
-}
-
-/** Install/uninstall individual sources of a repo that is already added.
- *  Synchronous on purpose: the toggle must land in the same frame as the tap. */
-export function setRepoSources(url: string, ids: string[]): void {
-  const repo = repos[url];
-  const allowed = repo
-    ? ids.filter((id) => Object.prototype.hasOwnProperty.call(repo.manifests, id))
-    : ids;
-  writeAllowlist(url, allowed);
-  rebuild();
-}
 
 /**
  * A download we can try again, as opposed to a manifest this build cannot run
@@ -359,7 +229,7 @@ export interface RepoRefreshResult {
   fetchedAt: number;
   /** Manifest ids the fresh catalogue added. */
   added: string[];
-  /** Manifest ids whose version string changed. */
+  /** Manifest ids whose content or version changed. */
   updated: string[];
   /** Manifest ids the catalogue no longer serves (deleted upstream). */
   removed: string[];
@@ -368,107 +238,186 @@ export interface RepoRefreshResult {
 }
 
 /**
- * Re-fetch ONE repository and write its manifests now.
+ * Spam protection shared by the launch sweep and every manual refresh.
  *
- * This is the manual refresh: unlike `checkForUpdates` (which only stages a
- * diff in `pending` for the user to review) it commits in the same call, so a
- * source the owner just added to the repo appears on the Extensions page
- * immediately. Install state is untouched — `rebuild()` applies the repo's
- * allowlist, so a new manifest shows up as available, not silently enabled.
- *
- * Returns `null` when the address answered no readable `index.json`; a caller
- * should report that as "could not reach", not as "up to date".
+ * Two taps on the refresh plate, or a manual refresh while the delayed launch
+ * sweep is about to run, must not walk the repository twice. Requests join the
+ * in-flight refresh; a refresh that lands just after another one returns the
+ * quiet "already checked" answer instead of hitting the host again.
  */
-export async function refreshRepo(url: string): Promise<RepoRefreshResult | null> {
-  const knownBase = repos[url]?.base || undefined;
-  let bundle = await fetchRepo(url, knownBase);
-  // A moved index is rare, but a stale cached base must not turn a working repo
-  // into "could not reach" — fall back to the probe walk once.
-  if (!bundle && knownBase) bundle = await fetchRepo(url);
-  if (!bundle) return null;
+export const REFRESH_COOLDOWN_MS = 10_000;
+const RETRY_AFTER_FAILURE_MS = 2_000;
+/** Whole-refresh ceiling: individual requests are 12s, the walk is bounded. */
+const REFRESH_DEADLINE_MS = 30_000;
 
-  const before = repos[url]?.manifests ?? {};
-  const added: string[] = [];
-  const updated: string[] = [];
-  for (const [id, raw] of Object.entries(bundle.manifests)) {
-    if (before[id] === undefined) {
-      added.push(id);
-    } else if (sourceMeta(id, before[id]).version !== sourceMeta(id, raw).version) {
-      updated.push(id);
-    }
-  }
+let refreshInFlight: Promise<RepoRefreshResult | null> | null = null;
+let lastRefreshResult: RepoRefreshResult | null = null;
+let lastRefreshAt = 0;
+let lastRefreshOk = false;
 
-  /**
-   * A FAILED DOWNLOAD MUST NOT UNINSTALL A WORKING SOURCE.
-   *
-   * `storedFrom(bundle)` is only what came back this time. Writing it as-is
-   * meant one manifest losing its connection on a slow link silently removed
-   * that source from the cache — and from the app, because the registry is built
-   * from the cache. The repository still LISTS the file, so the cached copy is
-   * kept; a file the index no longer lists is still dropped.
-   */
-  const transientFiles = new Set(
-    bundle.skipped.filter((s) => transientSkip(s.reason)).map((s) => s.file)
-  );
-  const manifests: Record<string, unknown> = { ...bundle.manifests };
-  for (const [id, raw] of Object.entries(repos[url]?.manifests ?? {})) {
-    if (manifests[id] !== undefined) continue;
-    if (transientFiles.has(`${id}.json`)) manifests[id] = raw;
-  }
-
-  const removed = Object.keys(before).filter((id) => manifests[id] === undefined);
-  reconcileAllowlist(url, before, manifests);
-
-  repos[url] = { ...storedFrom(bundle), manifests };
-  await writeRepos(repos);
-  rebuild();
-
+function quietRefreshResult(): RepoRefreshResult | null {
+  if (!lastRefreshResult) return null;
+  const current = getRepoStates()[0];
   return {
-    url,
-    name: repoName(bundle.base),
-    version: bundle.version,
-    fetchedAt: repos[url].fetchedAt,
-    added,
-    updated,
-    removed,
-    skipped: bundle.skipped,
+    url: OFFICIAL_REPO_URL,
+    name: current?.name ?? lastRefreshResult.name,
+    version: current?.version ?? lastRefreshResult.version,
+    fetchedAt: current?.fetchedAt ?? lastRefreshResult.fetchedAt,
+    added: [],
+    updated: [],
+    removed: [],
+    skipped: [],
   };
 }
 
-export async function removeRepo(url: string): Promise<void> {
-  setSetting('extensions.repoUrls', repoUrls().filter((u) => u !== url));
-  const map = { ...(readSetting('extensions.repoAllowlists') ?? {}) };
-  delete map[url];
-  setSetting('extensions.repoAllowlists', map);
-  delete repos[url];
-  await writeRepos(repos);
-  rebuild();
+function timedFetch(
+  url: string,
+  knownBase: string | undefined,
+  deadline: number
+): Promise<RepoBundle | null> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, remaining);
+    fetchRepo(url, knownBase)
+      .then((bundle) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(bundle);
+      })
+      .catch(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
+
+function manifestIdFromFile(file: string): string {
+  return file.replace(/^.*\//, '').replace(/\.json$/i, '');
+}
+
+/**
+ * Fetch the official repository and commit it now.
+ *
+ * This is the single refresh path: the launch sweep calls it automatically
+ * and the Extensions page's buttons call it on demand. New manifests are
+ * active immediately, changed ones replace the cached copy, and manifests the
+ * catalogue no longer lists disappear. A transient download failure keeps the
+ * cached copy of that source instead of uninstalling it, and a request that
+ * never settles is bounded by the overall refresh deadline.
+ */
+export async function refreshRepo(): Promise<RepoRefreshResult | null> {
+  if (refreshInFlight) return refreshInFlight;
+
+  const now = Date.now();
+  const cooldown = lastRefreshOk ? REFRESH_COOLDOWN_MS : RETRY_AFTER_FAILURE_MS;
+  if (lastRefreshAt !== 0 && now - lastRefreshAt < cooldown) {
+    return quietRefreshResult();
+  }
+
+  lastRefreshAt = now;
+  const run = (async (): Promise<RepoRefreshResult | null> => {
+    const url = OFFICIAL_REPO_URL;
+    const knownBase = repo?.base || undefined;
+    const deadline = Date.now() + REFRESH_DEADLINE_MS;
+    let bundle = await timedFetch(url, knownBase, deadline);
+    // A moved index is rare, but a stale cached base must not turn a working repo
+    // into "could not reach" — fall back to the probe walk once.
+    if (!bundle && knownBase) bundle = await timedFetch(url, undefined, deadline);
+    if (!bundle) return null;
+
+    const before = repo?.manifests ?? {};
+    const added: string[] = [];
+    const updated: string[] = [];
+    for (const [id, raw] of Object.entries(bundle.manifests)) {
+      if (before[id] === undefined) {
+        added.push(id);
+      } else if (JSON.stringify(before[id]) !== JSON.stringify(raw)) {
+        updated.push(id);
+      }
+    }
+
+    const transientIds = new Set(
+      bundle.skipped
+        .filter((s) => transientSkip(s.reason))
+        .map((s) => manifestIdFromFile(s.file))
+    );
+    const manifests: Record<string, unknown> = { ...bundle.manifests };
+    for (const [id, raw] of Object.entries(before)) {
+      if (manifests[id] !== undefined) continue;
+      if (transientIds.has(id)) manifests[id] = raw;
+    }
+
+    const removed = Object.keys(before).filter((id) => manifests[id] === undefined);
+
+    repo = { ...storedFrom(bundle), manifests };
+    await writeRepos({ [url]: repo });
+    rebuild();
+
+    return {
+      url,
+      name: repoName(bundle.base),
+      version: bundle.version,
+      fetchedAt: repo.fetchedAt,
+      added,
+      updated,
+      removed,
+      skipped: bundle.skipped,
+    };
+  })();
+
+  const tracked = run
+    .then((result) => {
+      lastRefreshOk = result !== null;
+      if (result) lastRefreshResult = result;
+      return result;
+    })
+    .catch(() => {
+      lastRefreshOk = false;
+      return null;
+    })
+    .finally(() => {
+      if (refreshInFlight === tracked) refreshInFlight = null;
+    });
+  refreshInFlight = tracked;
+  return tracked;
 }
 
 // ---------------------------------------------------------------------------
-// Cache load + updates
+// Cache load + automatic sync
 // ---------------------------------------------------------------------------
 
-/** Load the cached repositories (offline launch), seeding from the old merged
- *  cache on the first run after the upgrade so nothing vanishes without a
- *  network fetch. */
+/** Load the cached official repository for an offline launch, seeding from the
+ *  old merged cache on the first run after the upgrade if needed. Any old
+ *  user-added repo records are dropped: the official repo is fixed. */
 export async function loadCachedExtensions(): Promise<void> {
   try {
-    repos = await readRepos();
-    if (!Object.keys(repos).length) {
+    const stored = await readRepos();
+    let official = pickOfficialRepo(stored);
+    if (!official) {
       const legacy = await readLegacyCache();
-      const urls = repoUrls();
-      if (legacy && urls.length) {
-        repos = {
-          [urls[0]]: {
-            base: normalizeRepoUrl(urls[0]),
-            version: legacy.version,
-            fetchedAt: Date.now(),
-            manifests: legacy.manifests,
-          },
+      if (legacy) {
+        official = {
+          base: normalizeRepoUrl(OFFICIAL_REPO_URL),
+          version: legacy.version,
+          fetchedAt: Date.now(),
+          manifests: legacy.manifests,
         };
-        await writeRepos(repos);
       }
+    }
+    repo = official;
+    if (official) {
+      const onlyOfficial =
+        Object.keys(stored).length === 1 && stored[OFFICIAL_REPO_URL] === official;
+      if (!onlyOfficial) await writeRepos({ [OFFICIAL_REPO_URL]: official });
     }
     rebuild();
   } catch {
@@ -476,112 +425,8 @@ export async function loadCachedExtensions(): Promise<void> {
   }
 }
 
-export interface UpdateInfo {
-  repoUrl: string;
-  id: string;
-  label: string;
-  /** Cached version, or null when the remote repo added this source. */
-  from: string | null;
-  to: string;
-}
-
-export interface UpdateReport {
-  updates: UpdateInfo[];
-  errors: Array<{ url: string; reason: string }>;
-  checkedAt: number;
-}
-
 /**
- * Fetch every repository and diff it against the cache. Nothing is written —
- * `applyUpdates` is the only place a downloaded manifest reaches the disk, so a
- * check-then-cancel cannot half-upgrade the catalogue.
- */
-export async function checkForUpdates(): Promise<UpdateReport> {
-  const report: UpdateReport = { updates: [], errors: [], checkedAt: Date.now() };
-  const fresh: Record<string, StoredRepo> = {};
-
-  for (const url of repoUrls()) {
-    try {
-      const bundle = await fetchRepo(url);
-      if (!bundle) {
-        report.errors.push({ url, reason: 'no readable index.json' });
-        continue;
-      }
-      fresh[url] = storedFrom(bundle);
-      const current = repos[url];
-      for (const [id, raw] of Object.entries(bundle.manifests)) {
-        const remote = sourceMeta(id, raw);
-        const prevRaw = current?.manifests[id];
-        const prev = prevRaw === undefined ? null : sourceMeta(id, prevRaw);
-        if (!prev) {
-          report.updates.push({ repoUrl: url, id, label: remote.label, from: null, to: remote.version });
-        } else if (prev.version !== remote.version) {
-          report.updates.push({
-            repoUrl: url,
-            id,
-            label: remote.label,
-            from: prev.version,
-            to: remote.version,
-          });
-        }
-      }
-    } catch (e) {
-      report.errors.push({ url, reason: (e as Error)?.message ?? 'error' });
-    }
-  }
-
-  pending = fresh;
-  return report;
-}
-
-/**
- * Write what `checkForUpdates` fetched.
- *
- * No `ids` = replace each repository's whole manifest set (a source deleted
- * upstream disappears, and a newly added one arrives); with `ids` only those
- * sources are merged in, which is what a per-source "Update" tap means. The
- * pending bundles are kept so a second per-source tap still has its data.
- */
-export async function applyUpdates(ids?: string[]): Promise<{ applied: string[] }> {
-  const applied: string[] = [];
-  const want = ids ? new Set(ids) : null;
-
-  for (const [url, stored] of Object.entries(pending)) {
-    const current = repos[url];
-    let manifests: Record<string, unknown>;
-    if (want) {
-      manifests = { ...(current?.manifests ?? {}) };
-      for (const id of want) {
-        if (!Object.prototype.hasOwnProperty.call(stored.manifests, id)) continue;
-        manifests[id] = stored.manifests[id];
-        if (!applied.includes(id)) applied.push(id);
-      }
-    } else {
-      manifests = { ...stored.manifests };
-      applied.push(...Object.keys(stored.manifests));
-    }
-    // A new manifest applies the same rule as a manual refresh: never seen
-    // before means ON. Applied here too, because the launch sweep is the path
-    // most users hit and it used to leave new sources switched off.
-    reconcileAllowlist(url, current?.manifests ?? {}, manifests);
-    repos[url] = {
-      base: stored.base,
-      version: stored.version,
-      changelog: stored.changelog,
-      fetchedAt: stored.fetchedAt,
-      manifests,
-    };
-  }
-
-  if (applied.length) {
-    await writeRepos(repos);
-    rebuild();
-  }
-  return { applied };
-}
-
-/**
- * The launch sweep: check, and install what changed when the user allows it.
+ * The launch sweep: refresh the official catalogue and commit everything.
  * `delayMs` is the slow-start courtesy described on EXTENSION_SYNC_DELAY_MS.
  */
 export async function syncExtensions(opts?: {
@@ -589,13 +434,10 @@ export async function syncExtensions(opts?: {
 }): Promise<{ updates: number; applied: number }> {
   const delay = opts?.delayMs ?? 0;
   if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-  const report = await checkForUpdates();
-  if (!report.updates.length) return { updates: 0, applied: 0 };
-  if (!readSetting('extensions.autoUpdate')) {
-    return { updates: report.updates.length, applied: 0 };
-  }
-  const { applied } = await applyUpdates();
-  return { updates: report.updates.length, applied: applied.length };
+  const result = await refreshRepo().catch(() => null);
+  if (!result) return { updates: 0, applied: 0 };
+  const changes = result.added.length + result.updated.length + result.removed.length;
+  return { updates: changes, applied: changes };
 }
 
 // ---------------------------------------------------------------------------

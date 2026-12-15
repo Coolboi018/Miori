@@ -34,6 +34,7 @@
       "expo-router",
       "./plugins/withAbiSplits.js",
       "./plugins/withDisableR8.js",
+      "./plugins/withLocalStream.js",
       [
         "expo-navigation-bar",
         {

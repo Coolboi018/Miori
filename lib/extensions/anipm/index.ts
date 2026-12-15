@@ -299,10 +299,9 @@ export function createAnipmExtension(): Extension {
     label: 'ani.pm',
     version: '1.0.0',
     contractVersion: 1,
-    // `dub` is catalog metadata (player-meta reports per-episode dub/sub). The
-    // resolve() contract carries no language preference, so we always ask for
-    // `lang=sub`.
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
+    // resolve() always asks for `lang=sub`; dub is not offered because the app
+    // has no audio-language choice yet.
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
 
     async match(anilistId: number): Promise<ExtensionMatch> {
       try {

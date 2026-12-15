@@ -14,6 +14,7 @@ import { useMemo } from 'react';
 
 import type { HlsVariant } from '@/lib/extensions/hls';
 import type { SubtitleTrack, WatchSource } from '@/lib/extensions/types';
+import type { QualitySelection } from '@/lib/player/rung';
 import { effectiveRate, formatRate, SPEED_STEPS, type SpeedState } from '@/lib/player/speed';
 import { readSourceTrip, sourceSkipHint } from '@/lib/player/sourceLedger';
 import { useSetting } from '@/lib/settings/useSetting';
@@ -34,7 +35,7 @@ export interface PlayerMenuRowsInput {
   resolving: boolean;
   /** A source-list refresh is in flight (5 Dec) — see the refresh row. */
   refreshingSources: boolean;
-  qualitySel: { src: number; v: number } | null;
+  qualitySel: QualitySelection | null;
   qualityPhase: QualityPhase;
   liveHeight: number | null;
   variantsBySource: Record<number, HlsVariant[]>;
@@ -167,8 +168,19 @@ export function usePlayerMenuRows({
       });
     }
 
+    const chosenLabel = qualitySel?.label ?? null;
+    if (chosenLabel && !mergedQualities.some((q) => q.label === chosenLabel)) {
+      rows.push({
+        key: '__chosen',
+        label: chosenLabel,
+        hint: liveHeight != null ? `unavailable here - now ${liveHeight}p` : 'not on this source',
+        selected: true,
+        disabled: true,
+      });
+    }
+
     for (const q of mergedQualities) {
-      const selected = !!qualitySel && qualitySel.src === q.src && qualitySel.v === q.v;
+      const selected = chosenLabel === q.label;
       /**
        * A CEILING IS NOT A GUARANTEE.
        *
@@ -321,8 +333,7 @@ export function usePlayerMenuRows({
     if (!qualitySel) {
       return liveHeight ? `${liveHeight}p` : 'Auto';
     }
-    const v = variantsBySource[qualitySel.src]?.[qualitySel.v];
-    return v?.label ?? 'Auto';
+    return qualitySel.label || variantsBySource[qualitySel.src]?.[qualitySel.v]?.label || 'Auto';
   }, [qualitySel, variantsBySource, liveHeight]);
 
   const subsLabel = tracks.length === 0 || trackIndex < 0 ? 'Off' : (tracks[trackIndex]?.lang ?? tracks[trackIndex]?.label ?? 'On');

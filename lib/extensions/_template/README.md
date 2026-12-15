@@ -5,7 +5,7 @@ Copy `_template/` to a new folder (e.g. `lib/extensions/mysite/`) and replace ev
 - [ ] `id` — unique, lowercase, stable (used in UI and cache keys)
 - [ ] `label` — human name shown in the source sheet
 - [ ] `version` — bump on any behavior change
-- [ ] `capabilities` — subtitles / skipMarkers / thumbnails / dub
+- [ ] `capabilities` — subtitles / skipMarkers / thumbnails
 - [ ] `match()` — returns `{ available }`; never throws (catch inside)
 - [ ] `episodes()` — returns `EpisodeInfo[]`; throws on empty (never cache empty)
 - [ ] dedupe by number; sort ascending

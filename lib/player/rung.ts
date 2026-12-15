@@ -71,3 +71,44 @@ export function capFor(v: RungLike | null | undefined): { width: number; height:
   if (!v?.height) return null;
   return { width: v.width ?? Math.round((v.height * 16) / 9), height: v.height };
 }
+
+/**
+ * What the viewer chose, independent of any one source's ladder.
+ *
+ * `label` is the intent ('720p'); `src`/`v` only point at the row that offered
+ * it. Ladders are rebuilt by every gather and every source has its own order,
+ * so matching on indices alone could silently select — or report — a different
+ * height. The index is kept for the menu's selected row, never as the identity.
+ */
+export interface QualitySelection {
+  src: number;
+  v: number;
+  label: string;
+}
+
+/** A player that can accept an ABR resolution ceiling (`expo-video` 58+). */
+export interface CeilingHost {
+  maxResolution: { width: number; height: number } | null;
+}
+
+/**
+ * Write the ceiling defensively.
+ *
+ * `maxResolution` is a native property: calling its setter after the player
+ * was released throws, and this screen writes it from effects, selection
+ * handlers and cleanup-adjacent paths. One guarded writer makes every one of
+ * those non-fatal, and reports whether the write landed so callers do not
+ * claim success they did not get.
+ */
+export function applyCeiling(
+  host: CeilingHost | null | undefined,
+  cap: { width: number; height: number } | null
+): boolean {
+  if (!host) return false;
+  try {
+    host.maxResolution = cap;
+    return true;
+  } catch {
+    return false;
+  }
+}

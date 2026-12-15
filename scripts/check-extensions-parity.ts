@@ -5,6 +5,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
 import { manifestToExtensionSafe } from '../lib/extensions/loader/engine';
+import { runSteps } from '../lib/extensions/loader/steps';
 
 const extDir = join(process.cwd(), 'extensions');
 const index = JSON.parse(readFileSync(join(extDir, 'index.json'), 'utf8'));
@@ -41,7 +42,7 @@ const subStreamRules: Array<[string, boolean]> = [
   ['filmu mints every decoded sub stream', /st\.streams\.forEach/.test(filmuSrc)],
   ['...never just the first one again', !/\.streams\[0\]/.test(filmuSrc)],
   ['...labels a row by its server', /serverLabel\(serverId\)/.test(filmuSrc)],
-  ['...drops dub audio from the sub matrix', /\/dub\/i\.test\(serverId\)/.test(filmuSrc)],
+  ['...drops dub audio from the sub matrix', /if \(\/dub\/i\.test\(serverId\)\) return;/.test(filmuSrc)],
   ['...and a refresh re-mints its OWN row', /s\.quality === qualityLabel/.test(filmuSrc)],
 ];
 for (const [name, pass] of subStreamRules) {
@@ -49,6 +50,67 @@ for (const [name, pass] of subStreamRules) {
   if (!pass) fail++;
 }
 
-console.log(`\n${ok} converted, ${fail} failed`);
-if (fail) process.exit(1);
-console.log('parity: structural OK');
+// --- gotaku: sub tracks only (no dub rows) --------------------------------
+const gotakuSrc = readFileSync(join(process.cwd(), 'lib/extensions/gotaku/index.ts'), 'utf8');
+const gotakuRules: Array<[string, boolean]> = [
+  [
+    'gotaku exposes soft/hard sub tracks only',
+    /soft_sub/.test(gotakuSrc) && /hard_sub/.test(gotakuSrc) && !/type:\s*'dub'/.test(gotakuSrc),
+  ],
+];
+for (const [name, pass] of gotakuRules) {
+  console.log(`  ${pass ? 'ok  ' : 'FAIL'}  ${name}`);
+  if (!pass) fail++;
+}
+
+/**
+ * A STEP THAT EXTRACTS NOTHING MUST FAIL (15 Dec).
+ *
+ * The report: Spare Me, Great Lord! S3 ep 13 — HiAnime listed only 12
+ * episodes, its `data-number="13"` row was absent, `{epid}` became empty and
+ * `episode/servers?episodeId=` still answered with SOME episode, so the player
+ * played a random episode of another anime. The chain must stop at the step
+ * that found nothing, not run the next step with a hole in its URL.
+ */
+async function stepTests(): Promise<void> {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    const body = String(url).includes('/episode/list/')
+      ? '<a data-number="12" data-id="777"></a>'
+      : '<a data-hash="x"></a>';
+    return { ok: true, status: 200, text: async () => body };
+  }) as typeof fetch;
+  const steps = [
+    {
+      url: 'https://site.test/episode/list/1',
+      regex: 'data-number="{ep}"[\\s\\S]{0,80}?data-id="(\\d+)"',
+      save: 'epid',
+    },
+    { url: 'https://site.test/episode/servers?episodeId={epid}' },
+  ];
+  let got12 = '';
+  let got13 = '';
+  try {
+    got12 = String((await runSteps(steps, { ep: 12 }, 'test')).vars.epid);
+  } catch (e) {
+    got12 = 'THREW ' + (e as Error).message;
+  }
+  try {
+    got13 = String((await runSteps(steps, { ep: 13 }, 'test')).vars.epid);
+  } catch (e) {
+    got13 = 'THREW ' + (e as Error).message;
+  }
+  globalThis.fetch = realFetch;
+  const pass12 = got12 === '777';
+  const pass13 = got13.startsWith('THREW') && got13.includes('{epid}');
+  console.log(`  ${pass12 ? 'ok  ' : 'FAIL'}  a listed episode saves its id`);
+  console.log(`  ${pass13 ? 'ok  ' : 'FAIL'}  a missing episode row fails instead of resolving with an empty id (${got13})`);
+  if (!pass12) fail++;
+  if (!pass13) fail++;
+}
+
+void stepTests().then(() => {
+  console.log(`\n${ok} converted, ${fail} failed`);
+  if (fail) process.exit(1);
+  console.log('parity: structural OK');
+});

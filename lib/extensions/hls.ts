@@ -85,10 +85,17 @@ export async function listVariants(
    * perfectly adaptive stream.
    */
   const selectable = selectableRungs(out);
+  /**
+   * A heightless rung on a SEPARATE-AUDIO master has no way to be honoured:
+   * its variant playlist is video-only, and `maxResolution` needs a height to
+   * cap on. Offering it is a dead row; the sheet's "No selectable qualities"
+   * state is the honest answer until a playable height is published.
+   */
+  const playable = separateAudio ? selectable.filter((v) => v.height != null) : selectable;
 
   // Dedupe by label, highest bandwidth wins, sort high -> low.
   const seen = new Map<string, HlsVariant>();
-  for (const v of selectable) {
+  for (const v of playable) {
     const prev = seen.get(v.label);
     if (!prev || v.bandwidth > prev.bandwidth) seen.set(v.label, v);
   }

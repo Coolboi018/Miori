@@ -53,6 +53,7 @@ import {
 } from 'expo-video';
 import { StatusBar } from 'expo-status-bar';
 import { NavigationBar } from 'expo-navigation-bar';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useSharedValue } from 'react-native-reanimated';
 import {
   BottomBar,
@@ -141,7 +142,7 @@ import { clearPosition, loadPosition, loadPositions, savePosition, markSynced } 
 import { createRegistry, resolveEpisode } from '@/lib/extensions/registry';
 import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
-import { capFor } from '@/lib/player/rung';
+import { applyCeiling, capFor, type QualitySelection } from '@/lib/player/rung';
 import type { EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
@@ -492,8 +493,11 @@ export default function LandscapePlayer() {
   const [ledgerTick, setLedgerTick] = useState(0);
   const bumpLedger = useCallback(() => setLedgerTick((n) => n + 1), []);
   const [variantsBySource, setVariantsBySource] = useState<Record<number, HlsVariant[]>>({});
-  /** `null` = Auto (the master playlist). `{src,v}` locks one variant. */
-  const [qualitySel, setQualitySel] = useState<{ src: number; v: number } | null>(null);
+  /**
+   * `null` = Auto (the master playlist). A non-null pick carries the LABEL the
+   * viewer chose; `src`/`v` only point at the menu row that offered it.
+   */
+  const [qualitySel, setQualitySel] = useState<QualitySelection | null>(null);
 
   // --- Metadata -----------------------------------------------------------
   const [title, setTitle] = useState('');
@@ -1023,7 +1027,7 @@ export default function LandscapePlayer() {
    */
   const [recovering, setRecovering] = useState(false);
   const recoverStreamRef = useRef<
-    (ahead: number | null, frozenMs: number, growing: boolean) => void
+    (ahead: number | null, frozenMs: number, growing: boolean, buffering: boolean) => void
   >(() => {});
   /**
    * WHICH load() owns the pipeline's next state writes.
@@ -1200,9 +1204,10 @@ export default function LandscapePlayer() {
   const player = useVideoPlayer(null, (p) => {
     p.timeUpdateEventInterval = 0.5;
     // The screen wake lock is NOT the player's own: it is driven by
-    // `screenAwake` further down, because a scrape has no media and this flag
-    // only exists once the player is loaded. Default off so a freshly created
-    // player never lights the screen on its own.
+    // `screenAwake` further down through `expo-keep-awake`. Left off on
+    // purpose: expo-video's flag releases itself on every play-state change
+    // (see `writeKeepAwake`) and a freshly created player must never light the
+    // screen on its own.
     p.keepScreenOnWhilePlaying = false;
     // NEVER OUTLIVE THE SCREEN. This app is a video player, not a music player:
     // the episode is expected to stop when the phone is locked, and the config
@@ -1551,7 +1556,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // `lib/player/recovery.ts`), so a locked rung is ALWAYS the viewer's own
     // choice and there is no automatic reduction left to refuse to persist.
     if (locked && locked.src === srcIndexRef.current) {
-      const label = variantsRef.current[locked.src]?.[locked.v]?.label;
+      const label = locked.label || variantsRef.current[locked.src]?.[locked.v]?.label;
       if (label && label !== qualityPrefRef.current) {
         qualityPrefRef.current = label;
         void saveQualityPref(animeId, label);
@@ -2842,13 +2847,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * clears `qualityPrefRef`. A hop can never resurrect a rung the viewer
    * rejected.
    */
-  const qualityForSource = useCallback((si: number): { src: number; v: number } | null => {
+  const qualityForSource = useCallback((si: number): QualitySelection | null => {
     const label = qualityPrefRef.current;
     if (!label) return null;
     const list = variantsRef.current[si];
     if (!list) return null;
     const v = list.findIndex((variant) => variant.label === label);
-    return v < 0 ? null : { src: si, v };
+    return v < 0 ? null : { src: si, v, label };
   }, []);
 
   /**
@@ -3138,7 +3143,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    *      server is allowed to change, at the end, when nothing else is left.
    */
   const recoverStream = useCallback(
-    (ahead: number | null, frozenMs: number, growing: boolean) => {
+    (ahead: number | null, frozenMs: number, growing: boolean, buffering: boolean) => {
       /**
        * A SWITCH IS NOT A STALL — see `failover`. This is the second half of the
        * same rule: the tick can reach here with the old item's frozen playhead
@@ -3157,7 +3162,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       const now = Date.now();
       // No ladder position, no height, no ceiling: the decision needs ONLY how
       // starved the pipeline is and whether bytes are still arriving.
-      const decision = decideRecovery(recoveryRef.current, { ahead, frozenMs, growing }, now);
+      const decision = decideRecovery(
+        recoveryRef.current,
+        { ahead, frozenMs, growing, buffering },
+        now
+      );
       recoveryRef.current = decision.state;
 
       // Where to come back to — the shared rule; see `armResume`.
@@ -3230,7 +3239,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * answer also says whether this run has anything to replace at all.
      */
     const sel = qualitySel;
-    const list = sel ? variantsBySource[sel.src] : undefined;
     /**
      * THE PICK IS A HEIGHT, NOT AN INDEX INTO ONE SOURCE'S LADDER (5 Dec).
      *
@@ -3265,19 +3273,17 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * are read-only there) — so a pick stays adaptive-below-ceiling on those
      * masters until the SDK offers one.
      */
-    const pickedLabel = sel ? (variantsBySource[sel.src]?.[sel.v]?.label ?? null) : null;
+    const pickedLabel = sel ? (sel.label || variantsBySource[sel.src]?.[sel.v]?.label || null) : null;
     const ownList = variantsBySource[srcIndex];
-    const ownAt =
-      pickedLabel && ownList
-        ? ownList.findIndex((variant) => variant.label === pickedLabel)
-        : -1;
     const picked =
-      ownAt >= 0
-        ? ownList?.[ownAt]
-        : sel && sel.src === srcIndex
-          ? list?.[sel.v]
-          : undefined;
-    const separateAudio = !!list?.length && list[0]?.separateAudio === true;
+      pickedLabel && ownList
+        ? ownList.find((variant) => variant.label === pickedLabel)
+        : undefined;
+    // The ACTIVE source's ladder decides separate audio. `sel.src` can be a
+    // stale index after a source hop or a ladder rebuild; reading it here is
+    // what loaded a video-only variant (silent picture) or capped a muxed
+    // master by mistake.
+    const separateAudio = picked?.separateAudio === true;
     /**
      * IS THIS THE ITEM ALREADY PLAYING? Same episode, same source, same reload.
      * The only run that can match is one caused by `qualitySel` or the variants
@@ -3343,13 +3349,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       const heightlessPick =
         !!picked && cap == null && committedUrlRef.current !== picked.url;
       if (!heightlessPick) {
-        try {
-          // A pick that cannot be resolved THIS commit leaves the ceiling where
-          // it is; only Auto (`sel == null`) has a definite answer to write.
-          if (picked || sel == null) player.maxResolution = cap;
-        } catch {
-          /* the native player may already be released */
-        }
+        // A pick that cannot be resolved THIS commit leaves the ceiling where
+        // it is; only Auto (`sel == null`) has a definite answer to write.
+        if (picked || sel == null) applyCeiling(player, cap);
         return;
       }
     }
@@ -3357,11 +3359,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // Nothing to open. `maxResolution` is the whole answer — the cap for a
       // rung, `null` for Auto, which is the one write that makes the item the
       // viewer is already watching stop being capped.
-      try {
-        player.maxResolution = ceilingOnly ? capFor(picked) : null;
-      } catch {
-        /* the native player may already be released */
-      }
+      applyCeiling(player, ceilingOnly ? capFor(picked) : null);
       return;
     }
     let cancelled = false;
@@ -3465,11 +3463,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the rung is applied as an ABR CEILING instead: the item stays the master,
     // the audio keeps arriving, the buffer survives, and Android re-selects its
     // own track under the cap.
-    try {
-      player.maxResolution = ceilingOnly ? capFor(picked) : null;
-    } catch {
-      /* the native player may already be released */
-    }
+    // Set BEFORE `replaceAsync`: a fresh item prepared under the cap starts on
+    // the chosen rung instead of the old item's adaptive choice carrying over.
+    applyCeiling(player, ceilingOnly ? capFor(picked) : null);
 
     // A stall inside the last two minutes means the cache's lock was, or still
     // is, held by a download that is not moving. Read here, in the effect, so it
@@ -3719,11 +3715,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     lastStallAtRef.current = 0;
     silentUrlsRef.current.clear();
     silentHopsRef.current = 0;
-    try {
-      player.maxResolution = null;
-    } catch {
-      /* the native player may already be released */
-    }
+    applyCeiling(player, null);
   }, [epNum, player]);
 
   // -------------------------------------------------------------------------
@@ -4082,7 +4074,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      */
     subs.push(
       player.addListener('videoTrackChange', ({ videoTrack }) => {
-        setLiveHeight(videoTrack?.size.height ?? null);
+        try {
+          const height = videoTrack?.size?.height;
+          setLiveHeight(
+            typeof height === 'number' && Number.isFinite(height) && height > 0 ? height : null
+          );
+        } catch {
+          /* a malformed native track payload must not crash the player */
+        }
       })
     );
 
@@ -4396,13 +4395,20 @@ const applyResumePosition = useCallback((resumeAt: number) => {
        * `qualityPref` carries the label for the next open.
        */
       const sel = qualitySelRef.current;
-      const priorLabel = sel ? variantsRef.current[sel.src]?.[sel.v]?.label : undefined;
-      const nextList = sel ? by[sel.src] : undefined;
-      if (sel && priorLabel && nextList?.length) {
-        const at = nextList.findIndex((v) => v.label === priorLabel);
-        if (at >= 0 && at !== sel.v) {
-          qualitySelRef.current = { src: sel.src, v: at };
-          setQualitySel(qualitySelRef.current);
+      const priorLabel = sel ? sel.label || variantsRef.current[sel.src]?.[sel.v]?.label : undefined;
+      if (sel && priorLabel) {
+        // The ACTIVE source's new ladder owns the row index. Never move the
+        // selection to another server here — a source hop is the viewer's call;
+        // the label remains the intent and the media effect resolves it against
+        // whichever ladder is actually loaded.
+        const active = srcIndexRef.current;
+        const nextList = by[active];
+        if (nextList?.length) {
+          const at = nextList.findIndex((v) => v.label === priorLabel);
+          if (at >= 0 && (active !== sel.src || at !== sel.v || sel.label !== priorLabel)) {
+            qualitySelRef.current = { src: active, v: at, label: priorLabel };
+            setQualitySel(qualitySelRef.current);
+          }
         }
       }
       if (stillFailing) {
@@ -4516,12 +4522,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    */
   const resetAutoRecovery = useCallback(() => {
     recoveryRef.current = initialRecovery();
-    try {
-      player.maxResolution = null;
-    } catch {
-      /* the native player may already be released */
-    }
-  }, [player]);
+    // The ceiling is deliberately NOT cleared here: the media effect sets it
+    // from the current selection immediately before the next replace, so the
+    // item never plays with a stale or briefly-missing cap.
+  }, []);
 
   const onPickQuality = useCallback(
     (key: string) => {
@@ -4532,7 +4536,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         void gatherVariants(true);
         return;
       }
-      if (key === '__loading' || key === '__noq' || key === '__failed') return;
+      if (key.startsWith('__')) return;
 
       // Any manual pick — a rung OR Auto — is the viewer steering. The
       // default-quality applier stands down for the rest of this attempt.
@@ -4556,29 +4560,35 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         pendingSeek.current = at;
         setReloadNonce((n) => n + 1);
       } else {
-        const [src, v] = key.split(':').map(Number);
-        if (!Number.isFinite(src) || !Number.isFinite(v)) return;
-        qualitySelRef.current = { src, v };
-        setQualitySel({ src, v });
+        const match = /^(\d+):(\d+)$/.exec(key);
+        const src = match ? Number(match[1]) : NaN;
+        const v = match ? Number(match[2]) : NaN;
+        const picked = Number.isFinite(src) && Number.isFinite(v)
+          ? variantsRef.current[src]?.[v]
+          : undefined;
+        if (!picked) {
+          setMenu(null);
+          return;
+        }
+        const selection: QualitySelection = { src, v, label: picked.label };
+        qualitySelRef.current = selection;
+        setQualitySel(selection);
         // The viewer's pick is the intent — remember it as the rung that works
         // for this show, whether or not this attempt's source is the one that
         // ends up rendering it.
-        const pickedLabel = variantsRef.current[src]?.[v]?.label ?? null;
+        const pickedLabel = picked.label;
         qualityPrefRef.current = pickedLabel;
         if (pickedLabel) void saveQualityPref(animeId, pickedLabel);
-        if (src === srcIndexRef.current && variantsRef.current[src]?.[0]?.separateAudio === true) {
+        if (src === srcIndexRef.current && picked.separateAudio === true) {
           // 🎧 GAPLESS. The rung on this master is a ceiling, not a URL: the
           // stream is never re-opened, so nothing buffers again and the audio
           // rendition is never dropped. This is what a real player does when
           // you pick a quality — the picture simply re-seats itself.
-          try {
-            player.maxResolution = capFor(variantsRef.current[src]?.[v]);
-          } catch {
-            /* the native player may already be released */
-          }
+          applyCeiling(player, capFor(picked));
           pendingSeek.current = null;
         } else if (src !== srcIndexRef.current) {
           pendingSeek.current = at;
+          sourceChosenRef.current = true;
           setSrcIndex(src);
         } else {
           pendingSeek.current = at;
@@ -4635,7 +4645,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     for (const label of wanted) {
       const own = findLabel(srcIndexRef.current, label);
       if (own >= 0) {
-        qualitySelRef.current = { src: srcIndexRef.current, v: own };
+        qualitySelRef.current = { src: srcIndexRef.current, v: own, label };
         setQualitySel(qualitySelRef.current);
         return;
       }
@@ -4647,7 +4657,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       for (let si = 0; si < sourcesRef.current.length; si++) {
         const vi = findLabel(si, label);
         if (vi >= 0) {
-          qualitySelRef.current = { src: si, v: vi };
+          qualitySelRef.current = { src: si, v: vi, label };
           setQualitySel(qualitySelRef.current);
           // The source moves with the rung — the load effect below replaces
           // the media with the variant URL in one step, same as onPickQuality.
@@ -4913,7 +4923,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // already buffered — the one thing a starved stream cannot afford — so
         // the ladder asks for less bitrate first, then reloads in place, and
         // only then walks on. The failover budget bounds the walk.
-        recoverStreamRef.current(verdict.health.ahead, verdict.health.frozenMs, grew);
+        // `buffering` (status 'loading') is the network-wait shape: the ladder
+        // waits it out instead of re-opening the stream (15 Dec).
+        recoverStreamRef.current(
+          verdict.health.ahead,
+          verdict.health.frozenMs,
+          grew,
+          player.status === 'loading'
+        );
       }
     };
 
@@ -6283,6 +6300,40 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     if (at > 0) pendingSeek.current = at;
 
     if (hadError) {
+      /**
+       * A HICCUP SHORT ENOUGH THAT THE STREAM SURVIVED IT MUST NOT RELOAD
+       * (15 Dec). The offline card paused the player but left the prepared item
+       * attached. When the connection is back and the pipeline never went to
+       * `error` (still `readyToPlay`, or `loading` and retrying), clearing the
+       * card and calling `play()` continues from the same position — no
+       * replace, no black frame, no second loading stage. Only a pipeline that
+       * actually errored (or has no item) needs the reload below.
+       */
+      const offlineCard = errorRef.current === OFFLINE_MESSAGE;
+      const pipelineAlive =
+        offlineCard &&
+        sourcesRef.current.length > 0 &&
+        (player.status === 'readyToPlay' || player.status === 'loading');
+      if (pipelineAlive) {
+        setFailure(null);
+        setError(null);
+        errorRef.current = null;
+        pendingSeek.current = null;
+        try {
+          if (at > 0 && Math.abs(player.currentTime - at) > 1.5) player.currentTime = at;
+          positionRef.current = at;
+        } catch {
+          /* a released player falls through to the reload below on the next error */
+        }
+        if (desiredPlayingRef.current) {
+          try {
+            player.play();
+          } catch {
+            /* the card stays cleared; the viewer can still press play */
+          }
+        }
+        return;
+      }
       if (sourcesRef.current.length > 0) {
         setFailure(null);
         setError(null);
@@ -6399,65 +6450,51 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    *
    * A PAUSED ITEM IS DELIBERATELY NOT AWAKE. Pausing is the viewer's decision,
    * so the system's inactivity timeout applies again (the old rule, kept).
-   * The `health` terms cannot outlive a pause: the tick reports `inactive`
-   * once the intent is false, which resets the state to `unknown` within a
-   * second.
+   * The `health` terms are gated on `desiredPlayingRef` (the viewer's intent)
+   * for that reason: after a pause the last verdict can still say
+   * `rebuffering`/`stalled` for up to one tick, and that second must not hold
+   * the display on. The tick reports `inactive` once the intent is false, which
+   * resets the state to `unknown`.
    */
   const screenAwake =
     playing ||
     stageUp ||
-    health.kind === 'rebuffering' ||
-    health.kind === 'stalled';
+    (desiredPlayingRef.current &&
+      (health.kind === 'rebuffering' || health.kind === 'stalled'));
 
   /**
    * Keep-awake is driven HERE, by the state above — not by `playing` alone.
    *
-   * `player.keepScreenOnWhilePlaying` is the mechanism (the VideoView's
-   * `keepScreenOn`), because the player is what is on screen. Its native side
-   * RELEASES the lock on every `onIsPlayingChanged(false)` — including the
-   * pause an episode switch performs while the next item is still scraping —
-   * so `playing` stays in the effect's dependencies: when that release
-   * happens, the effect re-runs and asks again. That is exactly the scrape
-   * window this exists for.
+   * THE MECHANISM IS `expo-keep-awake`, NOT `player.keepScreenOnWhilePlaying`.
+   * expo-video's Android side (`VideoPlayerKeepAwake`) releases its lock on
+   * every `onIsPlayingChanged(false)` — the pause an episode switch performs
+   * while the next item is still scraping, and an underrun during a rebuffer.
+   * The JS side cannot see that release, so after one the scrape stage sat
+   * with no lock and the display could sleep while "Finding a source…" was
+   * on screen. Re-writing the property to re-assert it is worse: every write
+   * of `true` adds a new ExoPlayer listener and can only ever remove the
+   * newest (a leak on the exact switch path this exists for). `expo-keep-awake`
+   * is our own tagged lock, independent of the player's play-state, and it is
+   * a push/restore (set/clear the flag) rather than a listener.
    *
    * Only while THIS screen is focused: it can stay mounted in the navigation
    * stack, and a player left behind must not light the display on
    * home/details. PiP keeps the screen on through the OS media session.
+   *
+   * ONE NATIVE WRITE PER CHANGE: `awakeWrittenRef` remembers what was asked so
+   * the two effects (the focus one and the `screenAwake` one) never repeat the
+   * same native call. The promise is swallowed because a failed lock must
+   * never turn into an unhandled rejection from a focus cleanup.
    */
-  /**
-   * ═══ ONE NATIVE WRITE PER CHANGE (25 Nov) ═══
-   *
-   * `keepScreenOnWhilePlaying = true` is NOT idempotent in expo-video's Android
-   * implementation (verified in the shipped source, not assumed): every write
-   * of `true` runs `VideoPlayerKeepAwake.enable()`, which builds a NEW
-   * ExoPlayer `Player.Listener` and adds it, then overwrites its single
-   * `playerListener` field. The previous listener can therefore never be
-   * removed — `disable()` only removes the newest one. It is a listener leak,
-   * and every leaked listener calls `VideoManager.requestKeepAwake` /
-   * `releaseKeepAwake` on each play-state change.
-   *
-   * This screen writes the flag from two effects, and `screenAwake` flips
-   * several times across a switch (the pause `goToEpisode` performs, the stage
-   * rising, the first frame landing). A binge therefore accumulated a listener
-   * per flip on the exact path that is already fragile. Comparing first means
-   * the native player is touched only when the answer really changes.
-   *
-   * The try/catch is the release guard: this runs from a focus cleanup too, and
-   * a released player must never turn "leaving the screen" into a throw.
-   */
+  const AWAKE_TAG = 'miori-player';
   const awakeWrittenRef = useRef<boolean | null>(null);
-  const writeKeepAwake = useCallback(
-    (on: boolean) => {
-      if (awakeWrittenRef.current === on) return;
-      awakeWrittenRef.current = on;
-      try {
-        player.keepScreenOnWhilePlaying = on;
-      } catch {
-        /* the native player may already be released */
-      }
-    },
-    [player]
-  );
+  const writeKeepAwake = useCallback((on: boolean) => {
+    if (awakeWrittenRef.current === on) return;
+    awakeWrittenRef.current = on;
+    void (on ? activateKeepAwakeAsync(AWAKE_TAG) : deactivateKeepAwake(AWAKE_TAG)).catch(() => {
+      /* the lock is best effort; losing it must never crash the player */
+    });
+  }, []);
   const screenAwakeRef = useRef(screenAwake);
   screenAwakeRef.current = screenAwake;
   useFocusEffect(

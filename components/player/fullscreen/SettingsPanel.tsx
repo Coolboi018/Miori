@@ -99,6 +99,7 @@ export type PanelView =
   | 'quality'
   | 'source'
   | 'subs'
+  | 'audio'
   | 'subsSettings'
   | 'playback';
 
@@ -131,11 +132,15 @@ const CHECK_SPRING = { damping: 16, stiffness: 320, mass: 0.6 };
 const stagger = (index: number) => Math.min(index * 35, 245);
 
 /** Icons for the root drill-in rows, keyed by row key. */
-const ROOT_ICONS: Record<string, 'speed' | 'quality' | 'layers' | 'subtitles' | 'filters'> = {
+const ROOT_ICONS: Record<
+  string,
+  'speed' | 'quality' | 'layers' | 'subtitles' | 'filters' | 'volumeOn'
+> = {
   speed: 'speed',
   quality: 'quality',
   source: 'layers',
   subs: 'subtitles',
+  audio: 'volumeOn',
   subsSettings: 'filters',
 };
 

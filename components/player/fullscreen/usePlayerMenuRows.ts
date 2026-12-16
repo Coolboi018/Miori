@@ -13,7 +13,7 @@
 import { useMemo } from 'react';
 
 import type { HlsVariant } from '@/lib/extensions/hls';
-import type { SubtitleTrack, WatchSource } from '@/lib/extensions/types';
+import type { AudioLanguage, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { effectiveRate, formatRate, SPEED_STEPS, type SpeedState } from '@/lib/player/speed';
 import { readSourceTrip, sourceSkipHint } from '@/lib/player/sourceLedger';
 import { useSetting } from '@/lib/settings/useSetting';
@@ -40,6 +40,14 @@ export interface PlayerMenuRowsInput {
   variantsBySource: Record<number, HlsVariant[]>;
   tracks: SubtitleTrack[];
   trackIndex: number;
+  /** The language currently playing. */
+  audio: AudioLanguage;
+  /** Which language a switch is resolving, or null. */
+  audioBusy: AudioLanguage | null;
+  /** What the last dub attempt learned, for the row's hint. */
+  dubState: 'unknown' | 'checking' | 'available' | 'unavailable';
+  /** A failed switch's sentence, shown in the Audio view until the next try. */
+  audioNotice: string | null;
 }
 
 export function usePlayerMenuRows({
@@ -56,6 +64,10 @@ export function usePlayerMenuRows({
   variantsBySource,
   tracks,
   trackIndex,
+  audio,
+  audioBusy,
+  dubState,
+  audioNotice,
 }: PlayerMenuRowsInput) {
   /**
    * One entry per DISTINCT quality across every source, preferring the variant
@@ -303,6 +315,46 @@ export function usePlayerMenuRows({
     });
     return rows;
   }, [tracks, trackIndex]);
+
+  /**
+   * The Audio view.
+   *
+   * SUB is always offered: it is the language every provider ships and the one
+   * the app can always fall back to. DUB is offered too, but its hint is honest
+   * about what the last attempt learned instead of pretending it exists. The
+   * notice row is the failed attempt's own sentence, kept in the list (not a
+   * toast that vanishes) so the reason is still there when the viewer looks
+   * back at the row that refused them.
+   */
+  const audioRows: MenuRow[] = useMemo(() => {
+    const rows: MenuRow[] = [
+      {
+        key: 'sub',
+        label: 'Japanese (Sub)',
+        hint: audio === 'sub' ? 'playing' : undefined,
+        selected: audio === 'sub',
+        busy: audioBusy === 'sub',
+      },
+      {
+        key: 'dub',
+        label: 'English (Dub)',
+        hint:
+          audio === 'dub'
+            ? 'playing'
+            : audioBusy === 'dub' || dubState === 'checking'
+              ? 'Checking…'
+              : dubState === 'unavailable'
+                ? 'Not dubbed yet'
+                : undefined,
+        selected: audio === 'dub',
+        busy: audioBusy === 'dub',
+      },
+    ];
+    if (audioNotice) {
+      rows.push({ key: '__audioNotice', label: audioNotice, disabled: true });
+    }
+    return rows;
+  }, [audio, audioBusy, dubState, audioNotice]);
   /**
    * What the quality chip says.
    *
@@ -366,16 +418,30 @@ export function usePlayerMenuRows({
         to: 'playback',
         group: 'Playback',
       },
-      { key: 'subs', label: 'Subtitles', hint: subsLabel, to: 'subs', group: 'Subtitles' },
-      { key: 'subsSettings', label: 'Subtitle settings', hint: 'Size · position · style', to: 'subsSettings', group: 'Subtitles' },
+      {
+        key: 'audio',
+        label: 'Audio',
+        hint: audio === 'dub' ? 'Dub' : 'Sub',
+        to: 'audio',
+        group: 'Audio & Subtitles',
+      },
+      { key: 'subs', label: 'Subtitles', hint: subsLabel, to: 'subs', group: 'Audio & Subtitles' },
+      {
+        key: 'subsSettings',
+        label: 'Subtitle settings',
+        hint: 'Size · position · style',
+        to: 'subsSettings',
+        group: 'Audio & Subtitles',
+      },
     ],
-    [speed, qualityLabel, sources.length, srcIndex, subsLabel, skipHint]
+    [speed, qualityLabel, sources.length, srcIndex, subsLabel, skipHint, audio]
   );
 
-  return { speedRows, qualityRows, sourceRows, subRows, rootRows, qualityLabel, subsLabel };
+  return { speedRows, qualityRows, sourceRows, subRows, audioRows, rootRows, qualityLabel, subsLabel };
 }
 
-export function menuTitle(m: MenuId): string {
+export function menuTitle(m: MenuId, audio: AudioLanguage = 'sub'): string {
+  const lang = audio === 'dub' ? 'Dub' : 'Sub';
   switch (m) {
     case 'root':
       return 'Player settings';
@@ -384,7 +450,9 @@ export function menuTitle(m: MenuId): string {
     case 'quality':
       return 'Quality';
     case 'source':
-      return 'Source';
+      return `Source · ${lang}`;
+    case 'audio':
+      return 'Audio language';
     case 'subsSettings':
       return 'Subtitle settings';
     case 'playback':

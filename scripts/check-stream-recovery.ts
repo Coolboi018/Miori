@@ -633,13 +633,19 @@ section('8. separate audio + the ABR ceiling');
   const filmu = readFileSync(`${ROOT}/lib/extensions/filmu/index.ts`, 'utf8');
   verify(
     'filmu still offers the dub rows (a sub-only matrix collapsed to one row)',
-    /dub: \/dub\/i\.test\(serverId\)/.test(filmu) && !/if \(\/dub\/i\.test\(serverId\)\) return;/.test(filmu),
+    /const dub = audio === 'dub' \|\| \/dub\/i\.test\(serverId\)/.test(filmu) &&
+      !/if \(\/dub\/i\.test\(serverId\)\) return;/.test(filmu),
     'dropping them threw away audio-bearing rows before the probe ran'
   );
   verify(
-    'sub rows come before dub rows',
-    /candidates\.sort\(\(a, b\) => Number\(a\.dub\) - Number\(b\.dub\)\)/.test(filmu),
-    'the subbed copy is the one a subtitle viewer wants first'
+    'each language list is pure (a dub row never rides the sub tab)',
+    /\(dub \? 'dub' : 'sub'\) !== audio\) return;/.test(filmu),
+    'the 23 Nov rule sorted dubs last in the sub list; with an explicit DUB tab they belong there, and a sub tab must never play English audio under Japanese lines'
+  );
+  verify(
+    'the sources endpoint is asked for the language the viewer chose',
+    /apiSources\(anilistId, ep, page\.session, audio\)/.test(filmu),
+    'hardcoding audio=sub makes the dub tab a sub tab with a different label'
   );
 }
 

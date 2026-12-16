@@ -138,11 +138,11 @@ import { cueLookupTime } from '@/lib/subtitles/clock';
 import { resolveSubtitleStyle } from '@/lib/subtitles/style';
 import { NO_TRACK, SUBTITLE_OFF, pickTrack, preferenceFor } from '@/lib/subtitles/select';
 import { clearPosition, loadPosition, loadPositions, savePosition, markSynced } from '@/lib/progress';
-import { createRegistry, resolveEpisode } from '@/lib/extensions/registry';
+import { createRegistry, NoSourcesError, resolveEpisode } from '@/lib/extensions/registry';
 import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
 import { capFor } from '@/lib/player/rung';
-import type { EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
+import type { AudioLanguage, EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
 import { episodesToShow, isPlaceholderEpisodeTitle, nextPlayableEpisode } from '@/lib/anilist/episodes';
@@ -397,6 +397,9 @@ export default function LandscapePlayer() {
   const params = useLocalSearchParams<{ id: string | string[]; ep: string | string[] }>();
   const animeId = paramNumber(params?.id);
   const epNum = paramNumber(params?.ep);
+  /** The async world's copy of the route episode (switchAudio runs after awaits). */
+  const epNumRef = useRef(epNum);
+  epNumRef.current = epNum;
 
   /**
    * Whether this route names an episode at all.
@@ -495,6 +498,47 @@ export default function LandscapePlayer() {
   /** `null` = Auto (the master playlist). `{src,v}` locks one variant. */
   const [qualitySel, setQualitySel] = useState<{ src: number; v: number } | null>(null);
 
+  // --- Audio language -----------------------------------------------------
+  /**
+   * SUB or DUB. Read once from the preference; the Audio menu is the only
+   * writer, and it writes only after a switch actually landed (a failed attempt
+   * must not become tomorrow's default).
+   *
+   * `audioRef` is the async world's copy: `load()`, `failover` and the prefetch
+   * all run in closures that outlive the render that started them, and the
+   * language a resolve was started for must never be re-read from a newer
+   * render half-way through.
+   */
+  const [audio, setAudio] = useState<AudioLanguage>(() => {
+    try {
+      return readSetting('player.audio') === 'dub' ? 'dub' : 'sub';
+    } catch {
+      return 'sub';
+    }
+  });
+  const audioRef = useRef<AudioLanguage>(audio);
+  audioRef.current = audio;
+  /** Which language a switch is resolving, or null. Drives the row's spinner. */
+  const [audioBusy, setAudioBusy] = useState<AudioLanguage | null>(null);
+  const audioBusyRef = useRef<AudioLanguage | null>(null);
+  /** What the last dub attempt learned, so the row can stop promising it. */
+  const [dubState, setDubState] = useState<'unknown' | 'checking' | 'available' | 'unavailable'>(
+    'unknown'
+  );
+  /** A failed switch's sentence, kept in the Audio view until the next try. */
+  const [audioNotice, setAudioNotice] = useState<string | null>(null);
+  /**
+   * A ticket per switch attempt. A slow dub resolve that lands after the
+   * viewer has already gone back to sub must not replace the sub stream.
+   */
+  const audioTicketRef = useRef(0);
+  /**
+   * Set when the preference was dub but this episode has none: the load falls
+   * back to sub, says so, and this makes the effect run the sub load once more.
+   * The PREFERENCE is deliberately left alone — the next episode may be dubbed.
+   */
+  const [audioFallback, setAudioFallback] = useState(0);
+
   // --- Metadata -----------------------------------------------------------
   const [title, setTitle] = useState('');
   // Episodes for the side panel. The SOURCE list (what actually exists and is
@@ -514,6 +558,9 @@ export default function LandscapePlayer() {
    * cache seed. Both must see the SAME payload the sync and the panel see.
    */
   const [mediaDetail, setMediaDetail] = useState<MediaDetail | null>(null);
+  /** The async world's copy of mediaDetail (switchAudio runs after awaits). */
+  const mediaDetailRef = useRef<MediaDetail | null>(null);
+  mediaDetailRef.current = mediaDetail;
   const [error, setError] = useState<string | null>(null);
 
   /**
@@ -2315,6 +2362,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // resolve) cannot write state that belongs to a dead attempt.
     const gen = ++loadGenRef.current;
     loadBusyRef.current = true;
+    // Read so the dep is real: a dub→sub fallback bumps this to run the load
+    // again, and the value itself means nothing to the body.
+    void audioFallback;
+    // THE LANGUAGE THIS ATTEMPT IS FOR, read once. Sub is the default; a dub
+    // preference is honoured but never assumed to exist.
+    const wantAudio = audioRef.current;
     setError(null);
     errorRef.current = null;
     // The previous attempt's engine message must not survive into the next one,
@@ -2373,7 +2426,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * source's own `refresh()` re-mints a dead token, and a walk that runs out
      * of sources calls `load({ fresh: true })` and drops this entry.
      */
-    const cached = fresh ? null : readResolveCache(animeId, epNum);
+    const cached = fresh ? null : readResolveCache(animeId, epNum, wantAudio);
     if (cached) {
       // A FRESH ARRAY, not the cache's own. This screen now survives an episode
       // switch (`goToEpisode`), so the array in state can already BE this
@@ -2457,6 +2510,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // block's binding.
       const applyResolve = (r: Awaited<ReturnType<typeof resolveEpisode>>) => {
         if (gen !== loadGenRef.current) return;
+        // A language switch landed while this resolve was in flight. Its rows
+        // belong to the language the viewer LEFT; applying them would replace a
+        // dub stream with sub audio (or the reverse) under the new tab.
+        if (r.audio !== audioRef.current) return;
+        if (r.audio === 'dub') setDubState('available');
         /**
          * A REFRESH ADOPTS A LIST — IT DOES NOT RESTART THE EPISODE (5 Dec).
          *
@@ -2492,7 +2550,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
             setSrcIndex(at);
             setFailedSources(r.failed ?? []);
             // The fresh list IS the list a return trip should find.
-            writeResolveCache(animeId, epNum, next, r.failed ?? []);
+            writeResolveCache(animeId, epNum, next, r.failed ?? [], wantAudio);
             refreshedRef.current = new Set();
             return;
           }
@@ -2546,7 +2604,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // THE LIST THAT IS ABOUT TO LOAD IS THE RETURN TRIP'S CACHE. One write
         // site — the same one every fresh resolve flows through — so the cache
         // can never describe a list the player is not actually on.
-        writeResolveCache(animeId, epNum, r.sources, r.failed ?? []);
+        writeResolveCache(animeId, epNum, r.sources, r.failed ?? [], wantAudio);
       };
       setTotalEps(m.episodes ?? 0);
       const t = mediaTitle(m.title);
@@ -2670,6 +2728,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
             titles: [m.title?.romaji, m.title?.english].filter(
               (t): t is string => !!t && t.length >= 3
             ),
+            // ONE LANGUAGE PER RESOLVE. The registry partitions rows; this is
+            // what makes it ask providers for the right one in the first place.
+            audio: wantAudio,
           })
         );
         // Held whether it resolves or rejects: a rejection is an answer, and it
@@ -2715,6 +2776,34 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         return;
       }
       if (cached) return;
+      /**
+       * A DUB PREFERENCE IS NOT A DUB GUARANTEE.
+       *
+       * `player.audio` says what to try first, not what every episode has. When
+       * the requested dub simply does not exist, the honest move is to play sub
+       * and SAY SO (the Audio view keeps the sentence) rather than raise an
+       * error card over an episode that is perfectly watchable. The preference
+       * is deliberately left as dub: the next episode may be dubbed.
+       *
+       * Only the "nothing dubbed here" error takes this path. A blocked network
+       * or an expired link is a real failure and keeps the normal card.
+       */
+      if (
+        e instanceof NoSourcesError &&
+        e.audio === 'dub' &&
+        e.absent &&
+        wantAudio === 'dub' &&
+        audioRef.current === 'dub'
+      ) {
+        audioRef.current = 'sub';
+        setAudio('sub');
+        setDubState('unavailable');
+        setAudioNotice(e.message);
+        // Re-run the load in sub. The nonce is the dependency that makes the
+        // effect fire without pretending the route changed.
+        setAudioFallback((n) => n + 1);
+        return;
+      }
       const wentOffline = isOffline() || isOfflineError(e);
       if (wentOffline) offlineBlockedRef.current = true;
       setError(wentOffline ? OFFLINE_MESSAGE : String(e?.message ?? e));
@@ -2725,7 +2814,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         loadBusyRef.current = false;
       }
     }
-  }, [animeId, epNum, linkOk, queryClient, bumpLedger]);
+  }, [animeId, epNum, linkOk, queryClient, bumpLedger, audioFallback]);
 
   useEffect(() => {
     // `linkOk` rather than an isFinite check. `Number.isFinite(NaN)` is false so
@@ -2736,6 +2825,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     if (!linkOk) return;
     void load();
   }, [linkOk, load]);
+
+  // A new episode is a new set of providers: what the last one knew about its
+  // dub must not leak into the badge or the Audio view of this one.
+  useEffect(() => {
+    setDubState('unknown');
+    setAudioNotice(null);
+  }, [epNum]);
 
   /**
    * WARM THE NEXT EPISODE WHILE THE CARD COUNTS DOWN.
@@ -2752,7 +2848,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   const prefetchNextEpisode = useCallback(
     async (next: number) => {
       if (isOffline()) return;
-      if (readResolveCache(animeId, next)) return;
+      // Warm the language the viewer is watching, not always sub: a dub viewer
+      // would otherwise get a cache entry the switch never reads.
+      const wantAudio = audioRef.current;
+      if (readResolveCache(animeId, next, wantAudio)) return;
       const m = mediaDetail ?? queryClient.getQueryData<MediaDetail>(qk.media(animeId));
       if (!m) return;
       try {
@@ -2764,8 +2863,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           titles: [m.title?.romaji, m.title?.english].filter(
             (t): t is string => !!t && t.length >= 3
           ),
+          audio: wantAudio,
         });
-        writeResolveCache(animeId, next, r.sources, r.failed ?? []);
+        writeResolveCache(animeId, next, r.sources, r.failed ?? [], wantAudio);
       } catch {
         /* the card's countdown is not the place to report a failed prefetch */
       }
@@ -4725,6 +4825,122 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     [animeId, load, qualityForSource, bumpLedger, resetAutoRecovery, armResume]
   );
 
+  /**
+   * THE AUDIO SWITCH.
+   *
+   * Deliberately NOT a second media pipeline: it resolves (or reads) the list
+   * for the wanted language and then does exactly what picking a source does —
+   * a new `sources` array plus a `srcIndex`, with `armResume()` carrying the
+   * playhead across the replace. The source effect owns the player from there,
+   * so every safeguard it already has (first-frame watchdog, failover, quality
+   * ladder) applies to the new stream unchanged.
+   *
+   * The current stream is never torn down before the new one is known to
+   * exist. A failed dub attempt changes NOTHING about what is playing: the
+   * language state stays where it was, and the reason lands in the Audio view
+   * (`audioNotice`) instead of an error card over a working episode.
+   *
+   * A preference is persisted only when a switch LANDS. Writing it up front
+   * would turn one unavailable dub into tomorrow's broken default.
+   */
+  const onPickAudio = useCallback(
+    (key: string) => {
+      const next: AudioLanguage = key === 'dub' ? 'dub' : 'sub';
+      if (next === audioRef.current) {
+        setMenu(null);
+        return;
+      }
+      // One switch at a time, and never while a resolve owns the player: the
+      // load generation would not know about this attempt, and two writers on
+      // `sources` is the race this whole design avoids.
+      if (audioBusyRef.current || loadBusyRef.current) return;
+      const ticket = ++audioTicketRef.current;
+      const targetEp = epNumRef.current;
+      audioBusyRef.current = next;
+      setAudioBusy(next);
+      setAudioNotice(null);
+      if (next === 'dub') setDubState('checking');
+      void (async () => {
+        try {
+          let cached = readResolveCache(animeId, targetEp, next);
+          if (!cached) {
+            const m =
+              mediaDetailRef.current ??
+              queryClient.getQueryData<MediaDetail>(qk.media(animeId));
+            if (!m) throw new Error('Could not switch audio.');
+            const reg = createRegistry();
+            if (!reg.length) throw new Error('No sources available.');
+            // Same ordering opinion as a normal load: a host this session has
+            // written off is not asked again unless it is all there is.
+            const liveReg = reg.filter((e) => !isSourceSkipped(e.id));
+            const probeReg = liveReg.length ? liveReg : reg;
+            const r = await resolveEpisode(probeReg, animeId, targetEp, m.idMal ?? null, {
+              titles: [m.title?.romaji, m.title?.english].filter(
+                (t): t is string => !!t && t.length >= 3
+              ),
+              audio: next,
+            });
+            writeResolveCache(animeId, targetEp, r.sources, r.failed ?? [], next);
+            cached = { sources: r.sources, failed: r.failed ?? [], at: Date.now() };
+          }
+          // A switch the viewer has already left (another pick, another
+          // episode) must not replace what they are watching now.
+          if (
+            !mountedRef.current ||
+            ticket !== audioTicketRef.current ||
+            epNumRef.current !== targetEp
+          ) {
+            return;
+          }
+          setSetting('player.audio', next);
+          audioRef.current = next;
+          setAudio(next);
+          if (next === 'dub') setDubState('available');
+          // The new stream is a new attempt: the old attempt's error card and
+          // walk budget must not follow it.
+          setError(null);
+          errorRef.current = null;
+          setFailure(null);
+          budgetRef.current = freshBudget();
+          walkFailuresRef.current = emptyWalkTally();
+          armResume();
+          setSources(cached.sources.slice());
+          // The ladders belong to the list being replaced — same rule as the
+          // cached open path.
+          setVariantsBySource({});
+          setFailedSources(cached.failed);
+          const defSource = readSetting('player.defaultSource');
+          setSrcIndex(
+            pickStartIndex(
+              cached.sources,
+              null,
+              defSource && defSource !== 'auto' ? defSource : null,
+              { proven: sessionProvenSource(), skipped: isSourceSkipped }
+            )
+          );
+          setQualitySel(null);
+          qualityChosenRef.current = false;
+          sourceChosenRef.current = false;
+          refreshedRef.current = new Set();
+          setMenu(null);
+        } catch (e) {
+          if (!mountedRef.current || ticket !== audioTicketRef.current) return;
+          if (next === 'dub') setDubState('unavailable');
+          setAudioNotice(
+            e instanceof Error && e.message ? e.message : 'Could not switch audio.'
+          );
+          // Nothing changed: the language and the stream stay as they were.
+        } finally {
+          if (ticket === audioTicketRef.current) {
+            audioBusyRef.current = null;
+            setAudioBusy(null);
+          }
+        }
+      })();
+    },
+    [animeId, queryClient, armResume]
+  );
+
   // -------------------------------------------------------------------------
   // The buffer monitor
   //
@@ -5863,7 +6079,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // -------------------------------------------------------------------------
   // The sheet's rows are built in `usePlayerMenuRows` — see that module for the
   // rules each one encodes (faded sources, the never-blank quality sheet).
-  const { speedRows, qualityRows, sourceRows, subRows, rootRows, qualityLabel, subsLabel } =
+  const { speedRows, qualityRows, sourceRows, subRows, audioRows, rootRows, qualityLabel, subsLabel } =
     usePlayerMenuRows({
       speed,
       sources,
@@ -5878,6 +6094,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       variantsBySource,
       tracks,
       trackIndex,
+      audio,
+      audioBusy,
+      dubState,
+      audioNotice,
     });
   const onPickSubs = useCallback((key: string) => {
     if (key === 'off') {
@@ -6733,7 +6953,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           section the trigger names; the settings chip opens at the root. */}
       <SettingsPanel
         visible={menu}
-        title={menuTitle(menu)}
+        title={menuTitle(menu, audio)}
         rows={
           menu === 'root'
             ? rootRows
@@ -6745,7 +6965,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
                   ? sourceRows
                   : menu === 'subs'
                     ? subRows
-                    : []
+                    : menu === 'audio'
+                      ? audioRows
+                      : []
         }
         onPick={
           menu === 'speed'
@@ -6754,7 +6976,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
               ? onPickQuality
               : menu === 'source'
                 ? onPickSource
-                : onPickSubs
+                : menu === 'audio'
+                  ? onPickAudio
+                  : onPickSubs
         }
         onNavigate={onNavigateMenu}
         onClose={onCloseMenu}
@@ -6807,6 +7031,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         onClose={onClosePanel}
         insets={insets}
         onVisibleNumbers={handleVisibleNumbers}
+        audio={audio}
+        dubState={dubState}
       />
 
       {error ? (

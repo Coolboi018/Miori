@@ -544,6 +544,7 @@ export type MenuId =
   | 'quality'
   | 'source'
   | 'subs'
+  | 'audio'
   | 'root'
   | 'subsSettings'
   | 'playback'

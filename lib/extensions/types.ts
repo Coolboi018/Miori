@@ -8,6 +8,19 @@
 
 export type Container = 'hls' | 'mp4';
 
+/**
+ * The language track an episode is watched in.
+ *
+ *   'sub' — original audio with subtitles (the DEFAULT everywhere),
+ *   'dub' — a localized audio track.
+ *
+ * This is a SOURCE-level fact, not a player-level one: a provider either has a
+ * dubbed stream for an episode or it does not, and the two are usually
+ * different URLs with different headers. Rows therefore carry the language they
+ * were minted for, and a resolve asks for one language at a time.
+ */
+export type AudioLanguage = 'sub' | 'dub';
+
 export interface SubtitleTrack {
   label: string;
   lang?: string;
@@ -29,6 +42,12 @@ export interface WatchSource {
    * Optional because the contract is additive and extensions never set it.
    */
   extId?: string;
+  /**
+   * Which audio language this row plays. ABSENT means 'sub' (the default), so
+   * every extension written before dubs existed keeps its meaning. The registry
+   * normalizes the field on the way out, so the player can always trust it.
+   */
+  audio?: AudioLanguage;
   /** Headers the player must send (Referer / Origin / UA). */
   headers?: Record<string, string>;
   /**
@@ -74,6 +93,13 @@ export interface ExtensionMatch {
 export interface ResolveHint {
   /** Title candidates for keyword mapping, best first (romaji, english…). */
   titles?: string[];
+  /**
+   * The audio language wanted. ABSENT means 'sub', so old callers and old
+   * extensions behave exactly as before. An extension that cannot serve the
+   * requested language should return no rows rather than sub rows — the
+   * registry filters anyway, but silence is the honest answer.
+   */
+  audio?: AudioLanguage;
 }
 
 /** What a source can do. Optional and additive — old manifests/old extensions

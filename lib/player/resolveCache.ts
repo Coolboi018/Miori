@@ -33,7 +33,7 @@
  * history.
  */
 
-import type { WatchSource } from '@/lib/extensions/types';
+import type { AudioLanguage, WatchSource } from '@/lib/extensions/types';
 import type { FailedSource } from '@/lib/extensions/registry';
 
 export interface CachedResolve {
@@ -51,23 +51,29 @@ export const CACHE_MAX_ENTRIES = 8;
 
 const entries = new Map<string, CachedResolve>();
 
-const keyOf = (animeId: number, ep: number) => `${animeId}:${ep}`;
+const keyOf = (animeId: number, ep: number, audio: AudioLanguage) =>
+  `${animeId}:${ep}:${audio}`;
 
 /**
- * The cached list for this episode, or null.
+ * The cached list for this episode in this language, or null.
  *
  * `now` is injected so the check script can age an entry without waiting; the
  * player never passes it. A hit is re-inserted to the newest end of the Map so
  * the eviction order really is least-recently-USED rather than
  * least-recently-written.
+ *
+ * THE LANGUAGE IS PART OF THE KEY. Sub and dub are different resolves with
+ * different URLs; sharing a row would hand the player the wrong audio after a
+ * switch, which is the one bug this feature must never have.
  */
 export function readResolveCache(
   animeId: number,
   ep: number,
+  audio: AudioLanguage = 'sub',
   now: number = Date.now()
 ): CachedResolve | null {
   if (!Number.isFinite(animeId) || !Number.isFinite(ep)) return null;
-  const key = keyOf(animeId, ep);
+  const key = keyOf(animeId, ep, audio);
   const hit = entries.get(key);
   if (!hit) return null;
   if (now - hit.at > CACHE_TTL_MS) {
@@ -80,7 +86,7 @@ export function readResolveCache(
 }
 
 /**
- * Remember a resolve, replacing whatever this episode had.
+ * Remember a resolve, replacing whatever this episode/language had.
  *
  * Called from the ONE place every fresh resolve flows through
  * (`applyResolve`), so the cache can never describe a list the player is not
@@ -91,11 +97,12 @@ export function writeResolveCache(
   ep: number,
   sources: WatchSource[],
   failed: FailedSource[] = [],
+  audio: AudioLanguage = 'sub',
   now: number = Date.now()
 ): void {
   if (!Number.isFinite(animeId) || !Number.isFinite(ep)) return;
   if (!sources.length) return;
-  const key = keyOf(animeId, ep);
+  const key = keyOf(animeId, ep, audio);
   entries.delete(key);
   entries.set(key, { sources, failed, at: now });
   while (entries.size > CACHE_MAX_ENTRIES) {
@@ -105,9 +112,19 @@ export function writeResolveCache(
   }
 }
 
-/** Forget one episode — the list it held is known bad. */
+/**
+ * Forget one episode in EVERY language.
+ *
+ * Called when the list is known bad (failover ran out, a refresh failed), and
+ * that verdict is about the episode, not about the tab the viewer happened to
+ * be on: keeping the dub row alive after the sub walk died would just make the
+ * next language switch pay for the same dead URLs again.
+ */
 export function dropResolveCache(animeId: number, ep: number): void {
-  entries.delete(keyOf(animeId, ep));
+  const prefix = `${animeId}:${ep}:`;
+  for (const key of [...entries.keys()]) {
+    if (key.startsWith(prefix)) entries.delete(key);
+  }
 }
 
 /** Forget everything. Exposed for sign-out and for the check script. */

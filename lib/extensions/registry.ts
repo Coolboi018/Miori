@@ -22,13 +22,19 @@
 // Nothing here talks to a source directly: the player asks the registry, and the
 // registry keeps the `extId` tag `resolveEpisode` has always stamped.
 
-import type { Extension, ExtensionCapabilities, ResolveHint, WatchSource } from './types';
+import type {
+  AudioLanguage,
+  Extension,
+  ExtensionCapabilities,
+  ResolveHint,
+  WatchSource,
+} from './types';
 import { fetchRepo, normalizeRepoUrl, type RepoBundle } from './loader';
 import { manifestToExtensionSafe } from './loader/engine';
 import { missingTools } from './loader/tools';
 import { BUILTIN_MANIFESTS } from './builtin';
 import { readRepos, writeRepos, type StoredRepo } from './loader/repoStore';
-import { unreachableMessage } from '../player/failure';
+import { audioOf, isAbsenceReason, noSourcesMessage, partitionByAudio } from './audio';
 
 /** The one repository the app is hard-wired to. */
 export const OFFICIAL_REPO_URL = 'https://github.com/Coolboi018/Miori-Extensions';
@@ -487,7 +493,42 @@ export interface ResolvedEpisode {
   available: string[];
   /** Extensions that did NOT contribute sources, with a short reason. */
   failed: FailedSource[];
+  /** The language every row in `sources` plays. */
+  audio: AudioLanguage;
 }
+
+/**
+ * A resolve that produced nothing, carrying WHY in a form the player can act on.
+ *
+ * The plain `Error` message was enough while there was one language: any empty
+ * resolve was "try again or pick another source". A dub request is different —
+ * "this show is not dubbed yet" is a normal, permanent answer that should put
+ * the viewer back on sub politely, while a network failure should offer a
+ * retry. `audio` and `failed` let the player tell those apart without parsing
+ * prose.
+ */
+export class NoSourcesError extends Error {
+  readonly audio: AudioLanguage;
+  readonly failed: FailedSource[];
+  /**
+   * True when every failure was an ABSENCE (no dub, no mapping, no episodes) —
+   * nothing a retry could fix. The player uses this to fall back from dub to
+   * sub politely instead of raising an error card.
+   */
+  readonly absent: boolean;
+  constructor(message: string, audio: AudioLanguage, failed: FailedSource[]) {
+    super(message);
+    this.name = 'NoSourcesError';
+    this.audio = audio;
+    this.failed = failed;
+    this.absent = failed.length > 0 && failed.every((f) => isAbsenceReason(f.reason));
+  }
+}
+
+/** Normalize anything a caller or extension hands us to a known language. */
+// `audioOf` lives in ./audio so the check script can drive it without the
+// registry's React Native imports; re-exported here for existing callers.
+export { audioOf };
 
 /** Resolve one episode across every extension, best first. */
 function shortReason(err: unknown): string {
@@ -512,9 +553,12 @@ export async function resolveEpisode(
   const sources: WatchSource[] = [];
   const available: string[] = [];
   const failed: FailedSource[] = [];
+  // Sub is the default, and an old caller that never heard of audio keeps it.
+  const audio = audioOf(hint?.audio);
+  const ask: ResolveHint = { ...hint, audio };
 
   const settled = await Promise.allSettled(
-    registry.map((ext) => ext.resolve(anilistId, ep, idMal, hint))
+    registry.map((ext) => ext.resolve(anilistId, ep, idMal, ask))
   );
 
   // ONE VERDICT PER PROVIDER. A duplicated registration must never reach the
@@ -529,10 +573,16 @@ export async function resolveEpisode(
       failed.push({ id, reason: shortReason(result.reason) });
       return;
     }
-    const list = result.value;
-    if (list.length) {
+    // TAB PURITY. A provider may hand back both languages (or forget to tag
+    // rows at all); the registry is the one gate that decides what this
+    // resolve is, so a dub request can never be answered with sub audio.
+    const { rows, hadOther } = partitionByAudio(result.value, audio);
+    if (rows.length) {
       available.push(id);
-      sources.push(...list.map((s) => ({ ...s, extId: s.extId ?? id })));
+      sources.push(...rows.map((s) => ({ ...s, extId: s.extId ?? id })));
+    } else if (hadOther) {
+      // It had streams, just not in this language.
+      failed.push({ id, reason: audio === 'dub' ? 'no dub' : 'no sources' });
     } else {
       failed.push({ id, reason: 'no sources' });
     }
@@ -541,8 +591,10 @@ export async function resolveEpisode(
   if (!sources.length) {
     // Not always "no source has it". When every request was refused or never
     // landed, the network is the suspect and the viewer has one real lever —
-    // see `unreachableMessage`.
-    throw new Error(unreachableMessage(failed.map((f) => f.reason)));
+    // see `unreachableMessage`. A dub request that simply is not dubbed gets a
+    // different sentence, so the player can revert to sub instead of offering
+    // a retry that would never help.
+    throw new NoSourcesError(noSourcesMessage(audio, failed), audio, failed);
   }
-  return { sources, available, failed };
+  return { sources, available, failed, audio };
 }

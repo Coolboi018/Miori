@@ -301,7 +301,10 @@ function main() {
   );
   check(
     'and the streams path throws on empty too (the old asymmetry is still gone)',
-    /if \(!ranked\.length\) throw new Error\('Bingr: all streams dead'\)/.test(filmu)
+    // A dub that does not exist is a legitimate empty answer (the registry
+    // turns it into "No dub for this episode yet."), so only the sub path
+    // throws. Neither path caches an empty list.
+    /if \(audio === 'sub' && !ranked\.length\) throw new Error\('Bingr: all streams dead'\)/.test(filmu)
   );
 
   // --- and the screens must derive, not catch ------------------------------

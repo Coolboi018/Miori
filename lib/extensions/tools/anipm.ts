@@ -15,10 +15,15 @@ export async function anipmEpisodes(anilistId: number, idMal?: number | null): P
   return eps;
 }
 
-export async function anipmFlow(anilistId: number, ep: number, idMal?: number | null): Promise<any> {
+export async function anipmFlow(
+  anilistId: number,
+  ep: number,
+  idMal?: number | null,
+  hint?: any
+): Promise<any> {
   const ext = createAnipmExtension();
   // Skip match(): resolve() does the real work and the registry handles failures.
-  const srcs = await ext.resolve(anilistId, ep, idMal ?? null);
+  const srcs = await ext.resolve(anilistId, ep, idMal ?? null, hint);
   if (!srcs.length) throw new Error('ani.pm: no sources');
   // `refresh` is dropped and re-provided by the engine (`signed: true`), the
   // same way the zoko transform does it.
@@ -27,6 +32,7 @@ export async function anipmFlow(anilistId: number, ep: number, idMal?: number | 
     container: s.container,
     headers: s.headers,
     quality: s.quality,
+    audio: s.audio,
     subtitles: s.subtitles,
     intro: s.intro,
     outro: s.outro,

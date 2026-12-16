@@ -27,9 +27,11 @@
 // reason.
 
 import type {
+  AudioLanguage,
   EpisodeInfo,
   Extension,
   ExtensionMatch,
+  ResolveHint,
   WatchSource,
 } from '../types';
 import { fetchJson, fetchText, probeSource } from '../fetch';
@@ -231,7 +233,11 @@ function mapEpisodes(meta: AnipmMeta): EpisodeInfo[] {
   return out;
 }
 
-async function buildSource(anilistId: number, ep: number): Promise<WatchSource> {
+async function buildSource(
+  anilistId: number,
+  ep: number,
+  audio: AudioLanguage = 'sub'
+): Promise<WatchSource> {
   const e = clampEp(ep);
   return withNonce(anilistId, async (cfg) => {
     const session = await fetchJson<AnipmSession>(
@@ -240,7 +246,8 @@ async function buildSource(anilistId: number, ep: number): Promise<WatchSource> 
           ['n', cfg.nonce],
           ['id', anilistId],
           ['ep', e],
-          ['lang', 'sub'],
+          // The partner API takes the language here; sub stays the default.
+          ['lang', audio],
           ['hardsub', 0],
           ['adult', 1],
         ]),
@@ -267,6 +274,7 @@ async function buildSource(anilistId: number, ep: number): Promise<WatchSource> 
       url,
       container: 'hls',
       quality: 'ani.pm',
+      audio,
       headers: STREAM_HEADERS,
       subtitles: (stream.subtitles ?? [])
         .filter((t) => !!t?.url)
@@ -282,7 +290,7 @@ async function buildSource(anilistId: number, ep: number): Promise<WatchSource> 
       // before the player hops, matching the Katana/Zoko lesson.
       refresh: async () => {
         try {
-          return await buildSource(anilistId, e);
+          return await buildSource(anilistId, e, audio);
         } catch {
           return null;
         }
@@ -299,9 +307,9 @@ export function createAnipmExtension(): Extension {
     label: 'ani.pm',
     version: '1.0.0',
     contractVersion: 1,
-    // `dub` is catalog metadata (player-meta reports per-episode dub/sub). The
-    // resolve() contract carries no language preference, so we always ask for
-    // `lang=sub`.
+    // `dub` is catalog metadata (player-meta reports per-episode dub/sub), and
+    // the resolve contract now carries the language: the session is asked for
+    // `lang=sub` by default or `lang=dub` when the viewer chose it.
     capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
 
     async match(anilistId: number): Promise<ExtensionMatch> {
@@ -321,8 +329,13 @@ export function createAnipmExtension(): Extension {
       return list;
     },
 
-    async resolve(anilistId: number, ep: number): Promise<WatchSource[]> {
-      return [await buildSource(anilistId, ep)];
+    async resolve(
+      anilistId: number,
+      ep: number,
+      _idMal?: number | null,
+      hint?: ResolveHint
+    ): Promise<WatchSource[]> {
+      return [await buildSource(anilistId, ep, hint?.audio === 'dub' ? 'dub' : 'sub')];
     },
   };
 }

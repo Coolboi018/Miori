@@ -698,6 +698,10 @@ async function resolveSources(
   hint?: ResolveHint,
   addStream: GotakuAddStream = addGotakuStream
 ): Promise<WatchSource[]> {
+  // This backend only ships sub streams today. A dub request gets an honest
+  // empty list before any network work, instead of a walk whose rows the
+  // registry would drop anyway.
+  if (hint?.audio === 'dub') return [];
   const entry = await findTitle(anilistId, idMal, hint);
   if (!entry) throw new Error('gotaku: title not found');
   const eps = await loadEpisodes(entry);

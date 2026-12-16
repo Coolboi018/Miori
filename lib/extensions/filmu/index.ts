@@ -65,9 +65,11 @@
 // and `resolve()` re-fetches the SSR page on every cache miss, meaning a real
 // play always starts on a token at most a few minutes old.
 import type {
+  AudioLanguage,
   EpisodeInfo,
   Extension,
   ExtensionMatch,
+  ResolveHint,
   SubtitleTrack,
   WatchSource,
 } from '../types';
@@ -409,7 +411,9 @@ export function createFilmuExtension(): Extension {
     /** The watch page's parsed data — supplies the intro/ending markers. */
     skip: WatchPageData | null = null,
     /** The row's name: the bingr server this stream came from. */
-    qualityLabel = 'Katana'
+    qualityLabel = 'Katana',
+    /** Which voice track this row carries. Absent upstream means sub. */
+    audio: AudioLanguage = 'sub'
   ): WatchSource {
     return {
       url,
@@ -417,6 +421,7 @@ export function createFilmuExtension(): Extension {
       // and it is an HLS master feeding a 1080/730/480 ladder. See header.
       container: 'hls' as const,
       quality: qualityLabel,
+      audio,
       headers: { 'User-Agent': UA },
       intro: skip?.intro ?? null,
       outro: skip?.outro ?? null,
@@ -429,7 +434,7 @@ export function createFilmuExtension(): Extension {
        * the cached answer is the thing that died.
        */
       refresh: async () => {
-        const fresh = await probeRanked(anilistId, ep).catch(() => [] as WatchSource[]);
+        const fresh = await probeRanked(anilistId, ep, audio).catch(() => [] as WatchSource[]);
         // SAME ROW, not merely "a source". With several sub streams in the
         // list a blind `fresh[0]` would hand this row another server's token —
         // the player only splices a refresh whose url CHANGED, so that swap
@@ -452,13 +457,14 @@ export function createFilmuExtension(): Extension {
   async function apiSources(
     anilistId: number,
     ep: number,
-    session: string
+    session: string,
+    audio: AudioLanguage = 'sub'
   ): Promise<BingrSourcesState & { streams: BingrStream[] }> {
     const q = new URLSearchParams({
       kind: 'anime',
       anilist: String(anilistId),
       e: String(ep),
-      audio: 'sub',
+      audio,
       t: session,
     });
     const body = await fetchText(
@@ -488,13 +494,28 @@ export function createFilmuExtension(): Extension {
   }
 
   /** SSR → extract → probe → rank → enrich. The one path every caller shares. */
-  async function probeRanked(anilistId: number, ep: number): Promise<WatchSource[]> {
+  async function probeRanked(
+    anilistId: number,
+    ep: number,
+    audio: AudioLanguage = 'sub'
+  ): Promise<WatchSource[]> {
     const page = await watchPageData(anilistId, ep);
     const tokens = [...new Set(
       (page.html.match(/https:\/\/hikari\.streamrip\.fun\/p\/[A-Za-z0-9_-]+/g) ?? [])
     )];
-    if (!tokens.length) throw new Error('Bingr: no stream token on the watch page');
-    const sources = tokens.map((url) => mintSource(anilistId, ep, url, [], page));
+    /**
+     * THE SSR PAGE IS THE SUB PLAYER. Its tokens are minted for the page's own
+     * default language, so a dub request must NOT fall back to them: tagging
+     * them 'dub' would be a lie the player then plays. Dub rows come only from
+     * the dub endpoint below; no dub there is an honest empty answer.
+     */
+    if (!tokens.length && audio === 'sub') {
+      throw new Error('Bingr: no stream token on the watch page');
+    }
+    const sources =
+      audio === 'sub'
+        ? tokens.map((url) => mintSource(anilistId, ep, url, [], page, 'Katana', 'sub'))
+        : [];
 
     // Probe, as before — this proves the whole first hop before the player
     // counts on it, cheaply on a short-token 8s deadline.
@@ -506,7 +527,7 @@ export function createFilmuExtension(): Extension {
       .filter((x) => x.alive)
       .sort((a, b) => Number(b.video) - Number(a.video))
       .map((x) => x.s);
-    if (!ranked.length) throw new Error('Bingr: all streams dead');
+    if (audio === 'sub' && !ranked.length) throw new Error('Bingr: all streams dead');
 
     // Subtitles live on the /api/sources mint, not in the page or the master.
     // The decoded stream token is a FRESH mint of the same provider — probing
@@ -516,13 +537,14 @@ export function createFilmuExtension(): Extension {
     // shape, expired session, gate) leaves the SSR-page source in place.
     if (page.session) {
       try {
-        const st = await apiSources(anilistId, ep, page.session);
-        // EVERY SUB STREAM, NOT JUST THE FIRST. `?audio=sub` answers with the
-        // whole sub matrix — the servers their own player lists as Katana /
-        // Ronin / Shogun / Ninja — and `streams[0]` used to be taken while the
-        // rest were thrown away. Each stream is its own row now, carrying ITS
-        // OWN subtitles: a `/v/` track is bound to the token it arrived with,
-        // so subs cannot be borrowed across servers.
+        const st = await apiSources(anilistId, ep, page.session, audio);
+        // EVERY STREAM OF THE REQUESTED LANGUAGE, NOT JUST THE FIRST. The
+        // endpoint answers with the whole matrix for that language — the
+        // servers their own player lists as Katana / Ronin / Shogun / Ninja —
+        // and `streams[0]` used to be taken while the rest were thrown away.
+        // Each stream is its own row now, carrying ITS OWN subtitles: a `/v/`
+        // track is bound to the token it arrived with, so subs cannot be
+        // borrowed across servers.
         //
         // Labels come from the SERVER LIST when it aligns one-to-one with the
         // streams (the usual shape), otherwise from the stream's own label, and
@@ -540,27 +562,24 @@ export function createFilmuExtension(): Extension {
           if (!s?.url || !STREAM_URL.test(s.url) || seenUrl.has(s.url)) return;
           const serverId = aligned ? (st.servers?.[i]?.id ?? '') : '';
           seenUrl.add(s.url);
+          /**
+           * ONE LANGUAGE PER LIST (10 Dec, audio tabs). The 23 Nov rule kept
+           * dub rows in the sub list, last, because dropping them lost rows.
+           * The player now has an explicit DUB tab, so the same rows are still
+           * one tap away while the SUB tab can promise what it says: Japanese
+           * audio, never an English voice under Japanese subtitle lines. The
+           * dub endpoint is asked for its own matrix, and every row it answers
+           * is a dub by construction.
+           */
+          const dub = audio === 'dub' || /dub/i.test(serverId);
+          if ((dub ? 'dub' : 'sub') !== audio) return;
           candidates.push({
             url: s.url,
             subs: toSubTracks(s),
             label: serverLabel(serverId) ?? s.label ?? 'Katana',
-            /**
-             * 🔴 DUB ROWS ARE KEPT, AND LAST (23 Nov).
-             *
-             * They used to be dropped on the theory that `audio=sub` should
-             * never play a dub voice under subtitle lines. The theory cost the
-             * viewer rows: a matrix whose sub servers are all down (or whose
-             * sub streams arrive silent) collapsed to ONE row, while the dub
-             * servers — same stream, English audio — were thrown away before
-             * the probe ever ran. The row now says which voice it carries
-             * ("Katana Dub"), the sub rows still come first, and picking is the
-             * viewer's call, exactly as their own player presents it.
-             */
-            dub: /dub/i.test(serverId),
+            dub,
           });
         });
-        // Stable in modern V8: subs keep their server order, dubs follow.
-        candidates.sort((a, b) => Number(a.dub) - Number(b.dub));
         // Probe together: N servers must cost one round-trip, not N.
         const alive = await Promise.all(
           candidates.map((c) =>
@@ -571,7 +590,9 @@ export function createFilmuExtension(): Extension {
         );
         const minted = candidates
           .filter((_, i) => alive[i])
-          .map((c) => mintSource(anilistId, ep, c.url, c.subs, page, c.label));
+          .map((c) =>
+            mintSource(anilistId, ep, c.url, c.subs, page, c.label, c.dub ? 'dub' : 'sub')
+          );
         if (minted.length) {
           // Drop the page-scraped rows that carry the SAME token — the mint
           // window re-serves it (see the header) — keeping the minted row,
@@ -591,7 +612,7 @@ export function createFilmuExtension(): Extension {
     label: 'Bingr (Anime)',
     version: '3.3.0',
     contractVersion: 1,
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: true },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: true, dub: true },
 
     async match(anilistId: number): Promise<ExtensionMatch> {
       try {
@@ -622,12 +643,25 @@ export function createFilmuExtension(): Extension {
       return infos;
     },
 
-    async resolve(anilistId: number, ep: number): Promise<WatchSource[]> {
-      const key = `${anilistId}:${ep}`;
+    async resolve(
+      anilistId: number,
+      ep: number,
+      _idMal?: number | null,
+      hint?: ResolveHint
+    ): Promise<WatchSource[]> {
+      const audio: AudioLanguage = hint?.audio === 'dub' ? 'dub' : 'sub';
+      // The language is part of the key: sub and dub are different URLs, and a
+      // shared row would hand the player the wrong audio after a switch.
+      const key = `${anilistId}:${ep}:${audio}`;
       const hit = streamsCache.get(key);
       if (hit && Date.now() - hit.at < STREAMS_TTL) return hit.data;
 
-      const ranked = await probeRanked(anilistId, ep);
+      const ranked = (await probeRanked(anilistId, ep, audio)).filter(
+        (s) => (s.audio ?? 'sub') === audio
+      );
+      // A dub that does not exist is an answer, not a failure: the registry
+      // turns the empty list into "No dub for this episode yet.".
+      if (!ranked.length) return [];
       streamsCache.set(key, { at: Date.now(), data: ranked });
       return ranked;
     },

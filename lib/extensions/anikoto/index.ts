@@ -687,6 +687,10 @@ export function createAnikotoExtension(): Extension {
     },
 
     async resolve(anilistId, ep, idMal, hint): Promise<WatchSource[]> {
+      // The rows this family serves are sub copies. A dub request is answered
+      // honestly and cheaply, instead of walking every provider for rows the
+      // registry would drop.
+      if (hint?.audio === 'dub') return [];
       return resolveProviders(anilistId, ep, idMal, hint);
     },
   };

@@ -4,18 +4,22 @@
 
 import { createFilmuExtension } from '../filmu';
 
-export async function filmuFlow(anilistId: number, ep: number, idMal?: number | null, _hint?: any): Promise<any> {
+export async function filmuFlow(anilistId: number, ep: number, idMal?: number | null, hint?: any): Promise<any> {
   const ext = createFilmuExtension();
   // Skip match() entirely: the registry calls resolve() directly, and match()
   // would run the full episode-list fetch (up to 30 chunks × 20s) BEFORE the
   // stream resolve — on a blocked host that doubled the wait for nothing.
-  const srcs = await ext.resolve(anilistId, ep, idMal ?? null);
+  const srcs = await ext.resolve(anilistId, ep, idMal ?? null, hint);
   if (!srcs.length) throw new Error('FilmU: no sources');
   return srcs.map((s) => ({
     url: s.url,
     container: s.container,
     headers: s.headers,
     quality: s.quality,
+    // The language is a property of the row, not of the request: a mixed list
+    // is partitioned by the registry, and dropping the tag here would turn a
+    // dub row into an untagged (i.e. sub) one.
+    audio: s.audio,
     subtitles: s.subtitles,
     intro: s.intro,
     outro: s.outro,

@@ -62,6 +62,7 @@ export default function PlayerSettings() {
   const cache = useSetting('player.cache');
   const defaultSource = useSetting('player.defaultSource');
   const defaultQuality = useSetting('player.defaultQuality');
+  const audio = useSetting('player.audio');
   const hiddenControls = useSetting('player.hiddenControls');
   const swipeSides = useSetting('player.swipeSides');
   const engine = useSetting('player.engine');
@@ -165,6 +166,25 @@ export default function PlayerSettings() {
         The check rows stay where they earn their space: the SOURCE list, whose
         options are a variable number with long names.
       */}
+      <SettingSection title="Audio language">
+        <View style={styles.choice}>
+          <SettingSegments
+            stretch
+            value={audio}
+            options={[
+              ['sub', 'Sub'],
+              ['dub', 'Dub'],
+            ] as const}
+            onChange={(v) => setSetting('player.audio', v)}
+          />
+          <Text style={[styles.choiceHint, { color: color.text.muted }]}>
+            Sub is the original audio with subtitles. Dub plays the localized track when the
+            source has one; an episode without a dub falls back to sub and says so. The
+            in-player Audio menu switches the current episode too.
+          </Text>
+        </View>
+      </SettingSection>
+
       <SettingSection title="Default quality">
         <View style={styles.choice}>
           <SettingSegments

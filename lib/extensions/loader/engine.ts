@@ -99,6 +99,7 @@ function baseVars(
     ? hint.titles.filter((t: unknown) => typeof t === 'string' && t.trim())
     : [];
   const title = titles[0] ?? '';
+  const audio = hint?.audio === 'dub' ? 'dub' : 'sub';
   return {
     ua: UA,
     anilistId,
@@ -109,6 +110,8 @@ function baseVars(
     // best of these, not by the first: an anime whose only match is its English
     // name would otherwise lose to a mini-anime with the romaji.
     titleList: titles.join('\u0001'),
+    // The requested language, for manifests that build separate sub/dub URLs.
+    audio,
   };
 }
 
@@ -262,6 +265,11 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
           url: data.url,
           container: data.container ?? 'hls',
           quality: data.quality ?? id,
+          // The tool tags what it minted; an untagged row is sub, exactly as
+          // the contract has always meant. Never infer dub from the request:
+          // a manifest that ignores `{audio}` would then play sub audio under
+          // the dub tab.
+          audio: data.audio === 'dub' ? 'dub' : 'sub',
           headers: data.headers,
           subtitles: data.subtitles,
           intro: data.intro ?? null,
@@ -270,7 +278,7 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
         if (r.signed) {
           src.refresh = async () => {
             try {
-              const fresh = await resolveOne(anilistId, ep, idMal);
+              const fresh = await resolveOne(anilistId, ep, idMal, hint);
               return fresh.find((s) => s.quality === src.quality) ?? fresh[0] ?? null;
             } catch {
               return null;
@@ -335,6 +343,8 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
           url: data.url,
           container: data.container ?? 'hls',
           quality: r.quality ?? data.quality ?? id,
+          // Same rule as the transform path: the tool is the authority.
+          audio: data.audio === 'dub' ? 'dub' : 'sub',
           headers: data.headers ?? { 'User-Agent': UA },
           subtitles: data.subtitles?.length ? data.subtitles : undefined,
           intro: data.intro ?? null,
@@ -387,6 +397,10 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
       url: streamUrl,
       container,
       quality: r.quality ?? id,
+      // A plain url manifest has no per-row language field, and `{audio}` in a
+      // template is no proof the upstream honoured it. The honest tag is sub;
+      // dub needs a transform that mints and tags its own rows.
+      audio: 'sub',
       headers: h,
       subtitles: subtitles && subtitles.length ? subtitles : undefined,
       intro,
@@ -395,7 +409,7 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
     if (r.signed) {
       src.refresh = async () => {
         try {
-          const fresh = await resolveOne(anilistId, ep, idMal);
+          const fresh = await resolveOne(anilistId, ep, idMal, hint);
           return fresh[0] ?? null;
         } catch {
           return null;

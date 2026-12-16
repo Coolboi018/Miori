@@ -22,6 +22,7 @@ import { MAX_SPEED, MIN_SPEED } from '@/lib/player/speed';
 // MIN/MAX clamp above exists for.
 import { DEFAULT_PRECISION, type SeekPrecision } from '@/lib/player/scrub';
 import { DEFAULT_POSITION_FRAC } from '@/lib/subtitles/style';
+import type { AudioLanguage } from '@/lib/extensions/types';
 
 const STORAGE_KEY = 'miori:settings';
 
@@ -523,6 +524,15 @@ interface SettingsSchema {
    */
   'player.defaultQuality': string;
   /**
+   * The audio language to open an episode in: 'sub' (the default) or 'dub'.
+   *
+   * A PREFERENCE, not a lock. Providers differ per episode, so the player tries
+   * this language first and says so when it is not there rather than pretending
+   * the show is broken. Written by the in-player Audio menu when a switch
+   * actually succeeds, so a failed attempt never becomes tomorrow's default.
+   */
+  'player.audio': AudioLanguage;
+  /**
    * Which bottom-bar trigger chips the user hid, as a JSON array of slot ids
    * ('speed' | 'quality' | 'source' | 'subs'). `'[]'` — the
    * default — is every chip visible. Stored as a JSON string rather than a
@@ -633,6 +643,9 @@ export const DEFAULTS: SettingsSchema = {
   'player.defaultSource': 'auto',
   'player.defaultSourceMigrated': false,
   'player.defaultQuality': 'auto',
+  // Sub first: it is what every provider offers, and a dub preference must
+  // never make a non-dubbed episode unplayable (see the fallback in the player).
+  'player.audio': 'sub',
   'player.hiddenControls': '[]',
   'player.speed': 1,
   // The appearance defaults are the numbers `SubtitleOverlay.tsx` had
@@ -786,6 +799,12 @@ export function isKnownValue(key: SettingKey, value: unknown): boolean {
     } catch {
       return false;
     }
+  }
+  if (key === 'player.audio') {
+    // The default is 'sub', so `allowedValues` would judge a stored 'dub'
+    // unknown and silently reset it on every launch. Both are legal; nothing
+    // else is.
+    return value === 'sub' || value === 'dub';
   }
   if (key === 'player.speed') {
     // Same trap as the boolean case above, and worse here: the schema default

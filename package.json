@@ -76,6 +76,7 @@
     "check:transition": "npx tsx scripts/check-transition.ts",
     "check:srcpref": "npx tsx scripts/check-source-pref.ts",
     "check:replay": "npx tsx scripts/check-replay.ts",
+    "check:audio": "npx tsx scripts/check-audio.ts",
     "check:updates": "npx tsx scripts/check-updates.ts",
     "check:scrub": "npx tsx scripts/check-player-scrub.ts",
     "check:subs": "npx tsx scripts/check-subtitles.ts",

@@ -21,7 +21,7 @@ export const BUILTIN_MANIFESTS: Record<string, unknown> = {
     id: 'filmu',
     label: 'Bingr (Anime)',
     version: '3.2.0',
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: true },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: true, dub: true },
     match: { transform: 'filmu-match' },
     episodes: {
       url: 'https://api.bingr.one/api/anime/{anilistId}/episodes?chunk={chunk}',

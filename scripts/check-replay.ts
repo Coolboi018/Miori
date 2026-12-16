@@ -78,14 +78,14 @@ section('1. A resolve is reused inside its window — the return trip is instant
 {
   clearResolveCache();
   const sources = [row('https://a/1.m3u8', 'filmu'), row('https://b/1.m3u8', 'mega')];
-  writeResolveCache(7, 3, sources, [{ id: 'zoko', reason: 'no mapping' }], T0);
+  writeResolveCache(7, 3, sources, [{ id: 'zoko', reason: 'no mapping' }], 'sub', T0);
 
-  const hit = readResolveCache(7, 3, T0 + 60_000);
+  const hit = readResolveCache(7, 3, 'sub', T0 + 60_000);
   check('a hit returns the same rows', hit?.sources, sources);
   check('a hit keeps the failed list', hit?.failed, [{ id: 'zoko', reason: 'no mapping' }]);
   check(
     'the same episode one second before the TTL is still a hit',
-    readResolveCache(7, 3, T0 + CACHE_TTL_MS) != null,
+    readResolveCache(7, 3, 'sub', T0 + CACHE_TTL_MS) != null,
     true
   );
 }
@@ -94,10 +94,10 @@ section('2. The TTL is enforced — a signed URL does not outlive its window');
 
 {
   clearResolveCache();
-  writeResolveCache(7, 3, [row('https://a/1.m3u8', 'filmu')], [], T0);
+  writeResolveCache(7, 3, [row('https://a/1.m3u8', 'filmu')], [], 'sub', T0);
   check(
     'one millisecond past the TTL is a miss',
-    readResolveCache(7, 3, T0 + CACHE_TTL_MS + 1),
+    readResolveCache(7, 3, 'sub', T0 + CACHE_TTL_MS + 1),
     null
   );
   check('an expired entry is dropped, not kept', resolveCacheSize(), 0);
@@ -107,23 +107,23 @@ section('3. The unit is the episode');
 
 {
   clearResolveCache();
-  writeResolveCache(7, 3, [row('https://a/3.m3u8', 'filmu')], [], T0);
-  writeResolveCache(7, 4, [row('https://a/4.m3u8', 'mega')], [], T0);
+  writeResolveCache(7, 3, [row('https://a/3.m3u8', 'filmu')], [], 'sub', T0);
+  writeResolveCache(7, 4, [row('https://a/4.m3u8', 'mega')], [], 'sub', T0);
   check(
     'episode 4 does not answer episode 3',
-    readResolveCache(7, 3, T0)?.sources[0].url,
+    readResolveCache(7, 3, 'sub', T0)?.sources[0].url,
     'https://a/3.m3u8'
   );
   check(
     'another anime does not answer either',
-    readResolveCache(8, 3, T0),
+    readResolveCache(8, 3, 'sub', T0),
     null
   );
   check('the same episode writes a replacement, not a second row', resolveCacheSize(), 2);
-  writeResolveCache(7, 3, [row('https://a/3b.m3u8', 'filmu')], [], T0 + 5);
+  writeResolveCache(7, 3, [row('https://a/3b.m3u8', 'filmu')], [], 'sub', T0 + 5);
   check(
     'the newest resolve wins',
-    readResolveCache(7, 3, T0 + 6)?.sources[0].url,
+    readResolveCache(7, 3, 'sub', T0 + 6)?.sources[0].url,
     'https://a/3b.m3u8'
   );
   check('replacement did not grow the store', resolveCacheSize(), 2);
@@ -134,23 +134,23 @@ section('4. Bounded, and a bad list can be dropped');
 {
   clearResolveCache();
   for (let ep = 1; ep <= CACHE_MAX_ENTRIES; ep++) {
-    writeResolveCache(1, ep, [row(`https://a/${ep}.m3u8`, 'filmu')], [], T0 + ep);
+    writeResolveCache(1, ep, [row(`https://a/${ep}.m3u8`, 'filmu')], [], 'sub', T0 + ep);
   }
   check('the store stops at its cap', resolveCacheSize(), CACHE_MAX_ENTRIES);
   // Touch episode 1 so the next insert evicts episode 2 instead.
-  readResolveCache(1, 1, T0 + 100);
-  writeResolveCache(1, CACHE_MAX_ENTRIES + 1, [row('https://a/x.m3u8', 'mega')], [], T0 + 200);
-  check('the least recently USED entry is evicted', readResolveCache(1, 2, T0 + 201), null);
-  check('a touched entry survives', readResolveCache(1, 1, T0 + 201) != null, true);
+  readResolveCache(1, 1, 'sub', T0 + 100);
+  writeResolveCache(1, CACHE_MAX_ENTRIES + 1, [row('https://a/x.m3u8', 'mega')], [], 'sub', T0 + 200);
+  check('the least recently USED entry is evicted', readResolveCache(1, 2, 'sub', T0 + 201), null);
+  check('a touched entry survives', readResolveCache(1, 1, 'sub', T0 + 201) != null, true);
 
   dropResolveCache(1, 1);
-  check('a dropped episode is a miss', readResolveCache(1, 1, T0 + 202), null);
+  check('a dropped episode is a miss', readResolveCache(1, 1, 'sub', T0 + 202), null);
 
-  writeResolveCache(1, 99, [], [], T0 + 203);
-  check('an empty resolve is not cached (nothing to play)', readResolveCache(1, 99, T0 + 204), null);
+  writeResolveCache(1, 99, [], [], 'sub', T0 + 203);
+  check('an empty resolve is not cached (nothing to play)', readResolveCache(1, 99, 'sub', T0 + 204), null);
 
-  writeResolveCache(NaN, 1, [row('https://a/n.m3u8', 'filmu')], [], T0);
-  check('a NaN route param is never a key', readResolveCache(NaN, 1, T0), null);
+  writeResolveCache(NaN, 1, [row('https://a/n.m3u8', 'filmu')], [], 'sub', T0);
+  check('a NaN route param is never a key', readResolveCache(NaN, 1, 'sub', T0), null);
 }
 
 section('5. The PROVEN source outranks the stated default');

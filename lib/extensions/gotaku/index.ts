@@ -1,8 +1,8 @@
 // Gotaku (gotaku.to / gotaku.ch / gotaku.li) extension.
 //
 // Library: AniList-mapped titles with episode lists that can include episodes
-// ahead of airing; soft-sub and hard-sub tracks when the episode has them.
-// Dub tracks are not requested/offered: Miori has no audio-language support yet.
+// ahead of airing; soft-sub, hard-sub and dub tracks when the episode has them.
+// Sub and dub are resolved separately, one language per call.
 //
 // Streams: the site's own player (gotakuplay.nl) serves custom AES-GCM
 // encrypted HLS with an obfuscated 8 KiB prefix per segment. Miori's native
@@ -16,10 +16,11 @@
 //  - Episode list / episode / embed responses are sealed (`?k=<build>`), and
 //    the site rotates the build + XOR seed in its main JS bundle. We extract
 //    [version, seed] from the bundle once and refresh on HTTP 426.
-//  - Embed `type` is soft_sub / hard_sub / dub; `sub` is not valid. Only the
-//    soft_sub and hard_sub tracks are exposed (dub is not offered).
+//  - Embed `type` is soft_sub / hard_sub / dub; `sub` is not valid. A sub
+//    resolve exposes the soft/hard tracks, a dub resolve the dub track.
 
 import type {
+  AudioLanguage,
   EpisodeInfo,
   Extension,
   ExtensionMatch,
@@ -608,6 +609,9 @@ interface ServerFlags {
 const TRACK_TYPES: Array<{ type: string; flag: keyof ServerFlags; label: string }> = [
   { type: 'soft_sub', flag: 'soft_sub', label: 'Soft Sub' },
   { type: 'hard_sub', flag: 'hard_sub', label: 'Hard Sub' },
+  // The embed API calls a dub track simply `dub`, and the episode flags say
+  // whether one exists. It is its own language, never mixed with the subs.
+  { type: 'dub', flag: 'dub', label: 'Dub' },
 ];
 
 function emptyHeaders(): Record<string, string> {
@@ -684,6 +688,7 @@ async function buildOneSource(
     url: masterUrl,
     container: 'hls',
     quality: typeLabel,
+    audio: type === 'dub' ? 'dub' : 'sub',
     headers: emptyHeaders(),
     subtitles: subtitles.length ? subtitles : undefined,
     intro,
@@ -698,10 +703,7 @@ async function resolveSources(
   hint?: ResolveHint,
   addStream: GotakuAddStream = addGotakuStream
 ): Promise<WatchSource[]> {
-  // This backend only ships sub streams today. A dub request gets an honest
-  // empty list before any network work, instead of a walk whose rows the
-  // registry would drop anyway.
-  if (hint?.audio === 'dub') return [];
+  const audio: AudioLanguage = hint?.audio === 'dub' ? 'dub' : 'sub';
   const entry = await findTitle(anilistId, idMal, hint);
   if (!entry) throw new Error('gotaku: title not found');
   const eps = await loadEpisodes(entry);
@@ -728,7 +730,14 @@ async function resolveSources(
       : [1];
   const server = serverList.includes(1) ? 1 : serverList[0] ?? 1;
 
-  const enabledTracks = TRACK_TYPES.filter((t) => flags[t.flag] === true);
+  const enabledTracks = TRACK_TYPES.filter(
+    (t) =>
+      (t.type === 'dub' ? audio === 'dub' : audio === 'sub') && flags[t.flag] === true
+  );
+  // A language the episode simply does not offer is an answer, not a failure:
+  // the registry words it as "not dubbed yet". The sub path keeps its old
+  // throw, which the player already surfaces as a provider reason.
+  if (!enabledTracks.length && audio === 'dub') return [];
   const jobs = enabledTracks.map(async (t) => {
     try {
       const src = await buildOneSource(
@@ -770,7 +779,7 @@ export function createGotakuExtension(opts?: { addStream?: GotakuAddStream }): E
     label: 'Gotaku',
     version: '1.0.0',
     contractVersion: 1,
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
 
     async match(anilistId: number, idMal?: number | null, hint?: ResolveHint): Promise<ExtensionMatch> {
       try {

@@ -37,6 +37,7 @@
 import { anikotoVrf } from '../../crypto/anikoto-crypto';
 import { decryptMegaEnc } from '../../crypto/mega-crypto';
 import type {
+  AudioLanguage,
   EpisodeInfo,
   Extension,
   ExtensionMatch,
@@ -557,11 +558,21 @@ async function fetchEpisodeRows(showId: number, deadline?: number): Promise<Epis
 }
 
 /**
- * Provider rows for one episode, SUB bucket only (dub parked with the rest
- * of the language work). Labels are the site's own: HD-1, HD-2, Vidstream-1…
- * Deduped by label — the same `<li>` is served once per rendering pass.
+ * Provider rows for one episode, in ONE language.
+ *
+ * The server list is two buckets, `data-type="sub"` and `data-type="dub"`.
+ * This used to read the sub bucket only and park dub "with the rest of the
+ * language work"; now the caller says which language it is resolving, and the
+ * bucket is chosen rather than assumed. Labels are the site's own: HD-1,
+ * HD-2, Vidstream-1… Deduped by label — the same `<li>` is served once per
+ * rendering pass.
  */
-async function fetchProviderRows(showId: number, ep: number, ids: string): Promise<Array<{ label: string; linkId: string }>> {
+async function fetchProviderRows(
+  showId: number,
+  ep: number,
+  ids: string,
+  audio: AudioLanguage = 'sub'
+): Promise<Array<{ label: string; linkId: string }>> {
   const key = `${showId}:${ep}`;
   const hit = serverListCache.get(key);
   let html: string;
@@ -578,9 +589,21 @@ async function fetchProviderRows(showId: number, ep: number, ids: string): Promi
     serverListCache.set(key, { at: Date.now(), html });
   }
 
-  // SUB bucket only: cut at the dub block if present.
-  const subPart = html.split('data-type="dub"')[0];
-  const items = subPart.match(/<li [^>]*data-link-id="[^"]*"[^>]*>[^<]*</g) ?? [];
+  // One bucket, never a mix. A missing dub bucket is an empty answer; a
+  // missing sub bucket keeps the old permissive rule (some renders carry no
+  // `data-type` at all, and the whole body was the sub list then).
+  const marker = `data-type="${audio}"`;
+  const at = html.indexOf(marker);
+  const part =
+    at < 0
+      ? audio === 'sub'
+        ? html.split('data-type="dub"')[0]
+        : ''
+      : (() => {
+          const next = html.indexOf('data-type="', at + marker.length);
+          return next < 0 ? html.slice(at) : html.slice(at, next);
+        })();
+  const items = part.match(/<li [^>]*data-link-id="[^"]*"[^>]*>[^<]*</g) ?? [];
   const seen = new Set<string>();
   const out: Array<{ label: string; linkId: string }> = [];
   for (const raw of items) {
@@ -616,14 +639,23 @@ export function createAnikotoExtension(): Extension {
     idMal: number | null | undefined,
     hint?: ResolveHint
   ): Promise<WatchSource[]> {
+    const audio: AudioLanguage = hint?.audio === 'dub' ? 'dub' : 'sub';
     const { showId } = await ensureShowId(anilistId, idMal, hint);
     const rows = await fetchEpisodeRows(showId);
     const row = rows.find((r) => r.num === Math.max(1, Math.floor(ep)));
     if (!row) throw new Error('Anikoto: episode not in list');
-    if (!row.sub) throw new Error('Anikoto: no sub for this episode');
+    // An episode without the requested language is an ANSWER for dub (the
+    // registry words it as "not dubbed yet") and the old error for sub.
+    if (audio === 'dub' ? !row.dub : !row.sub) {
+      if (audio === 'dub') return [];
+      throw new Error('Anikoto: no sub for this episode');
+    }
 
-    const providers = await fetchProviderRows(showId, row.num, row.ids);
-    if (!providers.length) throw new Error('Anikoto: no provider rows');
+    const providers = await fetchProviderRows(showId, row.num, row.ids, audio);
+    if (!providers.length) {
+      if (audio === 'dub') return [];
+      throw new Error('Anikoto: no provider rows');
+    }
 
     // fan out, label kept — four independent rows (Option A), each probed.
     const settled = await Promise.allSettled(
@@ -636,6 +668,7 @@ export function createAnikotoExtension(): Extension {
           url: src.file,
           container: 'hls',
           quality: `Anikoto ${p.label}`,
+          audio,
           headers: STREAM_HEADERS,
           subtitles: src.tracks
             .filter((t) => !!t?.file)
@@ -662,7 +695,7 @@ export function createAnikotoExtension(): Extension {
     label: 'Anikoto',
     version: '1.0.0',
     contractVersion: 1,
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
 
     async match(anilistId, idMal, hint): Promise<ExtensionMatch> {
       try {
@@ -687,10 +720,6 @@ export function createAnikotoExtension(): Extension {
     },
 
     async resolve(anilistId, ep, idMal, hint): Promise<WatchSource[]> {
-      // The rows this family serves are sub copies. A dub request is answered
-      // honestly and cheaply, instead of walking every provider for rows the
-      // registry would drop.
-      if (hint?.audio === 'dub') return [];
       return resolveProviders(anilistId, ep, idMal, hint);
     },
   };

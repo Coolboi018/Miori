@@ -53,7 +53,7 @@ export const BUILTIN_MANIFESTS: Record<string, unknown> = {
     id: 'gotaku',
     label: 'Gotaku',
     version: '1.0.0',
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
     match: { transform: 'gotaku-match' },
     episodes: { transform: 'gotaku-episodes', emptyIsFailure: true },
     resolve: { transform: 'gotaku-flow' },

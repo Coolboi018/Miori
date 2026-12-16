@@ -21,6 +21,7 @@ import { anikotoFlow, anikotoMatch, anikotoEpisodes } from './anikoto';
 import { zokoFlow, zokoMatch, zokoEpisodes } from './zoko';
 import { anipmFlow, anipmMatch, anipmEpisodes } from './anipm';
 import { gotakuFlow, gotakuMatch, gotakuEpisodes } from './gotaku';
+import { gotakuRelayAvailable } from '../gotaku/proxy-server';
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -108,9 +109,26 @@ export const cryptoTools: Record<string, ToolFn> = {
   'anipm-flow': (anilistId: number, ep: number, idMal?: number | null) => anipmFlow(anilistId, ep, idMal),
   'anipm-match': (anilistId: number, idMal?: number | null) => anipmMatch(anilistId, idMal),
   'anipm-episodes': (anilistId: number, idMal?: number | null) => anipmEpisodes(anilistId, idMal),
-  'gotaku-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => gotakuFlow(anilistId, ep, idMal, hint),
-  'gotaku-match': (anilistId: number, idMal?: number | null, hint?: any) => gotakuMatch(anilistId, idMal, hint),
-  'gotaku-episodes': (anilistId: number, idMal?: number | null, hint?: any) => gotakuEpisodes(anilistId, idMal, hint),
+  /**
+   * Gotaku is registered only in a build that can actually serve it.
+   *
+   * Its streams come from a localhost relay backed by
+   * `react-native-nitro-http-server` (native). Expo Go does not ship that
+   * module, so registering these tools there would make the source appear,
+   * burn a resolve and then fail. `missingTools()` reads this registry, so an
+   * Expo Go session skips the Gotaku manifest as "needs a newer app" — the
+   * same path Anigato takes — and no request is made.
+   */
+  ...(gotakuRelayAvailable()
+    ? {
+        'gotaku-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) =>
+          gotakuFlow(anilistId, ep, idMal, hint),
+        'gotaku-match': (anilistId: number, idMal?: number | null, hint?: any) =>
+          gotakuMatch(anilistId, idMal, hint),
+        'gotaku-episodes': (anilistId: number, idMal?: number | null, hint?: any) =>
+          gotakuEpisodes(anilistId, idMal, hint),
+      }
+    : {}),
 };
 
 export const TOOLS: Record<string, ToolFn> = {

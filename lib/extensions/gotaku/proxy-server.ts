@@ -97,3 +97,28 @@ export async function addGotakuStream(input: GotakuStreamInput): Promise<{
 export function gotakuProxyOrigin(): string | null {
   return handle?.origin ?? null;
 }
+
+/**
+ * Whether this app build can host the local relay.
+ *
+ * Gotaku streams are served by `react-native-nitro-http-server`, a native
+ * module Expo Go does not ship. The manifest tools are registered only when
+ * this is true (see `tools/index.ts`), so an Expo Go session SKIPS Gotaku as
+ * "needs a newer app" instead of attempting a stream it can never serve.
+ *
+ * The probe is read-only and lazy:
+ *  - `TurboModuleRegistry.get` returns null (it does not throw) when the
+ *    native module is absent, which is exactly the Expo Go case.
+ *  - The `require` is inside the function because Node check scripts import
+ *    this module too; there `react-native` is not loadable and the honest
+ *    answer is "no relay".
+ */
+export function gotakuRelayAvailable(): boolean {
+  try {
+    const { TurboModuleRegistry } = require('react-native');
+    return TurboModuleRegistry?.get?.('NitroModules') != null;
+  } catch {
+    return false;
+  }
+}
+

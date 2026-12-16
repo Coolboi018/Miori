@@ -230,8 +230,8 @@ export default function RootLayout() {
       // Everything past this line is background work the splash does NOT wait
       // on — the first frame is released here.
       if (mounted) setSettingsReady(true);
-      // Load user-added extension repos (if any) while the splash is up, so the
-      // registry is populated before the first screen mounts.
+      // Load the fixed official extension catalogue while the splash is up, so
+      // the registry is populated before the first screen mounts.
       // Cached manifests first (instant, offline-safe), then the update sweep.
       // The sweep waits EXTENSION_SYNC_DELAY_MS when there IS a cache, so it
       // never competes with the first screen's own requests; a cold start with

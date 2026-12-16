@@ -1,4 +1,4 @@
-// Developer — who made this, where it lives, and how to add sources.
+// Developer — who made this, where it lives, and where sources come from.
 //
 // Last screen in Settings, and the only one written as prose rather than rows:
 // nobody changes a preference here, they read it once. It still goes through
@@ -93,10 +93,10 @@ function openLink(url: string) {
 }
 
 const STEPS = [
-  'Open the repository below and copy its link.',
-  'In Miori: Settings → Extensions → Sources.',
-  'Paste the link, tap Add, then Check for updates.',
-  'Install the sources you want — the player picks them up on the next episode.',
+  'Open the official repository below — it ships every source Miori can run.',
+  'Nothing to paste: the app is linked to it permanently and caches it at launch.',
+  'New sources and fixes arrive on launch, enabled automatically.',
+  'Tap Refresh catalogue in Settings → Extensions to check right now.',
 ];
 
 const STACK = ['Expo SDK 58', 'React Native 0.88', 'TypeScript', 'expo-video', 'Reanimated 4', 'AniList GraphQL'];
@@ -211,19 +211,19 @@ export default function DeveloperSettings() {
           <CardTitle icon="info" text="What Miori is" />
           <Text style={[styles.body, { color: color.text.secondary }]}>
             An anime tracker and player for one person’s phone. It reads your AniList list, plays
-            episodes straight from community sources through installable extensions, and keeps the
-            rest out of the way: no ads, no analytics, no account on anybody’s server.
+            episodes straight from community sources through the official extension catalogue, and
+            keeps the rest out of the way: no ads, no analytics, no account on anybody’s server.
           </Text>
           <Text style={[styles.body, styles.bodyLast, { color: color.text.muted }]}>
-            Miori ships no video of its own. Streams come from the sources you install, and your
-            phone talks to them directly.
+            Miori ships no video of its own. Streams come from the official sources, and your phone
+            talks to them directly.
           </Text>
         </Card>
       </Rise>
 
       <Rise index={2}>
         <Card>
-          <CardTitle icon="database" text="Add the extension repo" />
+          <CardTitle icon="database" text="The official extension repo" />
           <Row onPress={() => openLink(EXTENSIONS_URL)}>
             <Text style={[styles.mono, { color: color.text.primary }]} numberOfLines={1}>
               {EXTENSIONS_REPO}
@@ -260,8 +260,10 @@ export default function DeveloperSettings() {
           </View>
 
           <Text style={[styles.body, styles.bodyLast, { color: color.text.muted }]}>
-            A repo is a set of JSON manifests plus the shared toolbox, so a new source is a pull
-            request — not a new app build. Miori validates a repo before it installs anything from it.
+            The catalogue is fixed: this is the only repository Miori talks to, and every source it
+            ships is active in a build that can run it. A source is a set of JSON manifests plus the
+            shared toolbox, so a new source or fix is a pull request — not a new app build. Miori
+            validates the catalogue before it applies anything from it.
           </Text>
 
           <Row onPress={() => openLink(ISSUES_URL)}>

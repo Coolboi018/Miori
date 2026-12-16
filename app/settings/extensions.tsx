@@ -1,33 +1,24 @@
-// Extensions — repositories as CATALOGUES, sources as INSTALLABLE items.
+// Extensions — one fixed official catalogue, linked permanently.
 //
-// The model this screen draws, in one line: a repository contributes sources,
-// and only the installed ones run. That is why the page is two tabs — what is
-// RUNNING (default) and what each repository OFFERS — instead of the old "paste
-// a URL, everything appears" behaviour, which made adding a repo an all-or-
-// nothing act and left the user unable to see what they had just added.
+// There is no add-repo input, no remove button and no per-source switch. The
+// official Miori-Extensions repository is the only catalogue this build talks
+// to, and every manifest it ships is active in the build that can run its
+// tools. A source that needs a tool this app does not have is shown as
+// "needs a newer app" instead of failing when an episode is opened.
 //
-// REFRESH IS FIRST-CLASS. A catalogue changes on someone else's GitHub without
-// telling the phone, and the launch sweep is deliberately quiet (auto-update is
-// a preference). So the page owns a manual refresh in two places — the header
-// plate and the hero button — plus pull-to-refresh on both tabs. All three run
-// `refreshRepo`, which fetches AND commits, so a source added upstream is on
-// this page when the spinner stops. Install state is not touched: a new
-// manifest arrives as available, never silently enabled.
+// UPDATES ARE AUTOMATIC AND MANUAL. `app/_layout.tsx` runs one quiet sweep after
+// launch; the header plate, the hero button and pull-to-refresh all call the
+// same `refreshRepo`, which fetches AND commits. New sources are active when
+// the spinner stops, changed ones replace their cached copy, and files the
+// catalogue no longer lists disappear.
 //
-// WHY THIS SCREEN DOES NOT USE `SettingsPage`. That wrapper owns one ScrollView,
-// which cannot carry a pinned tab strip without leaning on
-// `stickyHeaderIndices` (index-fragile, and it shares one scroll offset between
-// two lists of very different length — switching from a long Sources list to a
-// short Installed one clamps the offset and lands you at the tail of the new
-// tab). Owning the layout here gives a strip that never scrolls away and one
-// fresh scroll area per tab, which is what makes the switch feel like a page
-// change rather than a jump cut.
-//
-// NOTHING SCROLLS INSIDE THE SCROLLVIEW. The old screen put a maxHeight-limited
-// `ScrollView` around the repository list, which on Android is a vertical
-// scroller inside a vertical scroller and does not scroll at all
-// (`nestedScrollEnabled` is not the fix — see progress.md). Repo cards and the
-// preview list are plain maps; the tab's own ScrollView carries them.
+// THE REFRESH PATH IS PROTECTED (see `lib/extensions/registry.ts`):
+//  - one refresh at a time; overlapping callers join the running one,
+//  - a 30s cooldown after success and 5s after a failure,
+//  - a whole-refresh deadline around per-request timeouts,
+//  - a bounded manifest count and download concurrency in the loader.
+// The button this page draws is disabled while the cooldown runs and counts the
+// remaining seconds down, so a tapped-out button never looks broken.
 //
 // THE LOOK IS STATIC STACKING, NOT ANIMATION. One gradient wash behind the
 // header, cards with a real hairline and a larger radius, a lit icon tile, and
@@ -43,7 +34,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -51,27 +41,20 @@ import { useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, layout, radii, shadows, spacing } from '@/lib/ui/tokens';
-import { SettingRow, SettingSection, SettingSwitch } from '@/components/ui/settings';
 import { AppIcon } from '@/components/ui/AppIcon';
 import { BackPlate } from '@/components/settings/BackPlate';
 import { RoundedPressable } from '@/components/ui/RoundedPressable';
-import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
 import {
   getInstalledSources,
   getRepoStates,
-  installPreview,
-  previewRepo,
+  refreshCooldownRemaining,
   refreshRepo,
-  removeRepo,
   repoName,
-  setRepoSources,
   type InstalledSourceInfo,
-  type RepoPreview,
+  type RepoRefreshResult,
   type RepoSourceState,
   type RepoState,
 } from '@/lib/extensions/registry';
-
-type TabKey = 'installed' | 'sources';
 
 /** Capability chips, in the order they are worth reading. */
 const CAPS = [
@@ -98,7 +81,8 @@ function initialFor(label: string): string {
 
 /** Short, non-ticking relative time. The page re-renders on every action, which
  *  is often enough — a date that updates itself would be a timer on a settings
- *  page for no decision it changes. */
+ *  page for no decision it changes. (The cooldown countdown is the exception:
+ *  there the seconds are the thing the user is waiting for.) */
 function timeAgo(ts: number): string {
   if (!ts) return 'never';
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
@@ -138,7 +122,7 @@ function CapabilityChips({ capabilities }: { capabilities: RepoSourceState['capa
 }
 
 /** A rounded, tinted source tile with the same top-left light wash the settings
- *  index gives its category tiles. `size` is 34 in a row, 32 in a repo header. */
+ *  index gives its category tiles. */
 function SourceAvatar({ id, label, size = 34 }: { id: string; label: string; size?: number }) {
   return (
     <View
@@ -176,7 +160,7 @@ function RefreshPlate({
       onPress={onPress}
       disabled={disabled || busy}
       accessibilityRole="button"
-      accessibilityLabel="Refresh source catalogue"
+      accessibilityLabel="Refresh official source list"
       accessibilityState={{ busy, disabled: disabled || busy }}
       radius={20}
       pressScale={0.06}
@@ -200,21 +184,23 @@ function RefreshPlate({
   );
 }
 
+/** The change sentence for a committed refresh, or '' when nothing moved. */
+function changeSummary(result: RepoRefreshResult): string {
+  const bits: string[] = [];
+  if (result.added.length) bits.push(`${plural(result.added.length, 'new source')} added`);
+  if (result.updated.length) bits.push(`${plural(result.updated.length, 'source')} updated`);
+  if (result.removed.length) bits.push(`${plural(result.removed.length, 'source')} removed`);
+  return bits.length ? `${bits.join(', ')}.` : '';
+}
+
 export default function ExtensionsSettings() {
   const { color } = useTheme();
   const insets = useSafeAreaInsets();
 
-  const repoUrls = useSetting('extensions.repoUrls') ?? [];
-  const autoUpdate = useSetting('extensions.autoUpdate');
-  const setSetting = useSetSetting();
-
-  const [tab, setTab] = useState<TabKey>('installed');
   const [repos, setRepos] = useState<RepoState[]>(() => getRepoStates());
   const [installed, setInstalled] = useState<InstalledSourceInfo[]>(() => getInstalledSources());
-  const [draft, setDraft] = useState('');
-  const [preview, setPreview] = useState<RepoPreview | null>(null);
-  const [selected, setSelected] = useState<string[]>([]);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(() => refreshCooldownRemaining());
   const [msg, setMsg] = useState<string | null>(null);
   const [msgIsError, setMsgIsError] = useState(false);
 
@@ -223,17 +209,16 @@ export default function ExtensionsSettings() {
     setInstalled(getInstalledSources());
   }, []);
 
-  // Derived from the repository records, not a page-local clock. A per-repo
-  // refresh, a pull-to-refresh and the launch sweep are all one fact — "when did
-  // this catalogue last answer" — so the hero cannot say "Not checked yet"
-  // above a repo card that says "2m ago".
-  const lastCheckedAt = repos.reduce((t, r) => Math.max(t, r.fetchedAt), 0);
-
-  // The launch sweep can finish while this page is open, and a repo added on
-  // another screen must appear here too — focus is the natural sync point.
+  // The launch sweep can finish while this page is open, and the cooldown is
+  // wall-clock state in the registry — so focus is the sync point for both. The
+  // once-a-second tick only runs while the page is focused; when the cooldown is
+  // 0 the state value does not change and React bails out of the re-render.
   useFocusEffect(
     useCallback(() => {
       refresh();
+      setCooldown(refreshCooldownRemaining());
+      const id = setInterval(() => setCooldown(refreshCooldownRemaining()), 1000);
+      return () => clearInterval(id);
     }, [refresh])
   );
 
@@ -242,178 +227,57 @@ export default function ExtensionsSettings() {
     setMsgIsError(isError);
   }
 
-  async function run(key: string, fn: () => Promise<void>) {
-    setBusy(key);
+  async function onRefresh() {
+    if (busy) return;
+    setBusy(true);
     setMsg(null);
     try {
-      await fn();
+      const result = await refreshRepo();
+      if (!result) {
+        say('Could not reach the official source list. Check your connection and try again.', true);
+      } else if (result.cooled) {
+        // Pull-to-refresh can land here even though the button is disabled.
+        const wait = Math.max(1, Math.ceil(refreshCooldownRemaining() / 1000));
+        say(`Just checked — try again in ${wait}s.`);
+      } else {
+        const changes = changeSummary(result);
+        // Sources this build cannot run are shown, faded, in the list below with
+        // a plain "needs a newer app" — they are not a failure of this refresh,
+        // so they never turn the notice red or replace an "up to date" answer.
+        const unreadable = result.skipped.filter((s) => !s.reason.startsWith('needs a newer app'));
+        if (unreadable.length) {
+          say([changes, unreadableMessage(unreadable, result.name)].filter(Boolean).join(' '), true);
+        } else if (changes) {
+          say(changes);
+        } else {
+          say(`${result.name} is up to date.`);
+        }
+      }
     } catch (e) {
       say((e as Error)?.message ?? String(e), true);
     } finally {
-      setBusy(null);
+      setBusy(false);
+      setCooldown(refreshCooldownRemaining());
       refresh();
     }
   }
 
-  // --- Refresh -------------------------------------------------------------
-
-  /** Fetch every repository and COMMIT what came back. Repos are walked one at a
-   *  time on purpose: each step writes the cache, and two concurrent writers on
-   *  one file is a race for no gain at two or three repositories. */
-  async function onRefresh() {
-    if (busy) return;
-    if (!repoUrls.length) {
-      say('Add a repository first — there is nothing to fetch.', true);
-      return;
-    }
-    await run('refresh', async () => {
-      let added = 0;
-      let updated = 0;
-      let removed = 0;
-      const failed: string[] = [];
-      // Manifests that came back broken are reported here too. The page used to
-      // drop them on this path while the per-repo button showed them, so the two
-      // refresh buttons gave different answers about the same catalogue.
-      const skipped: { file: string; reason: string }[] = [];
-      for (const url of repoUrls) {
-        try {
-          const result = await refreshRepo(url);
-          if (!result) {
-            failed.push(repoName(url));
-            continue;
-          }
-          added += result.added.length;
-          updated += result.updated.length;
-          removed += result.removed.length;
-          skipped.push(...result.skipped);
-        } catch {
-          failed.push(repoName(url));
-        }
-      }
-      if (failed.length) {
-        say(
-          `Could not reach ${failed.join(', ')}.` +
-            (added || updated ? ` Saved ${plural(added + updated, 'change')}.` : ''),
-          true
-        );
-      } else if (skipped.length) {
-        say(skippedMessage(skipped), true);
-      } else if (added || updated || removed) {
-        // A new source is installed and running the moment it arrives, so the
-        // sentence says so instead of telling the user to go and switch it on.
-        const bits: string[] = [];
-        if (added) bits.push(`${plural(added, 'new source')} added`);
-        if (updated) bits.push(`${plural(updated, 'source')} updated`);
-        if (removed) bits.push(`${plural(removed, 'source')} removed`);
-        say(`${bits.join(', ')}.`);
-      } else {
-        say('Catalogue is already up to date.');
-      }
-    });
-  }
-
-  async function onRefreshRepo(repo: RepoState) {
-    if (busy) return;
-    await run(`refresh:${repo.url}`, async () => {
-      const result = await refreshRepo(repo.url);
-      if (!result) {
-        say(`Could not reach ${repo.name} — no readable catalogue at that address.`, true);
-      } else if (result.skipped.length) {
-        say(skippedMessage(result.skipped, repo.name), true);
-      } else if (result.added.length || result.removed.length) {
-        const bits: string[] = [];
-        if (result.added.length) bits.push(`${plural(result.added.length, 'new source')} added`);
-        if (result.updated.length) bits.push(`${plural(result.updated.length, 'source')} updated`);
-        if (result.removed.length) bits.push(`${plural(result.removed.length, 'source')} removed`);
-        say(`${bits.join(', ')} in ${repo.name}.`);
-      } else if (result.updated.length) {
-        say(`${plural(result.updated.length, 'source')} updated in ${repo.name}.`);
-      } else {
-        say(`${repo.name} is up to date.`);
-      }
-    });
-  }
-
-  // --- Add flow ------------------------------------------------------------
-
-  async function onPreview() {
-    const url = draft.trim();
-    if (!url) return;
-    if (repoUrls.includes(url)) {
-      say('That repository is already added — install its other sources below.', true);
-      return;
-    }
-    await run('preview', async () => {
-      const p = await previewRepo(url);
-      setPreview(p);
-      setSelected(p.sources.map((s) => s.id));
-      if (!p.sources.length) say('That repository has no readable sources yet.', true);
-      else if (p.skipped.length) say(skippedMessage(p.skipped), true);
-    });
-  }
-
-  async function onInstall(ids: string[]) {
-    if (!preview) return;
-    const name = repoName(preview.base);
-    await run('install', async () => {
-      await installPreview(preview, ids);
-      say(
-        ids.length === 0
-          ? `Added ${name} with no sources installed.`
-          : `Installed ${plural(ids.length, 'source')} from ${name}.`
-      );
-      setPreview(null);
-      setSelected([]);
-      setDraft('');
-      // Installing is an outcome worth seeing: land on the list it changed.
-      // "Add repository only" stays put, because nothing was installed.
-      if (ids.length) setTab('installed');
-    });
-  }
-
-  function toggleSelected(id: string) {
-    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  }
-
-  // --- Install / uninstall on an added repo --------------------------------
-
-  function applyInstalled(url: string, repo: RepoState, id: string, next: boolean) {
-    const ids = repo.sources
-      .filter((s) => (s.id === id ? next : s.installed))
-      .map((s) => s.id);
-    setRepoSources(url, ids);
-    refresh();
-  }
-
-  function setAllForRepo(url: string, repo: RepoState, next: boolean) {
-    setRepoSources(url, next ? repo.sources.map((s) => s.id) : []);
-    refresh();
-  }
-
-  /** The installed list is the cross-repo view, so uninstalling from it has to
-   *  resolve the source back to the repo that owns it. */
-  function uninstall(source: InstalledSourceInfo) {
-    const repo = repos.find((r) => r.url === source.repoUrl);
-    if (!repo) return;
-    applyInstalled(repo.url, repo, source.id, false);
-  }
-
-  const busyAny = busy !== null;
-  const refreshing = busy === 'refresh';
-  const totalAvailable = repos.reduce((n, r) => n + r.sources.length, 0);
-
-  const tabs: { key: TabKey; label: string; count: number }[] = [
-    { key: 'installed', label: 'Installed', count: installed.length },
-    { key: 'sources', label: 'Sources', count: totalAvailable },
-  ];
+  const repo = repos[0];
+  const sources = repo?.sources ?? [];
+  const lastCheckedAt = repo?.fetchedAt ?? 0;
+  const runningCount = installed.length;
+  const totalAvailable = sources.length;
+  const cooling = cooldown > 0;
+  const cooldownSeconds = Math.ceil(cooldown / 1000);
+  const disabled = busy || cooling;
 
   const refreshControl = (
     <RefreshControl
-      refreshing={refreshing}
+      refreshing={busy}
       onRefresh={() => {
         void onRefresh();
       }}
-      enabled={!busyAny}
+      enabled={!busy}
       tintColor={color.text.secondary}
       colors={[color.accent.base]}
       progressBackgroundColor={color.bg.surface}
@@ -437,61 +301,10 @@ export default function ExtensionsSettings() {
         <View style={styles.headerText}>
           <Text style={[styles.title, { color: color.text.primary }]}>Extensions</Text>
           <Text style={[styles.subtitle, { color: color.text.muted }]} numberOfLines={1}>
-            {installed.length} running · {totalAvailable} in catalogue
+            {runningCount} running · {totalAvailable} in official list
           </Text>
         </View>
-        <RefreshPlate
-          busy={refreshing}
-          disabled={busyAny || repoUrls.length === 0}
-          onPress={() => {
-            void onRefresh();
-          }}
-        />
-      </View>
-
-      {/* The strip. Counts ride the segments so the page answers "how many do I
-          run, how many exist" before a single tap. */}
-      <View style={styles.tabWrap}>
-        <View
-          style={[styles.tabs, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
-        >
-          {tabs.map((t) => {
-            const active = t.key === tab;
-            return (
-              <Pressable
-                key={t.key}
-                onPress={() => setTab(t.key)}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                style={({ pressed }) => [
-                  styles.tab,
-                  active && { backgroundColor: color.accent.base },
-                  { opacity: pressed && !active ? 0.6 : 1 },
-                ]}
-              >
-                <Text
-                  style={[styles.tabLabel, { color: active ? color.bg.primary : color.text.secondary }]}
-                >
-                  {t.label}
-                </Text>
-                <View
-                  style={[
-                    styles.tabBadge,
-                    active
-                      ? { backgroundColor: 'rgba(128,128,128,0.28)' }
-                      : { backgroundColor: color.accent.muted },
-                  ]}
-                >
-                  <Text
-                    style={[styles.tabBadgeText, { color: active ? color.bg.primary : color.text.muted }]}
-                  >
-                    {t.count}
-                  </Text>
-                </View>
-              </Pressable>
-            );
-          })}
-        </View>
+        <RefreshPlate busy={busy} disabled={cooling} onPress={() => void onRefresh()} />
       </View>
 
       {msg ? (
@@ -518,94 +331,116 @@ export default function ExtensionsSettings() {
         </View>
       ) : null}
 
-      {tab === 'installed' ? (
-        <ScrollView
-          contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
-          refreshControl={refreshControl}
-        >
-          {/* Hero — what the tab is about, plus the action that keeps it honest. */}
-          <View style={[styles.hero, { borderColor: color.border.muted }]}>
-            <LinearGradient
-              colors={[color.bg.surfaceHover, color.bg.surface]}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 0.85, y: 1 }}
-              style={StyleSheet.absoluteFill}
-            />
-            <View style={styles.heroRow}>
-              <View style={styles.heroCopy}>
-                <Text style={[styles.kicker, { color: color.text.muted }]}>SOURCE LIBRARY</Text>
-                <Text style={[styles.heroCount, { color: color.text.primary }]}>
-                  {installed.length}
-                  <Text style={[styles.heroUnit, { color: color.text.muted }]}> running</Text>
-                </Text>
-                <Text style={[styles.heroMeta, { color: color.text.secondary }]}>
-                  {plural(totalAvailable, 'source')} across {plural(repoUrls.length, 'repository', 'repositories')}
-                </Text>
-              </View>
-              <View style={[styles.heroTile, { backgroundColor: color.accent.muted }]}>
-                <AppIcon name="database" size={26} color={color.text.primary} strokeWidth={1.75} />
-              </View>
-            </View>
-
-            <View style={[styles.heroFoot, { borderTopColor: color.border.muted }]}>
-              <Pressable
-                onPress={() => {
-                  void onRefresh();
-                }}
-                disabled={busyAny || repoUrls.length === 0}
-                accessibilityRole="button"
-                accessibilityLabel="Refresh catalogue"
-                style={({ pressed }) => [
-                  styles.primaryBtn,
-                  {
-                    backgroundColor: color.accent.base,
-                    opacity: busyAny || repoUrls.length === 0 ? 0.4 : pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                {refreshing ? (
-                  <ActivityIndicator size="small" color={color.bg.primary} />
-                ) : (
-                  <AppIcon name="refresh" size={14} color={color.bg.primary} strokeWidth={2.6} />
-                )}
-                <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>
-                  {refreshing ? 'Refreshing…' : 'Refresh catalogue'}
-                </Text>
-              </Pressable>
-              <Text style={[styles.heroStamp, { color: color.text.muted }]}>
-                {lastCheckedAt ? `Checked ${timeAgo(lastCheckedAt)}` : 'Not checked yet'}
+      <ScrollView
+        contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
+        refreshControl={refreshControl}
+      >
+        {/* Hero — what the page is about, plus the action that keeps it honest. */}
+        <View style={[styles.hero, { borderColor: color.border.muted }]}>
+          <LinearGradient
+            colors={[color.bg.surfaceHover, color.bg.surface]}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 0.85, y: 1 }}
+            style={StyleSheet.absoluteFill}
+          />
+          <View style={styles.heroRow}>
+            <View style={styles.heroCopy}>
+              <Text style={[styles.kicker, { color: color.text.muted }]}>OFFICIAL SOURCE LIST</Text>
+              <Text style={[styles.heroCount, { color: color.text.primary }]}>
+                {runningCount}
+                <Text style={[styles.heroUnit, { color: color.text.muted }]}> running</Text>
               </Text>
+              <Text style={[styles.heroMeta, { color: color.text.secondary }]}>
+                {plural(totalAvailable, 'source')} from {repo?.name ?? repoName('Miori-Extensions')}
+              </Text>
+            </View>
+            <View style={[styles.heroTile, { backgroundColor: color.accent.muted }]}>
+              <AppIcon name="database" size={26} color={color.text.primary} strokeWidth={1.75} />
             </View>
           </View>
 
-          {installed.length === 0 ? (
-            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
-              <View style={[styles.emptyIcon, { backgroundColor: color.accent.muted }]}>
-                <AppIcon name="database" size={22} color={color.text.secondary} />
-              </View>
-              <Text style={[styles.emptyTitle, { color: color.text.primary }]}>
-                No sources installed
+          <View style={[styles.heroFoot, { borderTopColor: color.border.muted }]}>
+            <Pressable
+              onPress={() => {
+                void onRefresh();
+              }}
+              disabled={disabled}
+              accessibilityRole="button"
+              accessibilityLabel="Refresh catalogue"
+              style={({ pressed }) => [
+                styles.primaryBtn,
+                {
+                  backgroundColor: color.accent.base,
+                  opacity: disabled ? 0.4 : pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              {busy ? (
+                <ActivityIndicator size="small" color={color.bg.primary} />
+              ) : (
+                <AppIcon name="refresh" size={14} color={color.bg.primary} strokeWidth={2.6} />
+              )}
+              <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>
+                {busy
+                  ? 'Refreshing…'
+                  : cooling
+                    ? `Retry in ${cooldownSeconds}s`
+                    : 'Refresh catalogue'}
               </Text>
-              <Text style={[styles.emptyHint, { color: color.text.muted }]}>
-                A repository is a catalogue. Open Sources, pick one, and install what you want —
-                only installed sources are used when you play an episode.
-              </Text>
-              <Pressable
-                onPress={() => setTab('sources')}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.outlineBtn,
-                  { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
-                ]}
-              >
-                <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
-                  Browse sources
-                </Text>
-              </Pressable>
+            </Pressable>
+            <Text style={[styles.heroStamp, { color: color.text.muted }]}>
+              {lastCheckedAt ? `Checked ${timeAgo(lastCheckedAt)}` : 'Not checked yet'}
+            </Text>
+          </View>
+        </View>
+
+        <Text style={[styles.autoHint, { color: color.text.muted }]}>
+          The official list updates automatically at launch. New sources turn on by themselves —
+          this button just checks now.
+        </Text>
+
+        <SectionTitle>Official repository</SectionTitle>
+        <View style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
+          <View style={styles.repoHeader}>
+            <View style={[styles.repoIcon, { backgroundColor: color.accent.muted }]}>
+              <AppIcon name="database" size={16} color={color.text.primary} />
             </View>
-          ) : (
-            <View style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
-              {installed.map((s, i) => (
+            <View style={styles.repoHeaderText}>
+              <Text style={[styles.repoName, { color: color.text.primary }]} numberOfLines={1}>
+                {repo?.name ?? repoName('Miori-Extensions')}
+              </Text>
+              <Text style={[styles.repoMeta, { color: color.text.muted }]} numberOfLines={1}>
+                v{repo?.version ?? 0} · {timeAgo(lastCheckedAt)} · {plural(totalAvailable, 'source')}
+              </Text>
+            </View>
+            <View style={[styles.fixedTag, { backgroundColor: color.accent.muted }]}>
+              <Text style={[styles.fixedTagText, { color: color.text.secondary }]}>FIXED</Text>
+            </View>
+          </View>
+          {repo?.changelog ? (
+            <Text style={[styles.changelog, { color: color.text.muted }]}>{repo.changelog}</Text>
+          ) : null}
+        </View>
+
+        <SectionTitle>Sources</SectionTitle>
+        {sources.length === 0 ? (
+          <View
+            style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
+          >
+            <View style={[styles.emptyIcon, { backgroundColor: color.accent.muted }]}>
+              <AppIcon name="database" size={22} color={color.text.secondary} />
+            </View>
+            <Text style={[styles.emptyTitle, { color: color.text.primary }]}>No sources cached yet</Text>
+            <Text style={[styles.emptyHint, { color: color.text.muted }]}>
+              Tap Refresh catalogue to fetch the official list. If this device is offline, connect
+              once and refresh again.
+            </Text>
+          </View>
+        ) : (
+          <View style={[styles.card, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
+            {sources.map((s, i) => {
+              const needsApp = s.missing.length > 0;
+              return (
                 <View key={s.id} style={[styles.sourceRow, i > 0 && styles.rowBorder]}>
                   <SourceAvatar id={s.id} label={s.label} />
                   <View style={styles.sourceText}>
@@ -614,413 +449,56 @@ export default function ExtensionsSettings() {
                     </Text>
                     <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
                       v{s.version}
-                      {s.repoUrl ? ` · ${repoName(s.repoUrl)}` : ' · built in'}
+                      {needsApp ? ' · needs a newer app' : ' · active'}
                     </Text>
                     <CapabilityChips capabilities={s.capabilities} />
                   </View>
-                  {/* A source with no repository is one of the two the app
-                      ships itself. It is always on, so there is nothing to
-                      toggle — a switch here would be a dead control. */}
-                  {s.repoUrl ? <SettingSwitch value onValueChange={() => uninstall(s)} /> : null}
-                </View>
-              ))}
-            </View>
-          )}
-
-          <SettingSection title="Updates">
-            <SettingRow
-              label="Automatic updates"
-              hint="Check a few seconds after launch and install new source versions."
-              toggle={{
-                value: autoUpdate,
-                onChange: (v) => setSetting('extensions.autoUpdate', v),
-              }}
-            />
-          </SettingSection>
-
-          <Text style={[styles.footer, { color: color.text.muted }]}>
-            Source recipes are data — the engines that run them ship with the app.
-          </Text>
-        </ScrollView>
-      ) : (
-        <ScrollView
-          contentContainerStyle={{ paddingBottom: insets.bottom + spacing.giant }}
-          refreshControl={refreshControl}
-        >
-          {/* Add — paste, see what is in it, choose. First, because adding is
-              what this tab is for when it is empty. */}
-          <SectionTitle>Add repository</SectionTitle>
-          <View style={[styles.card, styles.addCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
-            <Text style={[styles.addHint, { color: color.text.muted }]}>
-              A GitHub link (or a raw base URL) whose <Text style={styles.mono}>index.json</Text>{' '}
-              lists its sources. GitHub links are converted automatically.
-            </Text>
-            <View style={styles.inputRow}>
-              <View
-                style={[
-                  styles.inputWrap,
-                  { backgroundColor: color.bg.elevated, borderColor: color.border.muted },
-                ]}
-              >
-                <AppIcon name="globe" size={15} color={color.text.muted} />
-                <TextInput
-                  value={draft}
-                  onChangeText={setDraft}
-                  placeholder="https://github.com/you/your-extensions"
-                  placeholderTextColor={color.text.muted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  autoComplete="off"
-                  editable={busy !== 'preview' && busy !== 'install'}
-                  onSubmitEditing={onPreview}
-                  returnKeyType="search"
-                  style={[styles.input, { color: color.text.primary }]}
-                />
-              </View>
-              <Pressable
-                onPress={onPreview}
-                disabled={busyAny || !draft.trim()}
-                accessibilityRole="button"
-                style={({ pressed }) => [
-                  styles.primaryBtn,
-                  {
-                    backgroundColor: color.accent.base,
-                    opacity: busyAny || !draft.trim() ? 0.4 : pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                {busy === 'preview' ? (
-                  <ActivityIndicator size="small" color={color.bg.primary} />
-                ) : (
-                  <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>Preview</Text>
-                )}
-              </Pressable>
-            </View>
-
-            {preview ? (
-              <View style={[styles.previewCard, { backgroundColor: color.bg.elevated, borderColor: color.border.muted }]}>
-                <View style={styles.previewHeader}>
-                  <Text style={[styles.previewName, { color: color.text.primary }]} numberOfLines={1}>
-                    {repoName(preview.base)}
-                  </Text>
-                  <View style={[styles.versionTag, { backgroundColor: color.accent.muted }]}>
-                    <Text style={[styles.versionTagText, { color: color.text.secondary }]}>
-                      v{preview.version}
-                    </Text>
-                  </View>
-                </View>
-                {preview.changelog ? (
-                  <Text style={[styles.previewChangelog, { color: color.text.muted }]}>
-                    {preview.changelog}
-                  </Text>
-                ) : null}
-                <Text style={[styles.previewCount, { color: color.text.muted }]}>
-                  {plural(preview.sources.length, 'source')} — tap to choose
-                </Text>
-
-                {preview.sources.map((s) => {
-                  const on = selected.includes(s.id);
-                  return (
-                    <Pressable
-                      key={s.id}
-                      onPress={() => toggleSelected(s.id)}
-                      accessibilityRole="checkbox"
-                      accessibilityState={{ checked: on }}
-                      style={({ pressed }) => [styles.previewRow, { opacity: pressed ? 0.7 : 1 }]}
-                    >
-                      <View
-                        style={[
-                          styles.checkCircle,
-                          {
-                            borderColor: on ? color.accent.base : color.border.strong,
-                            backgroundColor: on ? color.accent.base : 'transparent',
-                          },
-                        ]}
-                      >
-                        {on ? <AppIcon name="check" size={13} color={color.bg.primary} /> : null}
-                      </View>
-                      <SourceAvatar id={s.id} label={s.label} size={30} />
-                      <View style={styles.sourceText}>
-                        <Text style={[styles.sourceLabel, { color: color.text.primary }]} numberOfLines={1}>
-                          {s.label}
-                        </Text>
-                        <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
-                          v{s.version}
-                        </Text>
-                        <CapabilityChips capabilities={s.capabilities} />
-                      </View>
-                    </Pressable>
-                  );
-                })}
-
-                <View style={styles.previewActions}>
-                  <Pressable
-                    onPress={() => onInstall(preview.sources.map((s) => s.id))}
-                    disabled={busyAny || preview.sources.length === 0}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [
-                      styles.primaryBtn,
-                      {
-                        backgroundColor: color.accent.base,
-                        opacity: busyAny || preview.sources.length === 0 ? 0.4 : pressed ? 0.7 : 1,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.primaryBtnText, { color: color.bg.primary }]}>
-                      {busy === 'install' ? 'Installing…' : 'Install all'}
-                    </Text>
-                  </Pressable>
-                  {/* Zero selected is a legitimate choice, not a disabled state:
-                      adding a catalogue without running anything from it is how
-                      a user parks a repo to read its sources later. */}
-                  <Pressable
-                    onPress={() => onInstall(selected)}
-                    disabled={busyAny || preview.sources.length === 0}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [
-                      styles.outlineBtn,
-                      { borderColor: color.border.strong, opacity: busyAny || preview.sources.length === 0 ? 0.4 : pressed ? 0.6 : 1 },
-                    ]}
-                  >
-                    <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
-                      {selected.length ? `Install ${selected.length} selected` : 'Add repository only'}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => {
-                      setPreview(null);
-                      setSelected([]);
-                    }}
-                    accessibilityRole="button"
-                    style={({ pressed }) => [styles.textBtn, { opacity: pressed ? 0.5 : 1 }]}
-                  >
-                    <Text style={[styles.textBtnText, { color: color.text.muted }]}>Cancel</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-          </View>
-
-          {/* Repositories — each one is a catalogue, not an install switch. */}
-          <SectionTitle>Repositories</SectionTitle>
-          {repos.length === 0 ? (
-            <View style={[styles.card, styles.emptyCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}>
-              <View style={[styles.emptyIcon, { backgroundColor: color.accent.muted }]}>
-                <AppIcon name="globe" size={22} color={color.text.secondary} />
-              </View>
-              <Text style={[styles.emptyTitle, { color: color.text.primary }]}>No repositories yet</Text>
-              <Text style={[styles.emptyHint, { color: color.text.muted }]}>
-                Paste a GitHub link above to see what it offers. Nothing is installed until you
-                choose it.
-              </Text>
-            </View>
-          ) : (
-            repos.map((repo) => {
-              const installedHere = repo.sources.filter((s) => s.installed).length;
-              const repoBusy = busy === `refresh:${repo.url}`;
-              return (
-                <View
-                  key={repo.url}
-                  style={[styles.card, styles.repoCard, { backgroundColor: color.bg.surface, borderColor: color.border.muted }]}
-                >
-                  <View style={styles.repoHeader}>
-                    <View style={[styles.repoIcon, { backgroundColor: color.accent.muted }]}>
-                      <AppIcon name="database" size={16} color={color.text.primary} />
-                    </View>
-                    <View style={styles.repoHeaderText}>
-                      <Text style={[styles.repoName, { color: color.text.primary }]} numberOfLines={1}>
-                        {repo.name}
-                      </Text>
-                      <Text style={[styles.repoMeta, { color: color.text.muted }]} numberOfLines={1}>
-                        v{repo.version} · {timeAgo(repo.fetchedAt)} · {plural(repo.sources.length, 'source')}
-                        {' · '}
-                        {installedHere} on
-                      </Text>
-                    </View>
-                    <RoundedPressable
-                      onPress={() => {
-                        void onRefreshRepo(repo);
-                      }}
-                      disabled={busyAny}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Refresh ${repo.name}`}
-                      radius={16}
-                      pressScale={0.06}
-                      tint="rgba(255,255,255,0.16)"
-                      hitSlop={8}
-                      style={[
-                        styles.iconBtn,
-                        {
-                          backgroundColor: color.accent.muted,
-                          borderColor: color.border.muted,
-                          opacity: busyAny && !repoBusy ? 0.4 : 1,
-                        },
-                      ]}
-                    >
-                      {repoBusy ? (
-                        <ActivityIndicator size="small" color={color.text.primary} />
-                      ) : (
-                        <AppIcon name="refresh" size={15} color={color.text.primary} strokeWidth={2.25} />
-                      )}
-                    </RoundedPressable>
-                  </View>
-
-                  {repo.sources.length === 0 ? (
-                    <Text style={[styles.repoEmpty, { color: color.text.muted }]}>
-                      Cached copy is empty — refresh it to fill it.
-                    </Text>
+                  {needsApp ? (
+                    <Text style={[styles.sourceMeta, { color: color.text.muted }]}>Update app</Text>
                   ) : (
-                    <>
-                      <View style={styles.repoToolbar}>
-                        <Pressable
-                          onPress={() => setAllForRepo(repo.url, repo, true)}
-                          accessibilityRole="button"
-                          style={({ pressed }) => [
-                            styles.outlineBtn,
-                            { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
-                          ]}
-                        >
-                          <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
-                            Install all
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => setAllForRepo(repo.url, repo, false)}
-                          accessibilityRole="button"
-                          style={({ pressed }) => [
-                            styles.outlineBtn,
-                            { borderColor: color.border.strong, opacity: pressed ? 0.6 : 1 },
-                          ]}
-                        >
-                          <Text style={[styles.outlineBtnText, { color: color.text.secondary }]}>
-                            Install none
-                          </Text>
-                        </Pressable>
-                        <View style={styles.repoToolbarEnd}>
-                          <Pressable
-                            onPress={() => {
-                              void run(`remove:${repo.url}`, async () => {
-                                await removeRepo(repo.url);
-                                say(`${repo.name} removed.`);
-                              });
-                            }}
-                            disabled={busyAny}
-                            accessibilityRole="button"
-                            accessibilityLabel={`Remove ${repo.name}`}
-                            hitSlop={8}
-                            style={({ pressed }) => [styles.textBtn, { opacity: pressed ? 0.5 : 1 }]}
-                          >
-                            <Text style={[styles.textBtnText, { color: color.status.danger }]}>
-                              Remove
-                            </Text>
-                          </Pressable>
-                        </View>
-                      </View>
-                      {repo.sources.map((s, i) => (
-                        <SourceRow
-                          key={s.id}
-                          source={s}
-                          first={i === 0}
-                          onToggle={(next) => applyInstalled(repo.url, repo, s.id, next)}
-                        />
-                      ))}
-                    </>
+                    <AppIcon name="check" size={15} color={color.status.success} strokeWidth={2.4} />
                   )}
                 </View>
               );
-            })
-          )}
+            })}
+          </View>
+        )}
 
-          <Text style={[styles.footer, { color: color.text.muted }]}>
-            Pull down to refresh, or tap the icon on a repository.
-          </Text>
-        </ScrollView>
-      )}
+        <Text style={[styles.footer, { color: color.text.muted }]}>
+          Sources are fixed by the official Miori-Extensions repository and this app build. They
+          cannot be added or removed here.
+        </Text>
+      </ScrollView>
     </View>
   );
 }
 
 /**
- * What to say about manifests a refresh could not take.
+ * What to say about manifests a refresh could not read.
  *
- * TWO KINDS, TWO SENTENCES. "Needs a newer app" is not an error the user can fix
- * here: the manifest is fine and a new build of Miori can run it. "Could not be
- * read" is a download that failed, and the cached copy is still in use.
- *
- * The old version appended "Update the app to get the new source" to BOTH, which
- * sent anyone with one failed download to look for an update they did not need.
+ * "Needs a newer app" is deliberately absent: that is not an error the user can
+ * fix here, the manifest is fine, and the source's own row says it. This
+ * function is only for a download that failed — the cached copy is still in use.
  */
-function skippedMessage(
+function unreadableMessage(
   skipped: { file: string; reason: string }[],
   repoNameText?: string
 ): string {
   const where = repoNameText ? ` in ${repoNameText}` : '';
-  const newer = skipped.filter((s) => s.reason.startsWith('needs a newer app')).length;
-  const unreadable = skipped.length - newer;
-  const parts: string[] = [];
-  if (newer) {
-    parts.push(
-      `${plural(newer, 'source')} ${newer === 1 ? 'needs' : 'need'} a newer app build`
-    );
-  }
-  if (unreadable) {
-    const broken = skipped.filter((s) => !s.reason.startsWith('needs a newer app'));
-    const reasons = [...new Set(broken.map((s) => s.reason))].join(', ');
-    // THE FILE NAME, because that is the thing the repository owner has to fix:
-    // an index.json that lists a file the repository no longer has answers 404
-    // on every refresh, and "1 manifest" alone does not say which one.
-    const files = broken.map((s) => s.file).slice(0, 3).join(', ');
-    parts.push(`${files || plural(unreadable, 'manifest')}${where} could not be read (${reasons})`);
-  }
-  let text = `${parts.join(' · ')}.`;
-  if (newer) text += ` Update the app to get the new ${newer === 1 ? 'source' : 'sources'}.`;
-  if (unreadable) {
-    // A 404 cannot be fixed from this phone, and retrying it never helps: the
-    // repository still lists a file it no longer has. Say that, instead of
-    // sending the user round the refresh button.
-    const gone = skipped.some((s) => !s.reason.startsWith('needs a newer app') && s.reason === 'HTTP 404');
-    text += gone
-      ? ' The repository still lists a file it does not have — remove it from index.json.'
-      : ' The cached copy is still in use. Refresh again to retry.';
-  }
+  const reasons = [...new Set(skipped.map((s) => s.reason))].join(', ');
+  // THE FILE NAME, because that is the thing the repository owner has to fix:
+  // an index.json that lists a file the repository no longer has answers 404
+  // on every refresh, and "1 manifest" alone does not say which one.
+  const files = skipped.map((s) => s.file).slice(0, 3).join(', ');
+  let text = `${files || plural(skipped.length, 'manifest')}${where} could not be read (${reasons}).`;
+  // A 404 cannot be fixed from this phone, and retrying it never helps: the
+  // repository still lists a file it no longer has. Say that, instead of
+  // sending the user round the refresh button.
+  const gone = skipped.some((s) => s.reason === 'HTTP 404');
+  text += gone
+    ? ' The repository still lists a file it does not have — remove it from index.json.'
+    : ' The cached copy is still in use. Refresh again to retry.';
   return text;
-}
-
-function SourceRow({
-  source,
-  first,
-  onToggle,
-}: {
-  source: RepoSourceState;
-  first: boolean;
-  onToggle: (next: boolean) => void;
-}) {
-  const { color } = useTheme();
-  const needsApp = source.missing.length > 0;
-  return (
-    <View style={[styles.sourceRow, !first && styles.rowBorder]}>
-      <SourceAvatar id={source.id} label={source.label} />
-      <View style={styles.sourceText}>
-        <Text style={[styles.sourceLabel, { color: color.text.primary }]} numberOfLines={1}>
-          {source.label}
-        </Text>
-        <Text style={[styles.sourceMeta, { color: color.text.muted }]} numberOfLines={1}>
-          v{source.version}
-          {needsApp
-            ? ' · needs a newer app'
-            : source.shadowedBy
-              ? ` · also in ${source.shadowedBy}`
-              : ''}
-        </Text>
-        <CapabilityChips capabilities={source.capabilities} />
-      </View>
-      {needsApp ? (
-        <Text style={[styles.sourceMeta, { color: color.text.muted }]}>Update app</Text>
-      ) : (
-        <SettingSwitch value={source.installed} onValueChange={onToggle} />
-      )}
-    </View>
-  );
 }
 
 const styles = StyleSheet.create({
@@ -1047,33 +525,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderWidth: 1,
   },
-
-  tabWrap: { paddingHorizontal: layout.gutter, paddingBottom: spacing.sm },
-  tabs: {
-    flexDirection: 'row',
-    gap: 4,
-    padding: 4,
-    borderRadius: radii.full,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
-  tab: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 9,
-    borderRadius: radii.full,
-  },
-  tabLabel: { fontSize: 13.5, fontFamily: font.semibold },
-  tabBadge: {
-    minWidth: 20,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    borderRadius: radii.full,
-    alignItems: 'center',
-  },
-  tabBadgeText: { fontSize: 10.5, fontFamily: font.bold },
 
   notice: {
     flexDirection: 'row',
@@ -1137,19 +588,13 @@ const styles = StyleSheet.create({
   },
   primaryBtnText: { fontSize: 13, fontFamily: font.semibold },
 
-  outlineBtn: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-    borderRadius: radii.full,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: 'center',
-    justifyContent: 'center',
-    alignSelf: 'flex-start',
+  autoHint: {
+    marginHorizontal: layout.gutter + 4,
+    marginTop: spacing.md,
+    fontSize: 12,
+    lineHeight: 17,
+    fontFamily: font.regular,
   },
-  outlineBtnText: { fontSize: 12, fontFamily: font.semibold },
-
-  textBtn: { paddingHorizontal: spacing.sm, paddingVertical: 6 },
-  textBtnText: { fontSize: 12, fontFamily: font.semibold },
 
   sectionTitle: {
     fontSize: 11,
@@ -1177,7 +622,6 @@ const styles = StyleSheet.create({
   emptyTitle: { fontSize: 15, fontFamily: font.semibold },
   emptyHint: { fontSize: 13, fontFamily: font.regular, lineHeight: 19 },
 
-  repoCard: { marginBottom: spacing.sm, paddingBottom: spacing.xs },
   repoHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1195,28 +639,15 @@ const styles = StyleSheet.create({
   repoHeaderText: { flex: 1, minWidth: 0 },
   repoName: { fontSize: 15, fontFamily: font.semibold },
   repoMeta: { fontSize: 11, fontFamily: font.medium, marginTop: 2 },
-  repoEmpty: {
+  fixedTag: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 },
+  fixedTagText: { fontSize: 9, fontFamily: font.bold, letterSpacing: 0.8 },
+  changelog: {
     fontSize: 12,
+    lineHeight: 17,
     fontFamily: font.regular,
     paddingHorizontal: spacing.md,
     paddingBottom: spacing.md,
   },
-  iconBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-  },
-  repoToolbar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.md,
-    paddingBottom: spacing.sm,
-  },
-  repoToolbarEnd: { flex: 1, alignItems: 'flex-end' },
 
   sourceRow: {
     flexDirection: 'row',
@@ -1248,73 +679,12 @@ const styles = StyleSheet.create({
   },
   chipText: { fontSize: 8, fontFamily: font.bold, letterSpacing: 0.5 },
 
-  addCard: { padding: spacing.md, gap: spacing.md },
-  addHint: { fontSize: 12, fontFamily: font.regular, lineHeight: 18 },
-  mono: { fontFamily: font.mono, fontSize: 11 },
-  inputRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  inputWrap: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    borderRadius: radii.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.md,
-  },
-  input: {
-    flex: 1,
-    fontFamily: font.regular,
-    fontSize: 13,
-    paddingVertical: spacing.sm,
-  },
-
-  previewCard: {
-    borderRadius: radii.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.md,
-    gap: spacing.xs,
-  },
-  previewHeader: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  previewName: { flex: 1, fontSize: 15, fontFamily: font.semibold },
-  versionTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 },
-  versionTagText: { fontSize: 10, fontFamily: font.bold, letterSpacing: 0.4 },
-  previewChangelog: { fontSize: 12, fontFamily: font.regular, lineHeight: 17 },
-  previewCount: {
-    fontSize: 10,
-    fontFamily: font.bold,
-    letterSpacing: 0.8,
-    marginTop: spacing.xs,
-    marginBottom: 2,
-  },
-  previewRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingVertical: 8,
-  },
-  checkCircle: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 1.5,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  previewActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    marginTop: spacing.sm,
-    flexWrap: 'wrap',
-  },
-
   footer: {
-    marginTop: spacing.xxxl,
-    marginHorizontal: layout.gutter,
-    textAlign: 'center',
     fontSize: 11,
-    fontFamily: font.medium,
+    fontFamily: font.regular,
     lineHeight: 16,
-    letterSpacing: 0.2,
+    textAlign: 'center',
+    marginHorizontal: layout.gutter,
+    marginTop: spacing.xl,
   },
 });

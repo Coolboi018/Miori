@@ -78,14 +78,20 @@ npx expo start
 
 ---
 
-## 🔧 Adding Your Own Extension
+## 🔧 Sources & Extensions
 
-If you want to add a custom extension to Miori:
+Miori is hard-wired to the official [Miori-Extensions](https://github.com/Coolboi018/Miori-Extensions)
+catalogue. There is nothing to paste and nothing to install:
 
-1. Create a repo following the extension format
-2. Go to **Extensions** in the app settings
-3. **Paste the Git repo URL** (e.g., `https://github.com/Coolboi018/some-extension`)
-4. The extension will be fetched and loaded automatically
+- The catalogue is fetched automatically at launch and cached for offline starts.
+- New or updated sources are applied on their own as soon as they ship.
+- **Settings → Extensions** has a **Refresh catalogue** button for checking immediately.
+- A source that needs a tool this app build does not have is shown as *needs a newer app*.
+
+Refreshes are rate-limited (one at a time, with a cooldown) and every request has a timeout,
+so the app cannot hammer the catalogue or hang on a stale connection.
+
+To publish a source, open a pull request against the official repository.
 
 ---
 

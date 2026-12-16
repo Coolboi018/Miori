@@ -47,6 +47,36 @@ const INDEX_CANDIDATES = ['', 'extensions', 'extensions-repo', 'manifests'];
 const INDEX_TIMEOUT_MS = 12000;
 const MANIFEST_TIMEOUT_MS = 12000;
 
+/**
+ * Network-shape guards for the one repository the app fetches on its own.
+ *
+ * The catalogue is under the project's control, but the app should never let a
+ * malformed `index.json` turn one refresh into an unbounded burst:
+ *  - MAX_MANIFESTS caps how many files a single index can ask for.
+ *  - MANIFEST_CONCURRENCY keeps the burst as wide as a normal page load
+ *    instead of "one request per file, all at once".
+ * Files past the cap are reported as skipped, not silently ignored.
+ */
+const MAX_MANIFESTS = 40;
+const MANIFEST_CONCURRENCY = 6;
+
+/** Run `run` over `items`, at most `limit` at a time. */
+async function eachLimited<T>(
+  items: readonly T[],
+  limit: number,
+  run: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const item = items[cursor];
+      cursor += 1;
+      await run(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 interface JsonRead {
   json: unknown;
   /** Why it failed, kept short enough for a settings row. */
@@ -192,29 +222,35 @@ async function loadRepo(repoUrl: string, knownBase?: string): Promise<RepoBundle
 
   const skipped: RepoBundle['skipped'] = [];
   const manifests: Record<string, unknown> = {};
-  await Promise.all(
-    index.manifests.map(async (file) => {
-      const read = await readJson(`${base}/${file}`, MANIFEST_TIMEOUT_MS, `manifest ${file}`);
-      if (read.error) {
-        skipped.push({ file, reason: read.error });
-        return;
-      }
-      const json = read.json;
-      const v = validateManifest(json);
-      if (!v.ok || !v.manifest) {
-        skipped.push({ file, reason: v.reason ?? 'invalid' });
-        return;
-      }
-      // The manifest is fine, this BUILD is too old for it. Skip it here rather
-      // than let every call throw at runtime.
-      const missing = missingTools(json);
-      if (missing.length) {
-        skipped.push({ file, reason: newerAppReason(missing) });
-        return;
-      }
-      manifests[v.manifest.id] = json;
-    })
-  );
+  // Dedupe first: an index that repeats a file must not cost two requests.
+  const files = [...new Set(index.manifests)];
+  const allowed = files.slice(0, MAX_MANIFESTS);
+  for (const file of files.slice(MAX_MANIFESTS)) {
+    skipped.push({
+      file,
+      reason: `ignored (catalogue lists more than ${MAX_MANIFESTS} files)`,
+    });
+  }
+  await eachLimited(allowed, MANIFEST_CONCURRENCY, async (file) => {
+    const read = await readJson(`${base}/${file}`, MANIFEST_TIMEOUT_MS, `manifest ${file}`);
+    if (read.error) {
+      skipped.push({ file, reason: read.error });
+      return;
+    }
+    const json = read.json;
+    const v = validateManifest(json);
+    if (!v.ok || !v.manifest) {
+      skipped.push({ file, reason: v.reason ?? 'invalid' });
+      return;
+    }
+    // The manifest is fine, this BUILD is too old for it. Keep the manifest so
+    // the catalogue can show it as "needs a newer app" (and a future build can
+    // run it from cache), but report it as skipped and let `rebuild` leave it
+    // out of the running set.
+    const missing = missingTools(json);
+    if (missing.length) skipped.push({ file, reason: newerAppReason(missing) });
+    manifests[v.manifest.id] = json;
+  });
 
   return { base, version: index.version, changelog: index.changelog, manifests, skipped };
 }

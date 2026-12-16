@@ -2577,7 +2577,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         const shown = episodesToShow([], m);
         setSourceEpisodes(shown);
         void loadPositions(animeId).then((resume) => setResumePositions(resume)).catch(() => {});
-        throw new Error('No sources installed. Add an extension repo in Settings.');
+        throw new Error('No sources available. Open Settings → Extensions and tap Refresh catalogue.');
       }
       /**
        * THE PROBE LIST — installed sources MINUS the ones this session burned.

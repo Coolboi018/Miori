@@ -1,16 +1,10 @@
 // Per-repository manifest cache.
 //
-// The old cache was ONE merged bag of manifests plus a single index version, so
-// the app could not answer "which repository did this source come from?" or
-// "what does this repository OFFER that I have not installed?" — the two
-// questions the Extensions screen is built on. Records are now keyed by the
-// repository URL exactly as the user pasted it, because that same string is the
-// key of the install allowlist in settings; normalising one and not the other
-// would silently split a repository in two.
-//
-// A record holds EVERY validated manifest the repo shipped, installed or not.
-// Installation is policy (registry + allowlist), never storage: uninstalling a
-// source must not mean re-downloading a repository to get it back.
+// A record holds EVERY validated manifest its repository shipped. The app now
+// talks to one fixed repository (see `OFFICIAL_REPO_URL`), but keeping the
+// cache keyed by URL is what lets `loadCachedExtensions` recognise the official
+// record and drop anything an older build cached from a repository the user
+// pasted themselves.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -27,10 +21,6 @@ export interface StoredRepo {
 }
 
 const KEY = 'miori:ext:repos.v1';
-
-/** The pre-install-era cache. Read once, to seed the new one. */
-const LEGACY_MANIFESTS = 'miori:ext:manifests';
-const LEGACY_VERSION = 'miori:ext:indexVersion';
 
 export async function readRepos(): Promise<Record<string, StoredRepo>> {
   try {
@@ -62,29 +52,5 @@ export async function writeRepos(map: Record<string, StoredRepo>): Promise<void>
     await AsyncStorage.setItem(KEY, JSON.stringify(map));
   } catch {
     /* best effort — a failed write costs a warm start, never a session */
-  }
-}
-
-/**
- * The old merged cache, so an upgrade does not lose sources until the first
- * network fetch. Returns null when there is nothing worth migrating.
- */
-export async function readLegacyCache(): Promise<{
-  version: number;
-  manifests: Record<string, unknown>;
-} | null> {
-  try {
-    const raw = await AsyncStorage.getItem(LEGACY_MANIFESTS);
-    if (!raw) return null;
-    const manifests: unknown = JSON.parse(raw);
-    if (!manifests || typeof manifests !== 'object' || Array.isArray(manifests)) return null;
-    if (!Object.keys(manifests as Record<string, unknown>).length) return null;
-    const verRaw = await AsyncStorage.getItem(LEGACY_VERSION);
-    return {
-      version: verRaw ? Number(verRaw) || 0 : 0,
-      manifests: manifests as Record<string, unknown>,
-    };
-  } catch {
-    return null;
   }
 }

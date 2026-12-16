@@ -18,6 +18,7 @@ import {
   type KitsuRateStatus,
 } from '@/lib/media/kitsuEpisodes';
 import { clearKitsuArtCache } from '@/lib/media/kitsuArt';
+import { anizipRateStatus, clearAniZipEpisodeCache } from '@/lib/media/anizipEpisodes';
 import { clearPresenceArtCache } from '@/lib/presence/art';
 import {
   clearCrashJournal,
@@ -54,6 +55,7 @@ export default function DataSettings() {
   const [msg, setMsg] = useState<string | null>(null);
   const [budget, setBudget] = useState<BudgetStatus | null>(null);
   const [kitsu, setKitsu] = useState<KitsuRateStatus | null>(null);
+  const [anizip, setAnizip] = useState<KitsuRateStatus | null>(null);
   const [crashes, setCrashes] = useState<CrashEntry[] | null>(null);
 
   /**
@@ -99,6 +101,7 @@ export default function DataSettings() {
         setGw(gatewayStatus());
         setBudget(budgetStatus());
         setKitsu(kitsuRateStatus());
+        setAnizip(anizipRateStatus());
       };
       tick();
       const timer = setInterval(tick, 1000);
@@ -145,6 +148,9 @@ export default function DataSettings() {
       // fills in episode artwork and titles, so leaving it would mean "clear
       // everything" did not.
       await clearKitsuEpisodeCache();
+      // ani.zip is the second episode-art provider; clear it with Kitsu so
+      // "everything" really means everything.
+      await clearAniZipEpisodeCache();
       // The hero's poster map is the other live Kitsu cache; leaving it would
       // mean "clear everything" kept the largest art on the device.
       await clearKitsuArtCache();
@@ -153,6 +159,7 @@ export default function DataSettings() {
       setMsg('All caches cleared. Next launch will fetch everything again.');
       setBudget(budgetStatus());
       setKitsu(kitsuRateStatus());
+      setAnizip(anizipRateStatus());
     } catch {
       setMsg('Failed to clear caches');
     }
@@ -247,6 +254,20 @@ export default function DataSettings() {
         >
           <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>
             {kitsu == null ? '—' : kitsu.pausedForMs > 0 ? 'paused' : `${kitsu.usedInWindow}/min`}
+          </Text>
+        </SettingRow>
+        <SettingRow
+          label="ani.zip requests"
+          hint={
+            anizip == null
+              ? 'Episode still fallback when Kitsu has none, cached for a day.'
+              : anizip.pausedForMs > 0
+                ? `Rate limited. Paused for ${Math.ceil(anizip.pausedForMs / 1000)}s — rows keep the Kitsu art or the number chip until then.`
+                : `${anizip.usedInWindow} in the last minute. ${anizip.titles} titles known, ${anizip.withArt} of ${anizip.rows} rows have art. Last: ${anizip.last}.`
+          }
+        >
+          <Text style={{ color: color.text.secondary, fontSize: 15, fontFamily: font.semibold }}>
+            {anizip == null ? '—' : anizip.pausedForMs > 0 ? 'paused' : `${anizip.usedInWindow}/min`}
           </Text>
         </SettingRow>
         <SettingRow

@@ -500,6 +500,12 @@ export function createFilmuExtension(): Extension {
     audio: AudioLanguage = 'sub'
   ): Promise<WatchSource[]> {
     const page = await watchPageData(anilistId, ep);
+    // The dub matrix is only served by /api/sources, which needs the page's
+    // session token. Without it the dub was never actually checked — report a
+    // failure the retry path can handle instead of claiming "not dubbed".
+    if (audio === 'dub' && !page.session) {
+      throw new Error('Bingr: no session for dub lookup');
+    }
     const tokens = [...new Set(
       (page.html.match(/https:\/\/hikari\.streamrip\.fun\/p\/[A-Za-z0-9_-]+/g) ?? [])
     )];
@@ -600,7 +606,11 @@ export function createFilmuExtension(): Extension {
           const freshUrls = new Set(minted.map((s) => s.url));
           return [...minted, ...ranked.filter((s) => !freshUrls.has(s.url))];
         }
-      } catch {
+      } catch (err) {
+        // For dub there is no page source to keep. Swallowing the failure
+        // would report "no dub" for a blocked network; let the registry see
+        // the real failure so it can offer a retry.
+        if (audio === 'dub') throw err;
         /* the page source stays; Mega remains the neighbour with subs */
       }
     }

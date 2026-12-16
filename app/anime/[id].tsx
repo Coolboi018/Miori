@@ -74,6 +74,13 @@ import {
   resolveKitsuEpisodes,
   titleNames,
 } from '@/lib/media/kitsuEpisodes';
+import {
+  anizipEpisodeVersion,
+  peekAniZipArt,
+  peekAniZipEpisodes,
+  resolveAniZipEpisodes,
+} from '@/lib/media/anizipEpisodes';
+import { needsAniZip } from '@/lib/media/anizipMeta';
 import { PosterViewer } from '@/components/anime/PosterViewer';
 import { useNow } from '@/lib/ui/useNow';
 import { useIsFocusedNow } from '@/lib/ui/useIsFocusedNow';
@@ -296,6 +303,8 @@ export default function AnimeDetailScreen() {
    * keyed on it would never re-run; the counter is what says "look again".
    */
   const [kitsuVersion, setKitsuVersion] = useState(0);
+  /** ani.zip fill-in version — bumped when the fallback title lands. */
+  const [anizipVersion, setAnizipVersion] = useState(0);
 
   // --- Episodes, from the extension. Not AniList, not cached with it.
 
@@ -497,8 +506,9 @@ export default function AnimeDetailScreen() {
     // identity is constant, so without this line the memo would be correct and
     // permanently stale.
     void kitsuVersion;
-    return mergeKitsuMeta(shown, peekKitsuEpisodes(animeId));
-  }, [episodes, media, animeId, kitsuVersion]);
+    void anizipVersion;
+    return mergeKitsuMeta(shown, peekKitsuEpisodes(animeId), peekAniZipEpisodes(animeId));
+  }, [episodes, media, animeId, kitsuVersion, anizipVersion]);
 
   // Number-based episode search: "12" or "ep 12" matches episode 12;
   // a partial number like "1" matches 1, 10-19, 21, 31... (any episode whose
@@ -574,6 +584,9 @@ export default function AnimeDetailScreen() {
    */
   const kitsuTitles = useMemo(() => titleNames(media?.title), [media?.title]);
 
+  /** AniList answered and has no banner: ani.zip Fanart may fill the header. */
+  const headerBannerMissing = media != null && !media.bannerImage;
+
   /**
    * THE POSTER SHEET'S ART: AniList's largest cover, and only that.
    *
@@ -628,14 +641,24 @@ export default function AnimeDetailScreen() {
         kitsuTitles,
         media?.idMal
       ).then(() => {
-        if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
+        if (cancelled) return;
+        setKitsuVersion(kitsuEpisodeVersion(animeId));
+        const nums = visibleNums.split(',').map(Number);
+        // ani.zip is the FALLBACK: asked when Kitsu left a visible row without
+        // a still, or when AniList has no banner and its Fanart could fill the
+        // header — once per title, cached on disk for a day.
+        const needsBannerArt = headerBannerMissing && !peekAniZipArt(animeId)?.fanart;
+        if (!needsAniZip(nums, peekKitsuEpisodes(animeId)) && !needsBannerArt) return;
+        void resolveAniZipEpisodes(animeId, nums).then(() => {
+          if (!cancelled) setAnizipVersion(anizipEpisodeVersion(animeId));
+        });
       });
     }, EP_KITSU_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [animeId, visibleNums, kitsuTitles, media?.idMal]);
+  }, [animeId, visibleNums, kitsuTitles, media?.idMal, headerBannerMissing]);
 
   /**
    * Where the Watch button goes, decided by the same authority as everything
@@ -779,7 +802,12 @@ export default function AnimeDetailScreen() {
   const watchIcon = entry?.status === 'COMPLETED' || (totalEpisodes > 0 && watchedCount >= totalEpisodes)
     ? 'check'
     : 'play';
-  const banner = media ? media.bannerImage ?? media.coverImage?.extraLarge : undefined;
+  // Header art: AniList's banner -> ani.zip Fanart (16:9) -> AniList cover.
+  // `anizipVersion` is read so a late fallback landing re-renders the header.
+  void anizipVersion;
+  const banner = media
+    ? media.bannerImage || peekAniZipArt(animeId)?.fanart || media.coverImage?.extraLarge
+    : undefined;
 
   const nothingAired = nothingAiredYet(media);
   const tabs: { key: Tab; label: string; hidden?: boolean }[] = media

@@ -68,7 +68,6 @@ import { LoadingStage } from './LoadingStage';
 import { GestureSurface } from './GestureSurface';
 import {
   clampUnit,
-  sideForKind,
   sidesFor,
   type SwipeKind,
   type SwipeSide,
@@ -153,6 +152,12 @@ import {
   resolveKitsuEpisodes,
   titleNames,
 } from '@/lib/media/kitsuEpisodes';
+import {
+  anizipEpisodeVersion,
+  peekAniZipEpisodes,
+  resolveAniZipEpisodes,
+} from '@/lib/media/anizipEpisodes';
+import { needsAniZip } from '@/lib/media/anizipMeta';
 import { useQueryClient } from '@tanstack/react-query';
 import { useUserId } from '@/lib/auth/session';
 import { useListEntry, useSyncListProgress } from '@/lib/query/listEntries';
@@ -212,7 +217,13 @@ import {
   tripSource,
 } from '@/lib/player/sourceLedger';
 import { readQualityPref, saveQualityPref } from '@/lib/player/qualityPref';
-import { dropResolveCache, readResolveCache, writeResolveCache } from '@/lib/player/resolveCache';
+import {
+  dropResolveCache,
+  readDubAbsence,
+  readResolveCache,
+  writeDubAbsence,
+  writeResolveCache,
+} from '@/lib/player/resolveCache';
 import { setChromeVisible } from '@/lib/player/chromeVisibility';
 import {
   isOffline,
@@ -232,6 +243,18 @@ import { useNetworkStatus } from '@/lib/net/network';
  * repeat itself. Reset by moving to another episode, not by a retry.
  */
 const CHANGE_SOURCE_HOPS = 2;
+/**
+ * Minimum gap between failed dub checks for the same episode. A known-absent
+ * dub is remembered for minutes by `resolveCache`; this covers a network
+ * failure, where the cache deliberately has no verdict yet.
+ */
+const DUB_RETRY_COOLDOWN_MS = 3000;
+/**
+ * How long the Audio view says "Checking…" before letting the background dub
+ * check run quietly. A slow provider must not hold the label hostage; the
+ * viewer can tap Dub at any time and join the same in-flight resolve.
+ */
+const DUB_CHECK_LABEL_MS = 6000;
 
 /** Seconds between resume writes. Matches the old page; not worth churning. */
 const SAVE_EVERY = 10;
@@ -344,6 +367,16 @@ const SUBTITLE_TICK_MS = 120;
  * frame lands.
  */
 const FIRST_FRAME_TIMEOUT = 14_000;
+/**
+ * A quality change applied as an ABR ceiling (`maxResolution` only) does not
+ * call `replaceAsync`, so there is no loading stage to own its re-seat window.
+ * The ring shows at once and clears on the first post-change tick that proves
+ * frames are moving again; these bound that window so a missed tick or event
+ * cannot pin it. The short settle keeps a tick that was already in flight when
+ * the cap was written from clearing the ring before the new track exists.
+ */
+const QUALITY_HANDOFF_SETTLE_MS = 350;
+const QUALITY_HANDOFF_TIMEOUT_MS = 12_000;
 /** Allow one short native-surface remount before showing a render error. */
 const FRAME_RECOVERY_TIMEOUT = 5_000;
 
@@ -532,6 +565,18 @@ export default function LandscapePlayer() {
    * viewer has already gone back to sub must not replace the sub stream.
    */
   const audioTicketRef = useRef(0);
+  /** Last dub-check attempt for tap spam cooldown. */
+  const dubAttemptAtRef = useRef<{ ep: number; at: number }>({ ep: -1, at: 0 });
+  /**
+   * Language resolves currently on the wire, keyed `${ep}:${lang}`. The
+   * background dub check and a manual Dub tap share ONE resolve instead of
+   * scraping every provider twice.
+   */
+  const audioResolvesRef = useRef(
+    new Map<string, Promise<{ sources: WatchSource[]; failed: { id: string; reason: string }[]; at: number }>>()
+  );
+  /** Episode whose background dub check is still running, or null. */
+  const dubCheckEpRef = useRef<number | null>(null);
   /**
    * Set when the preference was dub but this episode has none: the load falls
    * back to sub, says so, and this makes the effect run the sub load once more.
@@ -549,6 +594,8 @@ export default function LandscapePlayer() {
   const [sourceEpisodes, setSourceEpisodes] = useState<EpisodeInfo[]>([]);
   const [resumePositions, setResumePositions] = useState<Record<number, number>>({});
   const [kitsuVersion, setKitsuVersion] = useState(0);
+  /** ani.zip fallback version — bumped when the fallback title lands. */
+  const [anizipVersion, setAnizipVersion] = useState(0);
   const [visibleNums, setVisibleNums] = useState('');
   const [totalEps, setTotalEps] = useState(0);
   /**
@@ -586,7 +633,12 @@ export default function LandscapePlayer() {
   // counter so a late Kitsu page landing re-merges without re-fetching.
   const episodes = useMemo<PanelEpisode[]>(() => {
     void kitsuVersion;
-    const merged = mergeKitsuMeta(sourceEpisodes, peekKitsuEpisodes(animeId));
+    void anizipVersion;
+    const merged = mergeKitsuMeta(
+      sourceEpisodes,
+      peekKitsuEpisodes(animeId),
+      peekAniZipEpisodes(animeId)
+    );
     return merged.map((e) => ({
       number: e.number,
       title: e.title,
@@ -603,6 +655,7 @@ export default function LandscapePlayer() {
     resumePositions,
     animeId,
     kitsuVersion,
+    anizipVersion,
     anilistOwnsProgress,
     anilistProgress,
   ]);
@@ -646,7 +699,12 @@ export default function LandscapePlayer() {
     if (!animeId || !epNum) return;
     let cancelled = false;
     void resolveKitsuEpisodes(animeId, [epNum], kitsuTitles, mediaDetail?.idMal).then(() => {
-      if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
+      if (cancelled) return;
+      setKitsuVersion(kitsuEpisodeVersion(animeId));
+      if (!needsAniZip([epNum], peekKitsuEpisodes(animeId))) return;
+      void resolveAniZipEpisodes(animeId, [epNum]).then(() => {
+        if (!cancelled) setAnizipVersion(anizipEpisodeVersion(animeId));
+      });
     });
     return () => {
       cancelled = true;
@@ -667,7 +725,13 @@ export default function LandscapePlayer() {
         kitsuTitles,
         mediaDetail?.idMal
       ).then(() => {
-        if (!cancelled) setKitsuVersion(kitsuEpisodeVersion(animeId));
+        if (cancelled) return;
+        setKitsuVersion(kitsuEpisodeVersion(animeId));
+        const nums = visibleNums.split(',').map(Number);
+        if (!needsAniZip(nums, peekKitsuEpisodes(animeId))) return;
+        void resolveAniZipEpisodes(animeId, nums).then(() => {
+          if (!cancelled) setAnizipVersion(anizipEpisodeVersion(animeId));
+        });
       });
     }, 200);
     return () => {
@@ -706,13 +770,22 @@ export default function LandscapePlayer() {
   const [activeSkip, setActiveSkip] = useState<{ kind: 'opening' | 'ending'; start: number; end: number } | null>(null);
   const [playing, setPlaying] = useState(false);
   /**
+   * The native player's own status is `loading` right now.
+   *
+   * The health monitor only reports a stall after its tick sees a frozen
+   * playhead, which can be a second late. `statusChange` says `loading` the
+   * moment the pipeline starts preparing — including a quality change that
+   * re-selects a track without a JS replace — so the ring can cover that gap
+   * immediately instead of following it. Cleared on the next status event.
+   */
+  const [playerLoading, setPlayerLoading] = useState(false);
+  /**
    * Whether this player screen is the one on top. Used to stop the screen from
    * staying awake on OTHER pages: the player can stay mounted in the navigation
    * stack (so its state survives), and `keepScreenOnWhilePlaying` would otherwise
    * keep the display lit while the viewer is on home/details/etc.
    */
   const focusedRef = useRef(true);
-  const [muted, setMuted] = useState(false);
   /**
    * Has the native surface actually put a frame on screen?
    *
@@ -1439,8 +1512,56 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     setResumeSettled(true);
   }, [player, animeId, epNum, readHealth, showCueAt]);
 
+  /**
+   * A quality change that re-seats the track without a new source
+   * (`maxResolution` write only). `startingPlayback` belongs to `replaceAsync`
+   * and clears on the old item's frame, so the gapless path needs its own ring
+   * state; otherwise the blank/paused window while the decoder picks the new
+   * rung has no feedback. Cleared by a post-change moving tick, a new first
+   * frame, error, a real open, or its own bounded timeout.
+   */
+  const [qualityPreparing, setQualityPreparing] = useState(false);
+  const qualityHandoffRef = useRef(0);
+  const qualityHandoffAtRef = useRef(0);
+  const qualityHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelQualityHandoff = useCallback(() => {
+    qualityHandoffRef.current += 1;
+    qualityHandoffAtRef.current = 0;
+    if (qualityHandoffTimerRef.current) {
+      clearTimeout(qualityHandoffTimerRef.current);
+      qualityHandoffTimerRef.current = null;
+    }
+    setQualityPreparing(false);
+  }, []);
+  const beginQualityHandoff = useCallback(() => {
+    // A viewer who paused did not ask for playback; showing a ring over a
+    // paused frame would be a lie.
+    if (!desiredPlayingRef.current) return;
+    qualityHandoffRef.current += 1;
+    const token = qualityHandoffRef.current;
+    qualityHandoffAtRef.current = Date.now();
+    if (qualityHandoffTimerRef.current) clearTimeout(qualityHandoffTimerRef.current);
+    qualityHandoffTimerRef.current = setTimeout(() => {
+      if (qualityHandoffRef.current !== token) return;
+      qualityHandoffRef.current += 1;
+      qualityHandoffAtRef.current = 0;
+      qualityHandoffTimerRef.current = null;
+      setQualityPreparing(false);
+    }, QUALITY_HANDOFF_TIMEOUT_MS);
+    setQualityPreparing(true);
+  }, []);
+  useEffect(
+    () => () => {
+      if (qualityHandoffTimerRef.current) clearTimeout(qualityHandoffTimerRef.current);
+    },
+    []
+  );
+
   const onFirstFrame = useCallback(() => {
     firstFrameRef.current = true;
+    // A ceiling-only quality re-seat can render a fresh first frame without a
+    // replace; that frame is the end of the quality handoff window.
+    if (qualityHandoffAtRef.current !== 0) cancelQualityHandoff();
     setFirstFrame(true);
     clearFrameWatchdog();
     // THE PICTURE IS BACK, so the failing stretch is over. The action count and
@@ -1617,7 +1738,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the playhead backwards, the loop this file already documents.
     pendingSeek.current = null;
     applyResumePosition(resumeAt);
-  }, [applyResumePosition, clearFrameWatchdog, player, animeId, loadResumeOnce, showCueAt, bumpLedger]);
+  }, [applyResumePosition, clearFrameWatchdog, player, animeId, loadResumeOnce, showCueAt, bumpLedger, cancelQualityHandoff]);
 
   /**
    * Engine/decoder/buffer profile, resolved ONCE per mount.
@@ -1989,6 +2110,19 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * health monitor's tick rests on for its own stall clock.
    */
   const [seekPending, setSeekPending] = useState(false);
+  /**
+   * THE GAP BETWEEN "THE STAGE IS GONE" AND "PLAYBACK IS RUNNING".
+   *
+   * The load stage owns the frame until the first rendered frame, then drops.
+   * On some replaces the pipeline is not playing yet at that instant (it is
+   * still preparing the new item), so `playing` is false and no health verdict
+   * exists yet — leaving the transport's play button over a black frame.
+   * This is true only for the actual media open, and only until playback is
+   * proven by `playing` or a moving clock. It feeds `buffering` below; the
+   * stage still masks the ring while it is up. Bounded so a missed event can
+   * never pin the ring forever.
+   */
+  const [startingPlayback, setStartingPlayback] = useState(false);
   /** When the spinner's seek was issued. Read by the `timeUpdate` listener:
    *  a tick ALREADY in flight when the seek dispatched (the event interval
    *  is 0.5s and the pipeline does not stop mid-interval) must not clear
@@ -2368,6 +2502,20 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // THE LANGUAGE THIS ATTEMPT IS FOR, read once. Sub is the default; a dub
     // preference is honoured but never assumed to exist.
     const wantAudio = audioRef.current;
+    // A remembered "no dub" skips the whole provider walk and falls straight
+    // back to sub with the same sentence the switch would have shown.
+    if (wantAudio === 'dub') {
+      const knownAbsent = readDubAbsence(animeId, epNum);
+      if (knownAbsent) {
+        audioRef.current = 'sub';
+        setAudio('sub');
+        setDubState('unavailable');
+        setAudioNotice(knownAbsent);
+        loadBusyRef.current = false;
+        setAudioFallback((n) => n + 1);
+        return;
+      }
+    }
     setError(null);
     errorRef.current = null;
     // The previous attempt's engine message must not survive into the next one,
@@ -2671,7 +2819,16 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           const resume = await loadPositions(animeId);
           setSourceEpisodes(shown);
           setResumePositions(resume);
-          const mergedShown = mergeKitsuMeta(shown, peekKitsuEpisodes(animeId));
+          const kitsuMeta = peekKitsuEpisodes(animeId);
+          if (needsAniZip(shown.map((e) => e.number), kitsuMeta)) {
+            await resolveAniZipEpisodes(animeId, shown.map((e) => e.number));
+            if (mountedRef.current) setAnizipVersion(anizipEpisodeVersion(animeId));
+          }
+          const mergedShown = mergeKitsuMeta(
+            shown,
+            peekKitsuEpisodes(animeId),
+            peekAniZipEpisodes(animeId)
+          );
           const art = mergedShown.find((e) => e.number === epNum)?.poster ?? '';
           if (art) {
             // The still WINS when there is one: it is the EPISODE, not the
@@ -2795,6 +2952,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         wantAudio === 'dub' &&
         audioRef.current === 'dub'
       ) {
+        writeDubAbsence(animeId, epNum, e.message);
         audioRef.current = 'sub';
         setAudio('sub');
         setDubState('unavailable');
@@ -2829,6 +2987,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // A new episode is a new set of providers: what the last one knew about its
   // dub must not leak into the badge or the Audio view of this one.
   useEffect(() => {
+    // A switch or dub check from the previous episode must not land on this
+    // one: bump the ticket (stale callbacks bail) and drop the busy spinner.
+    audioTicketRef.current += 1;
+    audioBusyRef.current = null;
+    setAudioBusy(null);
+    dubCheckEpRef.current = null;
     setDubState('unknown');
     setAudioNotice(null);
   }, [epNum]);
@@ -2852,6 +3016,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // would otherwise get a cache entry the switch never reads.
       const wantAudio = audioRef.current;
       if (readResolveCache(animeId, next, wantAudio)) return;
+      // A dub already known absent is not re-scraped for a prefetch.
+      if (wantAudio === 'dub' && readDubAbsence(animeId, next)) return;
       const m = mediaDetail ?? queryClient.getQueryData<MediaDetail>(qk.media(animeId));
       if (!m) return;
       try {
@@ -3446,7 +3612,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         try {
           // A pick that cannot be resolved THIS commit leaves the ceiling where
           // it is; only Auto (`sel == null`) has a definite answer to write.
-          if (picked || sel == null) player.maxResolution = cap;
+          if (picked || sel == null) {
+            const changed =
+              (player.maxResolution?.height ?? null) !== (cap?.height ?? null);
+            player.maxResolution = cap;
+            if (changed) beginQualityHandoff();
+          }
         } catch {
           /* the native player may already be released */
         }
@@ -3458,7 +3629,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // rung, `null` for Auto, which is the one write that makes the item the
       // viewer is already watching stop being capped.
       try {
-        player.maxResolution = ceilingOnly ? capFor(picked) : null;
+        const nextCap = ceilingOnly ? capFor(picked) : null;
+        const changed =
+          (player.maxResolution?.height ?? null) !== (nextCap?.height ?? null);
+        player.maxResolution = nextCap;
+        if (changed) beginQualityHandoff();
       } catch {
         /* the native player may already be released */
       }
@@ -3692,6 +3867,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // SEE `openInFlightRef`: from this instant the engine's errors belong to
     // the item being replaced, not to this one.
     openInFlightRef.current = true;
+    // A full open owns the frame from here: any ceiling-handoff ring belongs
+    // to the item being replaced, not to the one arriving.
+    cancelQualityHandoff();
+    // The stage covers the replace; this covers the moment after the stage
+    // drops while the pipeline still has not started playing.
+    setStartingPlayback(true);
     void player
       .replaceAsync(source)
       .then(() => {
@@ -3797,6 +3978,35 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // otherwise every speed change would re-resolve the episode.
   const speedRef = useRef(speed);
   speedRef.current = speed;
+
+  /**
+   * Playback has begun (or the item failed): the startup ring is done.
+   * `firstFrame` is required before `playing` counts, because the previous
+   * item's `playing` can still be true for a render after a replace starts.
+   * Until the new picture exists the stage masks the ring anyway.
+   */
+  useEffect(() => {
+    if (!startingPlayback) return;
+    // A tick from the item being replaced is not proof of the new picture;
+    // `openInFlightRef` stays true until `replaceAsync` settles. Without this
+    // guard a same-source quality reload could take the old item's timeUpdate
+    // (same player, old playhead > 0.5s), clear the ring and drop the stage
+    // over a black frame.
+    if (
+      error ||
+      (playbackProgress && !openInFlightRef.current) ||
+      (firstFrame && playing)
+    ) {
+      setStartingPlayback(false);
+    }
+  }, [startingPlayback, firstFrame, playing, playbackProgress, error]);
+
+  /** The same bound as the first-frame watchdog: a missed event cannot pin the ring. */
+  useEffect(() => {
+    if (!startingPlayback) return;
+    const id = setTimeout(() => setStartingPlayback(false), FIRST_FRAME_TIMEOUT);
+    return () => clearTimeout(id);
+  }, [startingPlayback]);
 
   /**
    * A NEW EPISODE STARTS THE LADDER OVER, and lifts the ABR ceiling with it.
@@ -3930,10 +4140,28 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           positionRef.current = skipTarget;
           pushPresence(player.playing);
         }
-        if (p.currentTime > 0.5) {
+        // A tick from the item being replaced (same player, same URL family on
+        // a quality reload) is NOT proof of the arriving picture. `replaceAsync`
+        // is still in flight until it settles, so leave progress/frame evidence
+        // alone in that window; otherwise the old playhead drops the stage and
+        // clears the startup ring over a black frame.
+        if (p.currentTime > 0.5 && !openInFlightRef.current) {
           playedRef.current = true;
           playbackProgressRef.current = true;
           setPlaybackProgress(true);
+        }
+
+        // THE QUALITY HANDOFF'S END. A ceiling-only quality change has no
+        // replace and no loading stage. Once a tick lands after the short
+        // in-flight settle window, with the player ready and playing, frames
+        // are moving at the new rung; the ring comes down.
+        if (
+          qualityHandoffAtRef.current !== 0 &&
+          player.playing &&
+          player.status === 'readyToPlay' &&
+          Date.now() - qualityHandoffAtRef.current >= QUALITY_HANDOFF_SETTLE_MS
+        ) {
+          cancelQualityHandoff();
         }
 
         // THE BACKSTOP for the timeline's settle flag. `resumeSettled` should
@@ -4039,6 +4267,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
     subs.push(
       player.addListener('statusChange', (p) => {
+        setPlayerLoading((prev) => {
+          const next = p.status === 'loading';
+          return prev === next ? prev : next;
+        });
         if (p.status === 'readyToPlay') {
           // ══════════════════════════════════════════════════════════════════
           // THE RESUME SEEK RUNS EXACTLY ONCE PER MEDIA ITEM.
@@ -4282,7 +4514,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       clearInterval(cueTimer);
       for (const s of subs) s.remove();
     };
-  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance]);
+  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance, cancelQualityHandoff]);
 
   // Everything that is per-MEDIA-ITEM rather than per-episode, cleared in one
   // place. Two effects used to reset `playedRef` and `autoSkippedOpening`
@@ -4672,7 +4904,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           // rendition is never dropped. This is what a real player does when
           // you pick a quality — the picture simply re-seats itself.
           try {
-            player.maxResolution = capFor(variantsRef.current[src]?.[v]);
+            const nextCap = capFor(variantsRef.current[src]?.[v]);
+            const changed =
+              (player.maxResolution?.height ?? null) !== (nextCap?.height ?? null);
+            player.maxResolution = nextCap;
+            if (changed) beginQualityHandoff();
           } catch {
             /* the native player may already be released */
           }
@@ -4687,7 +4923,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       }
       setMenu(null);
     },
-    [player, gatherVariants, animeId, resetAutoRecovery, resumeAt]
+    [player, gatherVariants, animeId, resetAutoRecovery, resumeAt, beginQualityHandoff]
   );
 
   /**
@@ -4843,6 +5079,63 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * A preference is persisted only when a switch LANDS. Writing it up front
    * would turn one unavailable dub into tomorrow's broken default.
    */
+  const resolveLanguageList = useCallback(
+    async (
+      targetEp: number,
+      lang: AudioLanguage,
+      onFirst?: () => void
+    ): Promise<{ sources: WatchSource[]; failed: { id: string; reason: string }[]; at: number }> => {
+      const hit = readResolveCache(animeId, targetEp, lang);
+      if (hit) return hit;
+      const key = `${targetEp}:${lang}`;
+      // A resolve already on the wire for this episode and language is joined,
+      // not repeated: the background dub check and a Dub tap are ONE scrape.
+      const running = audioResolvesRef.current.get(key);
+      if (running) return running;
+      const m =
+        mediaDetailRef.current ?? queryClient.getQueryData<MediaDetail>(qk.media(animeId));
+      if (!m) throw new Error('Could not switch audio.');
+      const reg = createRegistry();
+      if (!reg.length) throw new Error('No sources available.');
+      // Same ordering opinion as a normal load: a host this session has
+      // written off is not asked again unless it is all there is.
+      const liveReg = reg.filter((e) => !isSourceSkipped(e.id));
+      let probeReg = liveReg.length ? liveReg : reg;
+      // For dub, prefer the providers that declare a dub capability. A provider
+      // without it can never answer a dub request; asking it just adds its
+      // timeout to the wait. If none declare dub, fall back to asking all.
+      if (lang === 'dub') {
+        const dubReg = probeReg.filter((e) => e.capabilities?.dub === true);
+        if (dubReg.length) probeReg = dubReg;
+      }
+      let job: Promise<{ sources: WatchSource[]; failed: { id: string; reason: string }[]; at: number }>;
+      job = (async () => {
+        const r = await resolveEpisode(
+          probeReg,
+          animeId,
+          targetEp,
+          m.idMal ?? null,
+          {
+            titles: [m.title?.romaji, m.title?.english].filter(
+              (t): t is string => !!t && t.length >= 3
+            ),
+            audio: lang,
+          },
+          onFirst
+        );
+        writeResolveCache(animeId, targetEp, r.sources, r.failed ?? [], lang);
+        return { sources: r.sources, failed: r.failed ?? [], at: Date.now() };
+      })();
+      audioResolvesRef.current.set(key, job);
+      try {
+        return await job;
+      } finally {
+        if (audioResolvesRef.current.get(key) === job) audioResolvesRef.current.delete(key);
+      }
+    },
+    [animeId, queryClient]
+  );
+
   const onPickAudio = useCallback(
     (key: string) => {
       const next: AudioLanguage = key === 'dub' ? 'dub' : 'sub';
@@ -4854,35 +5147,28 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // load generation would not know about this attempt, and two writers on
       // `sources` is the race this whole design avoids.
       if (audioBusyRef.current || loadBusyRef.current) return;
-      const ticket = ++audioTicketRef.current;
       const targetEp = epNumRef.current;
+      if (next === 'dub') {
+        const knownAbsent = readDubAbsence(animeId, targetEp);
+        if (knownAbsent) {
+          setDubState('unavailable');
+          setAudioNotice(knownAbsent);
+          return;
+        }
+        const last = dubAttemptAtRef.current;
+        if (last.ep === targetEp && Date.now() - last.at < DUB_RETRY_COOLDOWN_MS) return;
+      }
+      const ticket = ++audioTicketRef.current;
       audioBusyRef.current = next;
       setAudioBusy(next);
       setAudioNotice(null);
-      if (next === 'dub') setDubState('checking');
+      if (next === 'dub') {
+        dubAttemptAtRef.current = { ep: targetEp, at: Date.now() };
+        setDubState('checking');
+      }
       void (async () => {
         try {
-          let cached = readResolveCache(animeId, targetEp, next);
-          if (!cached) {
-            const m =
-              mediaDetailRef.current ??
-              queryClient.getQueryData<MediaDetail>(qk.media(animeId));
-            if (!m) throw new Error('Could not switch audio.');
-            const reg = createRegistry();
-            if (!reg.length) throw new Error('No sources available.');
-            // Same ordering opinion as a normal load: a host this session has
-            // written off is not asked again unless it is all there is.
-            const liveReg = reg.filter((e) => !isSourceSkipped(e.id));
-            const probeReg = liveReg.length ? liveReg : reg;
-            const r = await resolveEpisode(probeReg, animeId, targetEp, m.idMal ?? null, {
-              titles: [m.title?.romaji, m.title?.english].filter(
-                (t): t is string => !!t && t.length >= 3
-              ),
-              audio: next,
-            });
-            writeResolveCache(animeId, targetEp, r.sources, r.failed ?? [], next);
-            cached = { sources: r.sources, failed: r.failed ?? [], at: Date.now() };
-          }
+          const cached = await resolveLanguageList(targetEp, next);
           // A switch the viewer has already left (another pick, another
           // episode) must not replace what they are watching now.
           if (
@@ -4892,7 +5178,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           ) {
             return;
           }
-          setSetting('player.audio', next);
+          try {
+            setSetting('player.audio', next);
+          } catch {
+            /* the switch still works this session; only the saved default failed */
+          }
           audioRef.current = next;
           setAudio(next);
           if (next === 'dub') setDubState('available');
@@ -4924,12 +5214,28 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           refreshedRef.current = new Set();
           setMenu(null);
         } catch (e) {
-          if (!mountedRef.current || ticket !== audioTicketRef.current) return;
-          if (next === 'dub') setDubState('unavailable');
-          setAudioNotice(
-            e instanceof Error && e.message ? e.message : 'Could not switch audio.'
-          );
+          if (
+            !mountedRef.current ||
+            ticket !== audioTicketRef.current ||
+            epNumRef.current !== targetEp
+          ) {
+            return;
+          }
+          const message =
+            e instanceof Error && e.message ? e.message : 'Could not switch audio.';
+          if (next === 'dub') {
+            if (e instanceof NoSourcesError && e.absent) {
+              setDubState('unavailable');
+              writeDubAbsence(animeId, targetEp, message);
+            } else {
+              // A retryable failure (network, timeout) is not a verdict that the
+              // dub does not exist: let the next open/tap check again instead of
+              // leaving the row stuck on "Checking…" forever.
+              setDubState('unknown');
+            }
+          }
           // Nothing changed: the language and the stream stay as they were.
+          setAudioNotice(message);
         } finally {
           if (ticket === audioTicketRef.current) {
             audioBusyRef.current = null;
@@ -4938,8 +5244,97 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         }
       })();
     },
-    [animeId, queryClient, armResume]
+    [animeId, resolveLanguageList, armResume]
   );
+
+  /**
+   * LAZY DUB CHECK — once per episode, when the Audio view opens.
+   *
+   * Real players list only the audio tracks that exist, so the row must know
+   * before the viewer taps it. This asks once in the background, sharing the
+   * switch's single-flight guard (`audioBusyRef`), the positive resolve cache
+   * and the negative absence cache; a failed network check is cooled down by
+   * `dubAttemptAtRef`. Opening or re-opening the view cannot spam providers.
+   */
+  useEffect(() => {
+    if (menu !== 'audio' || audio !== 'sub' || dubState !== 'unknown') return;
+    if (audioBusyRef.current || loadBusyRef.current) return;
+    const targetEp = epNum;
+    // A background check already running for this episode: do not restart it
+    // (the label timeout may have set dubState back to unknown).
+    if (dubCheckEpRef.current === targetEp) return;
+    if (readResolveCache(animeId, targetEp, 'dub')) {
+      setDubState('available');
+      return;
+    }
+    const knownAbsent = readDubAbsence(animeId, targetEp);
+    if (knownAbsent) {
+      setDubState('unavailable');
+      setAudioNotice(knownAbsent);
+      return;
+    }
+    const last = dubAttemptAtRef.current;
+    if (last.ep === targetEp && Date.now() - last.at < DUB_RETRY_COOLDOWN_MS) return;
+    const ticket = ++audioTicketRef.current;
+    dubAttemptAtRef.current = { ep: targetEp, at: Date.now() };
+    dubCheckEpRef.current = targetEp;
+    setDubState('checking');
+    // Stop saying "Checking…" after a short cap. The resolve keeps running
+    // quietly; the row returns to its normal hint and the viewer can tap Dub
+    // at any time (the tap joins the same in-flight resolve).
+    const labelTimer = setTimeout(() => {
+      if (!mountedRef.current || ticket !== audioTicketRef.current) return;
+      if (epNumRef.current !== targetEp) return;
+      setDubState((s) => (s === 'checking' ? 'unknown' : s));
+    }, DUB_CHECK_LABEL_MS);
+    void (async () => {
+      try {
+        // First provider with a dub row ends the visible check immediately;
+        // the full list still lands in the cache for the actual switch.
+        await resolveLanguageList(targetEp, 'dub', () => {
+          if (
+            !mountedRef.current ||
+            ticket !== audioTicketRef.current ||
+            epNumRef.current !== targetEp
+          ) {
+            return;
+          }
+          setDubState('available');
+        });
+        clearTimeout(labelTimer);
+        if (dubCheckEpRef.current === targetEp) dubCheckEpRef.current = null;
+        if (
+          !mountedRef.current ||
+          ticket !== audioTicketRef.current ||
+          epNumRef.current !== targetEp
+        ) {
+          return;
+        }
+        setDubState('available');
+      } catch (e) {
+        clearTimeout(labelTimer);
+        if (dubCheckEpRef.current === targetEp) dubCheckEpRef.current = null;
+        if (
+          !mountedRef.current ||
+          ticket !== audioTicketRef.current ||
+          epNumRef.current !== targetEp
+        ) {
+          return;
+        }
+        const message =
+          e instanceof Error && e.message ? e.message : 'Could not check dub.';
+        if (e instanceof NoSourcesError && e.absent) {
+          writeDubAbsence(animeId, targetEp, message);
+          setDubState('unavailable');
+        } else {
+          // Retryable failure: back to unknown so reopening the view checks
+          // again (the cooldown still guards against tap spam).
+          setDubState('unknown');
+        }
+        setAudioNotice(message);
+      }
+    })();
+  }, [menu, audio, dubState, epNum, animeId, resolveLanguageList]);
 
   // -------------------------------------------------------------------------
   // The buffer monitor
@@ -5766,31 +6161,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     setLocked(next);
   }, [locked, pokeControls]);
 
-  const onMute = useCallback(() => {
-    // Same rule as `onToggleLock`: the updater used to hold the restore path,
-    // and a store write in there can land during render.
-    const next = !muted;
-    // UNMUTING AT 0% WOULD BE SILENT. The volume swipe below can leave the
-    // player at zero, and a mute button that appears to do nothing is a bug
-    // report. Coming out of mute at silence restores the last audible level
-    // (never below 20%), and says so through the same HUD the swipe uses.
-    // `volumeRef` / `lastAudibleRef` are declared below; a closure may read
-    // them, and by the time a tap can arrive they exist.
-    if (muted && readVolume() === 0) {
-      const restored = Math.max(0.2, lastAudibleRef.current);
-      // The same write the swipe makes, so the readout, the phone and the
-      // stream cannot disagree about the level the mute cycle restored.
-      setVolume(restored);
-      commitVolume();
-      if (usingDeviceVolume()) player.volume = 1;
-      showSideHud('volume', restored, sideForKind(swipeSides, 'volume'));
-      scheduleSideHudHide();
-    }
-    player.muted = next;
-    setMuted(next);
-    // `swipeSides` decides which edge the restored-volume readout draws on.
-  }, [muted, player, swipeSides]);
-
   // -------------------------------------------------------------------------
   // Vertical swipe — volume (one half) and brightness (the other)
   // -------------------------------------------------------------------------
@@ -5874,7 +6244,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // at any volume, so without this the gesture reads as doing nothing.
         if (value > 0 && player.muted) {
           player.muted = false;
-          setMuted(false);
         }
       } else {
         // Throttled and trailing inside the module — a per-frame native write is
@@ -6736,8 +7105,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the stage owns the frame then (`buffering && !loadStageUp` at the call
     // site) — the same masking the old expression relied on.
     (transition === 'seeking' ||
+      startingPlayback ||
       health.kind === 'rebuffering' ||
-      health.kind === 'stalled') &&
+      health.kind === 'stalled' ||
+      playerLoading ||
+      qualityPreparing) &&
     !error &&
     !offline;
 
@@ -6788,6 +7160,16 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         bottomOffset={barHeight}
         topOffset={chromeTop}
         sideInset={sideInset}
+        // Subtitles belong to a picture. While the stage covers the frame, or
+        // the new item has no frame yet, or the pipeline is preparing, they
+        // must not draw over black/paused video.
+        hidden={
+          loadStageUp ||
+          !pictureUp ||
+          startingPlayback ||
+          playerLoading ||
+          (qualityPreparing && desiredPlayingRef.current)
+        }
       />
 
       {/* A scrim only while the chrome is up, so the title and timeline stay
@@ -6895,8 +7277,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         hasSubs={tracks.length > 0}
         audioLabel={audio === 'dub' ? 'Dub' : 'Sub'}
         onMenu={setMenu}
-        onMute={onMute}
-        muted={muted}
         insets={insets}
         onMeasure={onBarMeasure}
         initialTrackWidth={trackWidthRef.current}
@@ -7032,8 +7412,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         onClose={onClosePanel}
         insets={insets}
         onVisibleNumbers={handleVisibleNumbers}
-        audio={audio}
-        dubState={dubState}
       />
 
       {error ? (

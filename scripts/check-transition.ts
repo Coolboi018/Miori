@@ -164,6 +164,36 @@ check(
   'the stage masks the ring, and nothing else may hide it — the ring is the only feedback a rendered frame gets'
 );
 check(
+  'the startup gap after the stage drops shows the buffering ring',
+  /openInFlightRef\.current = true;[\s\S]{0,260}?setStartingPlayback\(true\);\s*void player\s*\.replaceAsync\(source\)/.test(
+    screen
+  ) &&
+    /\(transition === 'seeking' \|\|\s*startingPlayback \|\|\s*health\.kind === 'rebuffering'/.test(screen) &&
+    /playbackProgress && !openInFlightRef\.current/.test(screen) &&
+    /setTimeout\(\(\) => setStartingPlayback\(false\), FIRST_FRAME_TIMEOUT\)/.test(screen),
+  'the load stage covers the replace, but a black frame after it drops needs the same ring as a rebuffer — without treating the previous item\'s stale playing flag as proof or letting a missed event pin it forever'
+);
+check(
+  'native loading shows the ring immediately and hides subtitles over a blank frame',
+  /const \[playerLoading, setPlayerLoading\] = useState\(false\)/.test(screen) &&
+    /p\.status === 'loading'/.test(screen) &&
+    /health\.kind === 'stalled' \|\|\s*playerLoading \|\|\s*qualityPreparing\)/.test(screen) &&
+    /hidden=\{[\s\S]{0,200}?loadStageUp \|\|[\s\S]{0,120}?!pictureUp \|\|[\s\S]{0,120}?startingPlayback \|\|[\s\S]{0,120}?playerLoading \|\|[\s\S]{0,120}?qualityPreparing/.test(
+      screen
+    ),
+  'a loading status that waits for the 1Hz health tick leaves a paused glyph over a black frame, and subtitles over black are the clearest wrong-state signal'
+);
+check(
+  'gapless quality changes own a ring window and stale ticks cannot dismiss it',
+  /const \[qualityPreparing, setQualityPreparing\] = useState\(false\)/.test(screen) &&
+    /if \(changed\) beginQualityHandoff\(\)/.test(screen) &&
+    /qualityHandoffAtRef\.current !== 0 &&[\s\S]{0,180}?QUALITY_HANDOFF_SETTLE_MS/.test(screen) &&
+    /if \(p\.currentTime > 0\.5 && !openInFlightRef\.current\)/.test(screen) &&
+    /cancelQualityHandoff\(\);\s*\/\/ The stage covers the replace|setStartingPlayback\(true\)/.test(screen) &&
+    /QUALITY_HANDOFF_TIMEOUT_MS/.test(screen),
+  'a ceiling-only pick never calls replaceAsync, and a same-player quality reload can take the old item\'s tick; without both guards the blank window stays unmarked or the stage drops early'
+);
+check(
   'ONE OPEN PER TRANSITION — a rung that arrives on its own never re-opens the attempt',
   /const sameSource = committedSourceRef\.current === s;/.test(screen) &&
     /if \(sameAttempt && sameSource\)/.test(screen) &&

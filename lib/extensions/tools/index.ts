@@ -103,10 +103,10 @@ export const cryptoTools: Record<string, ToolFn> = {
   'anikoto-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => anikotoFlow(anilistId, ep, idMal, hint),
   'anikoto-match': (anilistId: number, idMal?: number | null, hint?: any) => anikotoMatch(anilistId, idMal, hint),
   'anikoto-episodes': (anilistId: number, idMal?: number | null, hint?: any) => anikotoEpisodes(anilistId, idMal, hint),
-  'zoko-flow': (anilistId: number, ep: number, idMal?: number | null) => zokoFlow(anilistId, ep, idMal),
+  'zoko-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => zokoFlow(anilistId, ep, idMal, hint),
   'zoko-match': (anilistId: number, idMal?: number | null) => zokoMatch(anilistId, idMal),
   'zoko-episodes': (anilistId: number, idMal?: number | null) => zokoEpisodes(anilistId, idMal),
-  'anipm-flow': (anilistId: number, ep: number, idMal?: number | null) => anipmFlow(anilistId, ep, idMal),
+  'anipm-flow': (anilistId: number, ep: number, idMal?: number | null, hint?: any) => anipmFlow(anilistId, ep, idMal, hint),
   'anipm-match': (anilistId: number, idMal?: number | null) => anipmMatch(anilistId, idMal),
   'anipm-episodes': (anilistId: number, idMal?: number | null) => anipmEpisodes(anilistId, idMal),
   /**

@@ -15,16 +15,25 @@ export async function zokoEpisodes(anilistId: number, idMal?: number | null): Pr
   return eps;
 }
 
-export async function zokoFlow(anilistId: number, ep: number, idMal?: number | null): Promise<any> {
+export async function zokoFlow(
+  anilistId: number,
+  ep: number,
+  idMal?: number | null,
+  hint?: any
+): Promise<any> {
   const ext = createZokoExtension();
   // Skip match(): resolve() does the real work and the registry handles failures.
-  const srcs = await ext.resolve(anilistId, ep, idMal ?? null);
-  if (!srcs.length) throw new Error('Zoko: no sources');
+  const srcs = await ext.resolve(anilistId, ep, idMal ?? null, hint);
+  if (!srcs.length) {
+    if (hint?.audio === 'dub') return [];
+    throw new Error('Zoko: no sources');
+  }
   return srcs.map((s) => ({
     url: s.url,
     container: s.container,
     headers: s.headers,
     quality: s.quality,
+    audio: s.audio,
     subtitles: s.subtitles,
     intro: s.intro,
     outro: s.outro,

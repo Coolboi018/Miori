@@ -27,7 +27,6 @@ import { ActivityRing } from './Chrome';
 import type { EdgeInsets } from 'react-native-safe-area-context';
 import { font, radii } from '@/lib/ui/tokens';
 import { formatEpisodeNumber } from '@/lib/player/format';
-import type { AudioLanguage } from '@/lib/extensions/types';
 import { SURFACE } from './playerStyles';
 
 export interface PanelEpisode {
@@ -56,8 +55,6 @@ export const EpisodePanel = memo(function EpisodePanel({
   insets,
   onVisibleNumbers,
   loading,
-  audio = 'sub',
-  dubState = 'unknown',
 }: {
   visible: boolean;
   episodes: PanelEpisode[];
@@ -76,10 +73,6 @@ export const EpisodePanel = memo(function EpisodePanel({
    * viewer must not be given while a resolve is in flight.
    */
   loading?: boolean;
-  /** Language currently playing. */
-  audio?: AudioLanguage;
-  /** What the last dub attempt learned. `unavailable` fades the DUB chip. */
-  dubState?: 'unknown' | 'checking' | 'available' | 'unavailable';
 }) {
   const anim = useRef(new Animated.Value(0)).current;
   /**
@@ -186,33 +179,6 @@ export const EpisodePanel = memo(function EpisodePanel({
       >
         <View style={styles.header}>
           <Text style={styles.heading}>Episodes</Text>
-          {/* An INDICATOR, not a switch: it says what is playing and whether a
-              dub is known to exist. Changing language is the Audio view's job
-              (a deliberate two-tap decision, not a stray tap on a list). */}
-          <View style={styles.audioRow} accessibilityLabel={`Audio: ${audio === 'dub' ? 'dub' : 'sub'}`}>
-            <View style={[styles.audioChip, audio === 'sub' ? styles.audioChipOn : null]}>
-              <Text style={[styles.audioChipText, audio === 'sub' ? styles.audioChipTextOn : null]}>
-                SUB
-              </Text>
-            </View>
-            <View
-              style={[
-                styles.audioChip,
-                audio === 'dub' ? styles.audioChipOn : null,
-                audio !== 'dub' && dubState === 'unavailable' ? styles.audioChipOff : null,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.audioChipText,
-                  audio === 'dub' ? styles.audioChipTextOn : null,
-                  audio !== 'dub' && dubState === 'unavailable' ? styles.audioChipTextOff : null,
-                ]}
-              >
-                DUB
-              </Text>
-            </View>
-          </View>
           <Pressable
             onPress={onClose}
             hitSlop={10}

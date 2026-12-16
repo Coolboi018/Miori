@@ -19,6 +19,7 @@
 // Same rips = same episode content; NOT new provider diversity (scrapper.md).
 
 import type {
+  AudioLanguage,
   EpisodeInfo,
   Extension,
   ExtensionMatch,
@@ -139,32 +140,61 @@ async function fetchEmbed(url: string): Promise<string> {
 function embedCandidates(
   malId: number | null | undefined,
   anilistId: number,
-  ep: number
+  ep: number,
+  audio: AudioLanguage
 ): string[] {
   const e = Math.max(1, Math.floor(ep));
+  // The stream path ends in the language: /sub or /dub. Verified live: a dub
+  // page returns a different master than the sub page.
+  const lang = audio === 'dub' ? 'dub' : 'sub';
   const out: string[] = [];
-  if (malId && malId > 0) out.push(`${ZOKO_ORIGIN}/stream/mal/${malId}/${e}/sub`);
-  if (anilistId > 0) out.push(`${ZOKO_ORIGIN}/stream/ani/${anilistId}/${e}/sub`);
+  if (malId && malId > 0) out.push(`${ZOKO_ORIGIN}/stream/mal/${malId}/${e}/${lang}`);
+  if (anilistId > 0) out.push(`${ZOKO_ORIGIN}/stream/ani/${anilistId}/${e}/${lang}`);
   return out;
 }
 
+/**
+ * Find the player config for one language.
+ *
+ * `null` means a page loaded and carried no player for this language (not
+ * dubbed) — a network failure throws instead, so a blocked connection can
+ * never read as "no dub".
+ */
 async function resolveConfig(
   malId: number | null | undefined,
   anilistId: number,
-  ep: number
-): Promise<{ config: ZokoConfig; embedUrl: string }> {
-  for (const url of embedCandidates(malId, anilistId, ep)) {
+  ep: number,
+  audio: AudioLanguage
+): Promise<{ config: ZokoConfig; embedUrl: string } | null> {
+  let loaded = false;
+  let parseError: unknown = null;
+  let lastError: unknown = null;
+  for (const url of embedCandidates(malId, anilistId, ep, audio)) {
     try {
       const html = await fetchEmbed(url);
+      loaded = true;
       const m = html.match(/window\.__P="([^"]+)"/);
       if (!m) continue;
-      const config = decodeZokoBlob(m[1]);
+      let config: ReturnType<typeof decodeZokoBlob>;
+      try {
+        config = decodeZokoBlob(m[1]);
+      } catch (e) {
+        parseError = e;
+        continue;
+      }
       if (config?.src) return { config, embedUrl: url };
-    } catch {
+    } catch (e) {
+      lastError = e;
       /* try next */
     }
   }
-  throw new Error('Zoko: no mapping for this title');
+  // A page that carried the player blob but could not be decoded is a provider
+  // failure, not "not dubbed": report it so the retry path can offer another try.
+  if (parseError) {
+    throw parseError instanceof Error ? parseError : new Error('Zoko: bad player config');
+  }
+  if (loaded) return null;
+  throw lastError instanceof Error ? lastError : new Error('Zoko: no mapping for this title');
 }
 
 // ---- extension ----
@@ -173,9 +203,12 @@ export function createZokoExtension(): Extension {
   async function buildSource(
     malId: number | null | undefined,
     anilistId: number,
-    ep: number
-  ): Promise<WatchSource> {
-    const { config, embedUrl } = await resolveConfig(malId, anilistId, ep);
+    ep: number,
+    audio: AudioLanguage
+  ): Promise<WatchSource | null> {
+    const found = await resolveConfig(malId, anilistId, ep, audio);
+    if (!found) return null;
+    const { config, embedUrl } = found;
     const src = config.src as string;
     const container = playableContainer(src);
     if (!container) throw new Error('Zoko: unplayable container');
@@ -184,7 +217,8 @@ export function createZokoExtension(): Extension {
     return {
       url: src,
       container,
-      quality: 'ZokoAnime',
+      quality: audio === 'dub' ? 'ZokoAnime Dub' : 'ZokoAnime',
+      audio,
       headers: STREAM_HEADERS,
       subtitles: (config.subtitles ?? [])
         .filter((t) => !!t?.src)
@@ -201,7 +235,7 @@ export function createZokoExtension(): Extension {
       refresh: async () => {
         try {
           pageCache.delete(embedUrl);
-          return await buildSource(malId, anilistId, ep);
+          return await buildSource(malId, anilistId, ep, audio);
         } catch {
           return null;
         }
@@ -214,12 +248,12 @@ export function createZokoExtension(): Extension {
     label: 'ZokoAnime',
     version: '1.0.0',
     contractVersion: 1,
-    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false, dub: true },
 
     async match(anilistId, idMal): Promise<ExtensionMatch> {
       try {
-        await resolveConfig(idMal, anilistId, 1);
-        return { available: true };
+        const found = await resolveConfig(idMal, anilistId, 1, 'sub');
+        return { available: !!found };
       } catch {
         return { available: false };
       }
@@ -229,9 +263,11 @@ export function createZokoExtension(): Extension {
       return []; // no episode API — UI falls back to FilmU / AniList count
     },
 
-    async resolve(anilistId, ep, idMal): Promise<WatchSource[]> {
-      const src = await buildSource(idMal, anilistId, ep);
-      return [src];
+    async resolve(anilistId, ep, idMal, hint): Promise<WatchSource[]> {
+      const audio: AudioLanguage = hint?.audio === 'dub' ? 'dub' : 'sub';
+      const src = await buildSource(idMal, anilistId, ep, audio);
+      // No player for this language is an empty list ("not dubbed yet"), not a throw.
+      return src ? [src] : [];
     },
   };
 }

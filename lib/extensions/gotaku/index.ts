@@ -759,9 +759,17 @@ async function resolveSources(
     }
   });
   const results = await Promise.all(jobs);
+  // One row per stream URL. Soft-sub and hard-sub can resolve to the same
+  // file on some episodes; two identical rows in the source picker read as a
+  // duplicate bug. The first label wins.
+  const seenUrls = new Set<string>();
   const sources = results
     .map((r) => r.src)
-    .filter((s): s is WatchSource => !!s);
+    .filter((s): s is WatchSource => {
+      if (!s || seenUrls.has(s.url)) return false;
+      seenUrls.add(s.url);
+      return true;
+    });
   if (!sources.length) {
     const detail = results
       .map((r) => r.error)

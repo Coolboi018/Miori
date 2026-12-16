@@ -26,6 +26,7 @@ export const SubtitleStage = memo(function SubtitleStage({
   bottomOffset,
   topOffset,
   sideInset,
+  hidden,
 }: {
   /** Resolved subtitle style — see `resolveSubtitleStyle`. */
   style: ResolvedSubtitleStyle;
@@ -35,8 +36,17 @@ export const SubtitleStage = memo(function SubtitleStage({
   topOffset: number;
   /** Landscape notch gutter. */
   sideInset: number;
+  /**
+   * No picture yet, or the new item is still being prepared. Subtitles belong
+   * to a frame; drawing them over a black or paused surface is the one cue
+   * that says the app is showing the wrong state. Hidden, not unmounted, so a
+   * cue arriving mid-open cannot flash and the store subscription stays warm.
+   */
+  hidden?: boolean;
 }) {
   const frame = useSyncExternalStore(subscribeCue, readCue, readCue);
+
+  if (hidden) return null;
 
   return (
     <SubtitleOverlay

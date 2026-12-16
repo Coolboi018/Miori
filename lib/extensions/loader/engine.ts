@@ -54,6 +54,11 @@ interface MfResolve {
   intro?: string;
   outro?: string;
   signed?: boolean;
+  /** This manifest honours `{audio}` in its steps, so rows it mints may be
+   *  tagged with the requested language. Without this flag an embedded result
+   *  stays sub — a manifest that ignores `{audio}` must never play sub audio
+   *  under the dub tab. */
+  audioFromRequest?: boolean;
 }
 
 interface MfManifest {
@@ -243,7 +248,12 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
   async function resolveOne(anilistId: number, ep: number, idMal?: number | null, hint?: any): Promise<WatchSource[]> {
     const r = mf.resolve;
     if (!r) return [];
-    const vars = { ...vars0, ...baseVars(anilistId, idMal, hint), ep, episode: ep };
+    const vars: Record<string, string | number> = {
+      ...vars0,
+      ...baseVars(anilistId, idMal, hint),
+      ep,
+      episode: ep,
+    };
 
     // Transform-based resolve (multi-step flows live in the toolbox).
     // A transform may return a SINGLE descriptor OR an ARRAY of descriptors
@@ -256,7 +266,11 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
       const specs: any[] = Array.isArray(raw) ? raw
         : (raw && Array.isArray(raw.sources)) ? raw.sources
         : (raw && raw.url) ? [raw] : [];
-      if (!specs.length) throw new Error(`${id}: transform returned no sources`);
+      if (!specs.length) {
+        // Empty dub is an answer (not dubbed), not a failure.
+        if (vars.audio === 'dub') return [];
+        throw new Error(`${id}: transform returned no sources`);
+      }
       const { probeSource } = await import('../fetch');
       const out: WatchSource[] = [];
       for (const data of specs) {
@@ -302,6 +316,11 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
       // The chain's last body is the one `stream` reads. Saved values were
       // already substituted into the step URLs that needed them.
       const stepped = await runSteps(r.steps, vars, `${id} resolve`);
+      if (stepped.emptySection) {
+        // The manifest looked for this language's bucket and it was absent.
+        if (vars.audio === 'dub') return [];
+        throw new Error(`${id}: no ${vars.audio} servers`);
+      }
       text = stepped.text;
     } else {
       const url = renderTemplate(r.url!, vars);
@@ -335,6 +354,12 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
       if (!tool) throw new Error(`${id}: unknown tool ${r.embed}`);
       const raw: any = await tool(streamUrl);
       const specs: any[] = Array.isArray(raw) ? raw : raw ? [raw] : [];
+      if (!specs.length) {
+        // Same rule as the transform path: an empty dub answer is an absence,
+        // not a broken stream.
+        if (vars.audio === 'dub') return [];
+        throw new Error(`${id}: embed returned no sources`);
+      }
       const { probeSource } = await import('../fetch');
       const out: WatchSource[] = [];
       for (const data of specs) {
@@ -344,7 +369,12 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
           container: data.container ?? 'hls',
           quality: r.quality ?? data.quality ?? id,
           // Same rule as the transform path: the tool is the authority.
-          audio: data.audio === 'dub' ? 'dub' : 'sub',
+          // Only a manifest that declares `audioFromRequest` may pass the
+          // requested language through an embed it selected with `{audio}`.
+          audio:
+            data.audio === 'dub' || (r.audioFromRequest && vars.audio === 'dub')
+              ? 'dub'
+              : 'sub',
           headers: data.headers ?? { 'User-Agent': UA },
           subtitles: data.subtitles?.length ? data.subtitles : undefined,
           intro: data.intro ?? null,
@@ -397,10 +427,10 @@ export function manifestToExtension(mf: MfManifest, _repoUrl: string): Extension
       url: streamUrl,
       container,
       quality: r.quality ?? id,
-      // A plain url manifest has no per-row language field, and `{audio}` in a
-      // template is no proof the upstream honoured it. The honest tag is sub;
-      // dub needs a transform that mints and tags its own rows.
-      audio: 'sub',
+      // `{audio}` in a template is no proof the upstream honoured it — only a
+      // manifest that explicitly declares `audioFromRequest` gets its dub rows
+      // tagged dub; every other manifest stays sub.
+      audio: r.audioFromRequest && vars.audio === 'dub' ? 'dub' : 'sub',
       headers: h,
       subtitles: subtitles && subtitles.length ? subtitles : undefined,
       intro,

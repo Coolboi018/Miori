@@ -10,7 +10,12 @@ export async function filmuFlow(anilistId: number, ep: number, idMal?: number | 
   // would run the full episode-list fetch (up to 30 chunks × 20s) BEFORE the
   // stream resolve — on a blocked host that doubled the wait for nothing.
   const srcs = await ext.resolve(anilistId, ep, idMal ?? null, hint);
-  if (!srcs.length) throw new Error('FilmU: no sources');
+  if (!srcs.length) {
+    // An empty dub list is an answer (no dub), not a failure: the engine turns
+    // it into "no dub" instead of a retryable rejection.
+    if (hint?.audio === 'dub') return [];
+    throw new Error('FilmU: no sources');
+  }
   return srcs.map((s) => ({
     url: s.url,
     container: s.container,

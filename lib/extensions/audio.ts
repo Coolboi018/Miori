@@ -41,7 +41,9 @@ export interface AudioPartition {
 export function partitionByAudio(list: WatchSource[], audio: AudioLanguage): AudioPartition {
   const rows: WatchSource[] = [];
   let hadOther = false;
+  if (!Array.isArray(list)) return { rows, hadOther };
   for (const source of list) {
+    if (!source || typeof source !== 'object') continue;
     if (audioOf(source.audio) === audio) rows.push({ ...source, audio });
     else hadOther = true;
   }

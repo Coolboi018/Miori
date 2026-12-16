@@ -347,7 +347,9 @@ export function usePlayerMenuRows({
               ? 'Checking…'
               : dubState === 'unavailable'
                 ? 'Not dubbed yet'
-                : 'Localized audio',
+                : dubState === 'available'
+                  ? 'Available'
+                  : 'Localized audio',
         selected: audio === 'dub',
         busy: audioBusy === 'dub',
       },
@@ -360,23 +362,23 @@ export function usePlayerMenuRows({
   /**
    * What the quality chip says.
    *
-   * Under Auto this now reports the resolution the pipeline ACTUALLY selected,
-   * from `player.videoTrack`, rather than the word "Auto". "Auto" is a claim
-   * about a mechanism; "1080p" is a statement about what is being downloaded,
-   * and on a weak connection those are the only two facts a viewer actually
-   * has. It is also the same observation the automatic downgrade steps down
-   * from, so the label and the decision cannot disagree.
+   * The chip reports the resolution the pipeline is ACTUALLY playing, from
+   * `player.videoTrack`, whether the mode is Auto or a manual pick. A manual
+   * 1080p pick can be capped lower by the decoder, so showing "1080p" in the
+   * chip would claim a quality that is not on screen; the sheet keeps 1080p
+   * selected and adds "now 360p" so the pick and the observation stay apart.
    *
-   * Falls back to "Auto" whenever the pipeline will not say — an mp4 source has
-   * no tracks to report, and a ladder that is still gathering has nothing to
-   * compare against. Never invents a number.
+   * Falls back to the selected rung's label (or "Auto") until the pipeline
+   * reports a height — an mp4 source has no tracks to report, and a ladder that
+   * is still gathering has nothing to compare against. Never invents a number.
    */
   const qualityLabel = useMemo(() => {
-    if (!qualitySel) {
-      return liveHeight ? `${liveHeight}p` : 'Auto';
+    if (liveHeight) return `${liveHeight}p`;
+    if (qualitySel) {
+      const v = variantsBySource[qualitySel.src]?.[qualitySel.v];
+      return v?.label ?? 'Auto';
     }
-    const v = variantsBySource[qualitySel.src]?.[qualitySel.v];
-    return v?.label ?? 'Auto';
+    return 'Auto';
   }, [qualitySel, variantsBySource, liveHeight]);
 
   const subsLabel = tracks.length === 0 || trackIndex < 0 ? 'Off' : (tracks[trackIndex]?.lang ?? tracks[trackIndex]?.label ?? 'On');

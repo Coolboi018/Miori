@@ -631,8 +631,6 @@ export const BottomBar = memo(function BottomBar({
   hasSubs,
   audioLabel,
   onMenu,
-  onMute,
-  muted,
   insets,
   onMeasure,
   onSlots,
@@ -661,8 +659,6 @@ export const BottomBar = memo(function BottomBar({
   /** Active language, as the chip shows it: Sub or Dub. */
   audioLabel: string;
   onMenu: (id: MenuId) => void;
-  onMute: () => void;
-  muted: boolean;
   /** Bottom inset — the home indicator / gesture bar the row must clear. */
   insets: Pick<EdgeInsets, 'bottom' | 'left' | 'right'>;
   /** The episode-transition gate — see `PlayerScreen`'s `switchPending`. */
@@ -738,7 +734,6 @@ export const BottomBar = memo(function BottomBar({
   // which reflowed the row as a side effect of stream state. A hidden chip
   // reflows the row once, when its owner changes the setting, and never again
   // while watching.
-  const muteMotion = usePressMotion();
   const hiddenRaw = useSetting('player.hiddenControls');
   const hidden = useMemo(() => {
     try {
@@ -907,16 +902,16 @@ export const BottomBar = memo(function BottomBar({
                 />
               ) : null}
             </TriggerSlot>
-            {/* The language chip. It opens the same Audio view the settings
-                root does, so a viewer changes sub/dub in one tap from the bar
-                instead of two drill-ins. Kept beside the mute button, not
-                instead of it: mute is a volume action, this is a stream
-                choice, and folding one into the other would make both
-                undiscoverable. */}
+            {/* The AUDIO LANGUAGE control — a speaker, not a mic and not a
+                mute button. It is the last column of the row and opens the
+                Audio view (Sub / Dub); subtitles keep their own chip. Volume
+                and mute live on the vertical swipe HUD, so a permanent mute
+                button here was a second audio-looking icon doing a different
+                job. */}
             <TriggerSlot id="audio" onReport={reportSlot}>
               {!hidden.has('audio') ? (
                 <Trigger
-                  icon="audio"
+                  icon="volumeOn"
                   label={audioLabel}
                   active={activeMenu === 'audio'}
                   onPress={() => onMenu(activeMenu === 'audio' ? null : 'audio')}
@@ -924,24 +919,6 @@ export const BottomBar = memo(function BottomBar({
               ) : null}
             </TriggerSlot>
           </View>
-
-          <Pressable
-            onPress={onMute}
-            onPressIn={muteMotion.onPressIn}
-            onPressOut={muteMotion.onPressOut}
-            accessibilityRole="button"
-            accessibilityLabel={muted ? 'Unmute' : 'Mute'}
-            hitSlop={10}
-          >
-            <Animated.View style={[styles.roundButton, muteMotion.motion]}>
-              <AppIcon
-                name={muted ? 'volumeOff' : 'volumeOn'}
-                size={20}
-                color="#fff"
-                strokeWidth={2}
-              />
-            </Animated.View>
-          </Pressable>
         </View>
       </View>
     </Animated.View>
@@ -1091,17 +1068,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
     marginTop: 6,
-  },
-  roundButton: {
-    // The mute is chrome, not transport: same rounded square as the top bar.
-    width: 36,
-    height: 36,
-    borderRadius: radii.lg,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: SURFACE.fill,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: SURFACE.edgeSoft,
   },
   triggers: {
     flex: 1,

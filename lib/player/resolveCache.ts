@@ -113,6 +113,59 @@ export function writeResolveCache(
 }
 
 /**
+ * A REMEMBERED "NO DUB", so asking again does not re-scrape every provider.
+ *
+ * The resolve cache only stores lists that exist (`writeResolveCache` ignores an
+ * empty list, because an empty sub resolve is a failure, not a fact). A dub
+ * that is simply absent IS a fact, and without this memory every tap on Dub —
+ * or every re-open of the Audio view — repeated the full multi-provider scrape
+ * and got the same answer. Kept for 10 minutes, cleared with the episode like
+ * every other cached verdict.
+ */
+export const DUB_ABSENCE_TTL_MS = 10 * 60_000;
+const DUB_ABSENCE_MAX = 32;
+const dubAbsences = new Map<string, { message: string; at: number }>();
+
+const absenceKey = (animeId: number, ep: number) => `${animeId}:${ep}`;
+
+/** The sentence for a known-absent dub, or null when nothing is remembered. */
+export function readDubAbsence(
+  animeId: number,
+  ep: number,
+  now: number = Date.now()
+): string | null {
+  if (!Number.isFinite(animeId) || !Number.isFinite(ep)) return null;
+  const key = absenceKey(animeId, ep);
+  const hit = dubAbsences.get(key);
+  if (!hit) return null;
+  if (now - hit.at > DUB_ABSENCE_TTL_MS) {
+    dubAbsences.delete(key);
+    return null;
+  }
+  dubAbsences.delete(key);
+  dubAbsences.set(key, hit);
+  return hit.message;
+}
+
+/** Remember that this episode has no dub, with the sentence to show. */
+export function writeDubAbsence(
+  animeId: number,
+  ep: number,
+  message: string,
+  now: number = Date.now()
+): void {
+  if (!Number.isFinite(animeId) || !Number.isFinite(ep)) return;
+  const key = absenceKey(animeId, ep);
+  dubAbsences.delete(key);
+  dubAbsences.set(key, { message, at: now });
+  while (dubAbsences.size > DUB_ABSENCE_MAX) {
+    const oldest = dubAbsences.keys().next().value;
+    if (oldest === undefined) break;
+    dubAbsences.delete(oldest);
+  }
+}
+
+/**
  * Forget one episode in EVERY language.
  *
  * Called when the list is known bad (failover ran out, a refresh failed), and
@@ -125,11 +178,13 @@ export function dropResolveCache(animeId: number, ep: number): void {
   for (const key of [...entries.keys()]) {
     if (key.startsWith(prefix)) entries.delete(key);
   }
+  dubAbsences.delete(absenceKey(animeId, ep));
 }
 
 /** Forget everything. Exposed for sign-out and for the check script. */
 export function clearResolveCache(): void {
   entries.clear();
+  dubAbsences.clear();
 }
 
 /** How many episodes are currently held. Diagnostics + the check script. */

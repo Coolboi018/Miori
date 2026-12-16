@@ -30,6 +30,19 @@ export interface ManifestStep {
   /** Pick one row out of many by name similarity. `regex` is then the ROW
    *  pattern (all matches), searched in the extracted body / jsonPath value. */
   closest?: ManifestClosest;
+  /**
+   * Keep only one part of this step's body before extracting. The pattern is
+   * rendered with the same vars ({audio}, {ep}, saved names); its first capture
+   * group (or the whole match) replaces the body for this step's extraction and
+   * for the final `stream` read.
+   *
+   * This is how a server list with `data-type="sub"` / `data-type="dub"`
+   * buckets serves ONE language: the manifest slices its own bucket instead of
+   * taking the first link in the mixed list. A pattern that does not match ends
+   * the run with `emptySection: true`, which the engine treats as "nothing in
+   * this language" for a dub request (never as a network failure).
+   */
+  section?: string;
 }
 
 /**
@@ -55,12 +68,14 @@ export interface ManifestHtml {
 }
 
 export interface StepOutcome {
-  /** Body of the LAST step. */
+  /** Body of the LAST step (or its `section`, when it declares one). */
   text: string;
   /** Parsed JSON of the last step, or null when it was not JSON. */
   json: unknown;
   /** Variables after the run, including every `save`. */
   vars: Record<string, string | number>;
+  /** A step declared `section` and the requested section was absent. */
+  emptySection?: boolean;
 }
 
 /**
@@ -330,6 +345,16 @@ export async function runSteps(
     // Parsed first, then unescaped: a JSON body keeps its object, and the text
     // the row patterns read is real HTML.
     if (step.unescape) text = unescapeJsonText(text);
+    // One language bucket only. A missing section is an answer about the
+    // language, not a broken page.
+    if (step.section) {
+      const sliced = regexMatch(text, renderTemplate(step.section, scope));
+      if (sliced == null || sliced === '') {
+        return { text: '', json: null, vars: scope, emptySection: true };
+      }
+      text = sliced;
+      json = null;
+    }
     // `{ep}` inside a pattern: pick this episode's row out of the list.
     const pattern = step.regex ? renderTemplate(step.regex, scope) : undefined;
     let value: unknown;

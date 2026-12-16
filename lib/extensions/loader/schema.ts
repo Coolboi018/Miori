@@ -66,6 +66,9 @@ export function validateManifest(raw: unknown): ValidationResult {
         if (step.unescape !== undefined && typeof step.unescape !== 'boolean') {
           return { ok: false, reason: `bad ${key}.steps unescape` };
         }
+        if (step.section !== undefined && typeof step.section !== 'string') {
+          return { ok: false, reason: `bad ${key}.steps section` };
+        }
         // `closest` picks a row, so it needs the row pattern to pick from.
         if (step.closest !== undefined) {
           if (typeof step.regex !== 'string' || !step.regex.trim()) {
@@ -85,6 +88,10 @@ export function validateManifest(raw: unknown): ValidationResult {
   const embed = (o.resolve as Record<string, unknown> | undefined)?.embed;
   if (embed !== undefined && (typeof embed !== 'string' || !embed.trim())) {
     return { ok: false, reason: 'bad resolve.embed' };
+  }
+  const audioFromRequest = (o.resolve as Record<string, unknown> | undefined)?.audioFromRequest;
+  if (audioFromRequest !== undefined && typeof audioFromRequest !== 'boolean') {
+    return { ok: false, reason: 'bad resolve.audioFromRequest' };
   }
   // `stream.decode` names a transform of the extracted value. Only 'base64'
   // exists, so anything else is a typo, not a feature of a newer build.

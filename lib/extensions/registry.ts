@@ -537,6 +537,8 @@ function shortReason(err: unknown): string {
     return 'network blocked';
   }
   if (msg.includes('403') || msg.includes('forbidden')) return 'blocked';
+  if (msg.includes('no dub') || msg.includes('not dubbed')) return 'no dub';
+  if (msg.includes('no sources') || msg.includes('no playable sources')) return 'no sources';
   if (msg.includes('404') || msg.includes('not found') || msg.includes('no mapping')) return 'no mapping';
   if (msg.includes('no episodes') || msg.includes('returned no')) return 'no episodes';
   if (msg) return msg.slice(0, 40);
@@ -548,7 +550,14 @@ export async function resolveEpisode(
   anilistId: number,
   ep: number,
   idMal?: number | null,
-  hint?: ResolveHint
+  hint?: ResolveHint,
+  /**
+   * Called ONCE, as soon as any provider returns at least one row in the
+   * requested language. The full resolve still waits for every provider and
+   * returns the complete list — this is only an early "it exists" signal for
+   * the player's background dub check, never a list to play from.
+   */
+  onFirst?: () => void
 ): Promise<ResolvedEpisode> {
   const sources: WatchSource[] = [];
   const available: string[] = [];
@@ -556,9 +565,30 @@ export async function resolveEpisode(
   // Sub is the default, and an old caller that never heard of audio keeps it.
   const audio = audioOf(hint?.audio);
   const ask: ResolveHint = { ...hint, audio };
+  let firstNotified = false;
+  const notifyFirst = () => {
+    if (firstNotified || !onFirst) return;
+    firstNotified = true;
+    try {
+      onFirst();
+    } catch {
+      /* a listener bug must never break the resolve */
+    }
+  };
 
   const settled = await Promise.allSettled(
-    registry.map((ext) => ext.resolve(anilistId, ep, idMal, ask))
+    registry.map(async (ext) => {
+      const value = await ext.resolve(anilistId, ep, idMal, ask);
+      if (Array.isArray(value)) {
+        for (const s of value) {
+          if (s && typeof s === 'object' && audioOf(s.audio) === audio) {
+            notifyFirst();
+            break;
+          }
+        }
+      }
+      return value;
+    })
   );
 
   // ONE VERDICT PER PROVIDER. A duplicated registration must never reach the
@@ -576,7 +606,12 @@ export async function resolveEpisode(
     // TAB PURITY. A provider may hand back both languages (or forget to tag
     // rows at all); the registry is the one gate that decides what this
     // resolve is, so a dub request can never be answered with sub audio.
-    const { rows, hadOther } = partitionByAudio(result.value, audio);
+    // Defensive: a manifest/extension that resolves to something other than a
+    // list must cost its own row, not reject the whole resolve for everyone.
+    const { rows, hadOther } = partitionByAudio(
+      Array.isArray(result.value) ? result.value : [],
+      audio
+    );
     if (rows.length) {
       available.push(id);
       sources.push(...rows.map((s) => ({ ...s, extId: s.extId ?? id })));

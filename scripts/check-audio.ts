@@ -22,12 +22,17 @@ import {
 import { BLOCKED_NETWORK_MESSAGE } from '../lib/player/failure';
 import {
   CACHE_MAX_ENTRIES,
+  DUB_ABSENCE_TTL_MS,
   clearResolveCache,
   dropResolveCache,
+  readDubAbsence,
   readResolveCache,
   resolveCacheSize,
+  writeDubAbsence,
   writeResolveCache,
 } from '../lib/player/resolveCache';
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 
 let passed = 0;
 let failed = 0;
@@ -171,6 +176,89 @@ section('5. The LRU still bounds both languages');
   writeResolveCache(1, 99, [row('https://a/99.m3u8')], [], 'sub', T0 + 100);
   check('one more evicts exactly one', resolveCacheSize(), CACHE_MAX_ENTRIES);
   check('and it was the least recently used', readResolveCache(1, 1, 'sub', T0 + 101), null);
+}
+
+section('6. A known "no dub" is remembered, so tapping again cannot spam');
+
+{
+  clearResolveCache();
+  check('nothing remembered yet', readDubAbsence(7, 3, T0), null);
+  writeDubAbsence(7, 3, 'No dub for this episode yet.', T0);
+  check('the sentence comes back', readDubAbsence(7, 3, T0 + 1), 'No dub for this episode yet.');
+  check('another episode is untouched', readDubAbsence(7, 4, T0 + 1), null);
+  check('sub cache is untouched', readResolveCache(7, 3, 'sub', T0 + 1), null);
+  check('it expires after the TTL', readDubAbsence(7, 3, T0 + DUB_ABSENCE_TTL_MS + 1), null);
+
+  writeDubAbsence(7, 3, 'No dub for this episode yet.', T0);
+  dropResolveCache(7, 3);
+  check('dropping the episode forgets it in every language', readDubAbsence(7, 3, T0 + 1), null);
+
+  writeDubAbsence(8, 1, 'No dub for this episode yet.', T0);
+  clearResolveCache();
+  check('a full clear forgets it too', readDubAbsence(8, 1, T0 + 1), null);
+}
+
+section('7. Every extension/tool carries the language through (static)');
+
+{
+  const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8');
+  const gotakuTool = src('lib/extensions/tools/gotaku.ts');
+  const anikotoTool = src('lib/extensions/tools/anikoto.ts');
+  const zokoTool = src('lib/extensions/tools/zoko.ts');
+  const filmuTool = src('lib/extensions/tools/filmu.ts');
+  const filmuExt = src('lib/extensions/filmu/index.ts');
+  const toolsIndex = src('lib/extensions/tools/index.ts');
+  const zokoExt = src('lib/extensions/zoko/index.ts');
+  const engine = src('lib/extensions/loader/engine.ts');
+  const steps = src('lib/extensions/loader/steps.ts');
+  const chrome = src('components/player/fullscreen/Chrome.tsx');
+  const screen = src('components/player/fullscreen/PlayerScreen.tsx');
+
+  const ok = (name: string, pass: boolean) => check(name, pass, true);
+  ok('gotaku tool keeps the audio tag', /audio: s\.audio/.test(gotakuTool));
+  ok('anikoto tool keeps the audio tag', /audio: s\.audio/.test(anikotoTool));
+  ok('zoko tool keeps the audio tag', /audio: s\.audio/.test(zokoTool));
+  ok('filmu tool returns an empty dub answer', /hint\?\.audio === 'dub'\) return \[\]/.test(filmuTool));
+  ok('filmu refuses a dub lookup with no session', /no session for dub lookup/.test(filmuExt));
+  ok('zoko reports an undecodable player page', /parseError/.test(zokoExt));
+  ok(
+    'engine tags dub outside embed only when the manifest opts in',
+    /audio: r\.audioFromRequest && vars\.audio === 'dub'/.test(engine)
+  );
+  ok('engine treats an empty dub embed as an answer', /embed returned no sources/.test(engine));
+  ok(
+    'player resets dubState after a retryable failure',
+    (screen.match(/setDubState\('unknown'\)/g) ?? []).length >= 3
+  );
+  ok(
+    'player cancels an in-flight audio switch on episode change',
+    /audioTicketRef\.current \+= 1/.test(screen)
+  );
+  ok('anipm-flow wrapper forwards the hint', /anipmFlow\(anilistId, ep, idMal, hint\)/.test(toolsIndex));
+  ok('zoko-flow wrapper forwards the hint', /zokoFlow\(anilistId, ep, idMal, hint\)/.test(toolsIndex));
+  ok('zoko asks for the dub stream path', /\/\$\{lang\}/.test(zokoExt) && /'dub' : 'sub'/.test(zokoExt));
+  ok('engine supports a language section in steps', /emptySection/.test(engine) && /step\.section/.test(steps));
+  ok('engine only tags a requested dub when the manifest opts in', /audioFromRequest/.test(engine));
+  ok('engine treats an empty dub transform as an answer', /vars\.audio === 'dub'\) return \[\]/.test(engine));
+  ok('the bottom bar has no mute button', !/onMute/.test(chrome) && !/accessibilityLabel=\{muted \? 'Unmute' : 'Mute'\}/.test(chrome));
+  ok('the audio chip uses the speaker icon', /icon="volumeOn"[\s\S]{0,120}label=\{audioLabel\}/.test(chrome));
+  ok('player checks dub lazily with a cooldown', /DUB_RETRY_COOLDOWN_MS/.test(screen) && /LAZY DUB CHECK/.test(screen));
+  ok('background dub check asks only dub-capable providers', /capabilities\?\.dub === true/.test(screen));
+  ok('dub check label is capped, not stuck', /DUB_CHECK_LABEL_MS = 6000/.test(screen));
+  ok('dub check and tap share one in-flight resolve', /audioResolvesRef/.test(screen) && /if \(running\) return running/.test(screen));
+  ok(
+    'registry reports the first matching row early without changing the list',
+    /notifyFirst/.test(src('lib/extensions/registry.ts')) && /onFirst\?: \(\) => void/.test(src('lib/extensions/registry.ts'))
+  );
+  for (const id of ['hianime', 'animekai', 'anisuge']) {
+    const mf = JSON.parse(src(`extensions/${id}.json`));
+    ok(`${id} manifest declares dub`, mf.capabilities?.dub === true);
+    ok(
+      `${id} manifest slices the requested language bucket`,
+      mf.resolve?.steps?.some((s: any) => typeof s.section === 'string') === true
+    );
+    ok(`${id} manifest opts into audioFromRequest`, mf.resolve?.audioFromRequest === true);
+  }
 }
 
 console.log(`\n${passed}/${passed + failed} checks passed`);

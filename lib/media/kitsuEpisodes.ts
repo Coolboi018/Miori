@@ -938,16 +938,26 @@ export function kitsuRateStatus(): KitsuRateStatus {
  *
  * `length` is applied when Kitsu has one and the source did not: it is a runtime
  * in minutes that no extension reports.
+ *
+ * The third argument is the ani.zip fill-in, applied ONLY where Kitsu had
+ * nothing. Order for art: Kitsu -> ani.zip -> the source's own poster. Order
+ * for text: the source's real title -> Kitsu -> ani.zip. Kitsu stays first for
+ * art by rule; ani.zip is the fallback that covers titles Kitsu never
+ * illustrated.
  */
 export function mergeKitsuMeta(
   base: EpisodeInfo[],
-  meta: Record<number, KitsuEpisodeMeta> | null
+  meta: Record<number, KitsuEpisodeMeta> | null,
+  fallback: Record<number, KitsuEpisodeMeta> | null = null
 ): EpisodeInfo[] {
-  if (!meta || !Object.keys(meta).length) return base;
+  if ((!meta || !Object.keys(meta).length) && (!fallback || !Object.keys(fallback).length)) {
+    return base;
+  }
   const out: EpisodeInfo[] = [];
   for (const e of base) {
-    const m = meta[e.number];
-    if (!m) {
+    const m = meta?.[e.number];
+    const f = fallback?.[e.number];
+    if (!m && !f) {
       out.push(e);
       continue;
     }
@@ -956,17 +966,17 @@ export function mergeKitsuMeta(
     // had not listed the episode — which is precisely the auto-advance case the
     // first-load stage cares about. A REAL source title still wins.
     const own = isPlaceholderEpisodeTitle(e.title, e.number) ? '' : e.title;
+    const length = m?.length ?? f?.length ?? null;
     out.push({
       number: e.number,
-      title: own || m.title || e.title,
-      // KITSU FIRST FOR ART (12 Dec, user rule), the source only as the fallback.
-      // Kitsu illustrates the episode itself and is the one provider that has a
-      // still for nearly every row; a scraper's `poster` is a bonus that many of
+      title: own || m?.title || f?.title || e.title,
+      // KITSU FIRST FOR ART (12 Dec, user rule), ani.zip second, the source
+      // only as the last fallback. A scraper's `poster` is a bonus that many of
       // them never send. The TITLE rule above is the opposite on purpose — a
       // source title describes the file it is about to play.
-      poster: m.poster ?? e.poster ?? null,
-      synopsis: e.synopsis ?? m.synopsis ?? null,
-      duration: e.duration ?? (m.length ? m.length * 60 : null),
+      poster: m?.poster ?? f?.poster ?? e.poster ?? null,
+      synopsis: e.synopsis ?? m?.synopsis ?? f?.synopsis ?? null,
+      duration: e.duration ?? (length ? length * 60 : null),
     });
   }
   return out;

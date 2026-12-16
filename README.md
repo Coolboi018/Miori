@@ -9,7 +9,7 @@
 
 ## 📖 What is Miori?
 
-Miori is a mobile anime streaming application with a **modular extension system**. Browse episodes, stream videos, and manage your watch history — all with a clean, lightweight UI that runs smoothly even on low-end devices.
+Miori is a mobile anime streaming application with a **fixed, auto-updating source catalogue**. Browse episodes, stream videos, and manage your watch history — all with a clean, lightweight UI that runs smoothly even on low-end devices.
 
 > **Developer:** Ishu (CoolBoi018)  
 > **GitHub:** [Coolboi018](https://github.com/Coolboi018)  
@@ -23,7 +23,7 @@ Miori is a mobile anime streaming application with a **modular extension system*
 
 ## ✨ Features
 
-- 🎬 **Modular extension system** — add new streaming sources by linking external repos directly
+- 🎬 **Official extension catalogue** — sources come from the Miori-Extensions repo and update automatically
 - 📡 **Built-in Anilist support** — catalog, login, episode data all from Anilist
 - 💬 **Discord Rich Presence** — show what you're watching on Discord
 - 🎧 **Lightweight player** — optimized for low-end devices, smooth playback
@@ -34,12 +34,18 @@ Miori is a mobile anime streaming application with a **modular extension system*
 
 ## 🧩 Extensions
 
-Miori supports pluggable extensions. To add an extension, just provide the **Git repo URL** in the app's extension manager.
+Miori is linked permanently to the official [Miori-Extensions](https://github.com/Coolboi018/Miori-Extensions) catalogue. There is nothing to add or install:
 
-- **Official extensions repo:** <https://github.com/Coolboi018/Miori-Extensions>
-- Extensions are loaded dynamically — no app update needed to add new sources
+- The catalogue is fetched automatically at launch and cached for offline starts.
+- New or updated sources are applied automatically as soon as they ship.
+- **Settings → Extensions** has a **Refresh catalogue** button for checking immediately.
+- A source that needs a tool this app build does not have is shown as *needs a newer app*.
 
-> _Extensions add extra streaming sources (e.g., direct links, other anime APIs). The core Anilist catalog and login are built into the app and updated via app updates, not extensions._
+Refreshes are rate-limited (one at a time, with a cooldown) and every request has a timeout, so the app cannot hammer the catalogue or hang on a stale connection.
+
+> _Extensions provide the streaming sources. The AniList catalog and login are built into the app and updated through app releases, not extensions._
+
+> **Expo Go:** Gotaku needs the native local-relay module, so it only plays in a development or production build. In Expo Go it appears as *needs a newer app* and is never attempted.
 
 ---
 
@@ -52,7 +58,7 @@ Miori supports pluggable extensions. To add an extension, just provide the **Git
 | **Navigation**       | Expo Router                                    |
 | **State Management** | React Query                                    |
 | **Styling**          | React Native Components + Custom CSS           |
-| **Extensions**       | Custom module system (loadable from Git repos) |
+| **Extensions**       | Fixed official manifest catalogue (auto-updated) |
 | **Build/Release**    | EAS (Expo Application Services)                |
 
 ---
@@ -78,23 +84,6 @@ npx expo start
 
 ---
 
-## 🔧 Sources & Extensions
-
-Miori is hard-wired to the official [Miori-Extensions](https://github.com/Coolboi018/Miori-Extensions)
-catalogue. There is nothing to paste and nothing to install:
-
-- The catalogue is fetched automatically at launch and cached for offline starts.
-- New or updated sources are applied on their own as soon as they ship.
-- **Settings → Extensions** has a **Refresh catalogue** button for checking immediately.
-- A source that needs a tool this app build does not have is shown as *needs a newer app*.
-
-Refreshes are rate-limited (one at a time, with a cooldown) and every request has a timeout,
-so the app cannot hammer the catalogue or hang on a stale connection.
-
-To publish a source, open a pull request against the official repository.
-
----
-
 ## 📸 Screenshots
 
 | Home | Details |
@@ -115,7 +104,7 @@ To publish a source, open a pull request against the official repository.
 4. Push (`git push origin feature/xyz`)
 5. Open a Pull Request
 
-> _Please keep the extension system modular and avoid committing sensitive keys/secrets._
+> _Publish new sources or source fixes as a pull request to the [Miori-Extensions](https://github.com/Coolboi018/Miori-Extensions) repo. Avoid committing sensitive keys/secrets._
 
 ---
 

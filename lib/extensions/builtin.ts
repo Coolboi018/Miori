@@ -1,4 +1,4 @@
-// The two sources the app always has.
+// The sources the app always has.
 //
 // Every extension is normally a manifest fetched from a repository. That is
 // what makes a fix shippable without a new APK — but it also means a fresh
@@ -9,10 +9,11 @@
 //   - if the user uninstalls one from a cached repository, it stays off
 //   - these only appear when no cached repository offers that id at all
 //
-// The CODE for both is already in the app (`tools/filmu.ts`, `tools/mega.ts`),
-// so this file is a few hundred bytes of routing, not a second engine. Keep it
-// in sync with `extensions/filmu.json` / `extensions/mega.json` in the repo;
-// the repo copy is the one that gets updated.
+// The CODE for all of them is already in the app (`tools/filmu.ts`,
+// `tools/mega.ts`, `tools/gotaku.ts`), so this file is a few hundred bytes of
+// routing, not a second engine. Keep it in sync with `extensions/filmu.json` /
+// `extensions/mega.json` / `extensions/gotaku.json` in the repo; the repo copy
+// is the one that gets updated.
 
 export const BUILTIN_MANIFESTS: Record<string, unknown> = {
   filmu: {
@@ -46,5 +47,15 @@ export const BUILTIN_MANIFESTS: Record<string, unknown> = {
     match: { transform: 'mega-match' },
     episodes: { url: 'https://example.com/none', emptyIsFailure: false },
     resolve: { transform: 'mega-flow', signed: false },
+  },
+  gotaku: {
+    contractVersion: 1,
+    id: 'gotaku',
+    label: 'Gotaku',
+    version: '1.0.0',
+    capabilities: { subtitles: true, skipMarkers: true, thumbnails: false },
+    match: { transform: 'gotaku-match' },
+    episodes: { transform: 'gotaku-episodes', emptyIsFailure: true },
+    resolve: { transform: 'gotaku-flow' },
   },
 };

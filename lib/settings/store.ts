@@ -263,7 +263,7 @@ export const PLAYER_DEFAULT_QUALITIES = [
  * where the gear was a bottom chip) is silently re-filtered out by
  * `isKnownValue` — exactly what the re-filtering validator is for.
  */
-export const PLAYER_TRIGGER_IDS = ['speed', 'quality', 'source', 'subs'] as const;
+export const PLAYER_TRIGGER_IDS = ['speed', 'quality', 'source', 'subs', 'audio'] as const;
 
 /**
  * Subtitle text size. The NUMBERS live in `lib/subtitles/style.ts` — this is
@@ -534,7 +534,7 @@ interface SettingsSchema {
   'player.audio': AudioLanguage;
   /**
    * Which bottom-bar trigger chips the user hid, as a JSON array of slot ids
-   * ('speed' | 'quality' | 'source' | 'subs'). `'[]'` — the
+   * ('speed' | 'quality' | 'source' | 'subs' | 'audio'). `'[]'` — the
    * default — is every chip visible. Stored as a JSON string rather than a
    * native array because the whole settings blob is key-value strings; the
    * validator (`isKnownValue`) re-filters it against the known ids so a

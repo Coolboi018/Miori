@@ -555,7 +555,7 @@ export type MenuId =
  * settings gear is NOT one: it lives in the top bar's right corner (chrome,
  * not a playback chip) and is not hideable.
  */
-export type TriggerSlotId = 'speed' | 'quality' | 'source' | 'subs';
+export type TriggerSlotId = 'speed' | 'quality' | 'source' | 'subs' | 'audio';
 
 /** Where a trigger column sits, in window coordinates. */
 export type TriggerSlots = Record<TriggerSlotId, { x: number; width: number }>;
@@ -565,6 +565,7 @@ const EMPTY_SLOTS: TriggerSlots = {
   quality: { x: 0, width: 0 },
   source: { x: 0, width: 0 },
   subs: { x: 0, width: 0 },
+  audio: { x: 0, width: 0 },
 };
 
 /**
@@ -628,6 +629,7 @@ export const BottomBar = memo(function BottomBar({
   sourceLabel,
   subsLabel,
   hasSubs,
+  audioLabel,
   onMenu,
   onMute,
   muted,
@@ -656,6 +658,8 @@ export const BottomBar = memo(function BottomBar({
   sourceLabel: string;
   subsLabel: string;
   hasSubs: boolean;
+  /** Active language, as the chip shows it: Sub or Dub. */
+  audioLabel: string;
   onMenu: (id: MenuId) => void;
   onMute: () => void;
   muted: boolean;
@@ -703,8 +707,8 @@ export const BottomBar = memo(function BottomBar({
    * screen reads for the subtitle floor and the skip seat, and unmounting the
    * bar would make both jump — for a control the viewer is not allowed to touch
    * anyway. It goes invisible and touch-transparent instead: every chip here
-   * (timeline, speed, quality, source, subs) still describes the episode being
-   * replaced, so none of them may be pressed.
+   * (timeline, speed, quality, source, subs, audio) still describes the episode
+   * being replaced, so none of them may be pressed.
    */
   const visible = chromeVisible && !off;
   // The bar drops as it fades, the opposite of the top bar's lift.
@@ -830,8 +834,8 @@ export const BottomBar = memo(function BottomBar({
 
         <View style={styles.buttonRow}>
           <View style={styles.triggers}>
-            {/* FOUR SLOTS, ALWAYS — the playback chips only (speed, quality,
-                source, subs; each hideable by its owner). The settings gear
+            {/* FIVE SLOTS, ALWAYS — the playback chips only (speed, quality,
+                source, subs, audio; each hideable by its owner). The settings gear
                 lives in the TOP BAR's right corner: the bottom row is
                 playback state, a gear is chrome, and the two do not share a
                 row. This is the single most important line for how the bar
@@ -855,7 +859,7 @@ export const BottomBar = memo(function BottomBar({
                 Each of those slid the neighbouring controls sideways under the
                 viewer's thumb. Giving each trigger a `flex: 1` column that
                 does not care how wide its chip is makes the row's geometry a
-                property of the SCREEN, not of the state — four equal quarters,
+                property of the SCREEN, not of the state — five equal shares,
                 every frame, whatever is playing. A label that will not fit
                 ellipsizes inside its own column instead of rearranging the bar.
 
@@ -900,6 +904,22 @@ export const BottomBar = memo(function BottomBar({
                   disabled={!hasSubs}
                   active={activeMenu === 'subs' || (hasSubs && subsLabel !== 'Off')}
                   onPress={() => onMenu(activeMenu === 'subs' ? null : 'subs')}
+                />
+              ) : null}
+            </TriggerSlot>
+            {/* The language chip. It opens the same Audio view the settings
+                root does, so a viewer changes sub/dub in one tap from the bar
+                instead of two drill-ins. Kept beside the mute button, not
+                instead of it: mute is a volume action, this is a stream
+                choice, and folding one into the other would make both
+                undiscoverable. */}
+            <TriggerSlot id="audio" onReport={reportSlot}>
+              {!hidden.has('audio') ? (
+                <Trigger
+                  icon="audio"
+                  label={audioLabel}
+                  active={activeMenu === 'audio'}
+                  onPress={() => onMenu(activeMenu === 'audio' ? null : 'audio')}
                 />
               ) : null}
             </TriggerSlot>

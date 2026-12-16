@@ -10,7 +10,7 @@
  * four fired while the viewer was holding the phone and doing nothing:
  *
  *   1. The subtitle chip was CONDITIONAL on `hasSubs`. Before a source resolved
- *      there were three chips; the moment it did there were four. Inserting a
+ *      there were three chips; the moment it did there were more. Inserting a
  *      sibling into a row pushes everything after it sideways.
  *   2. The source chip's LABEL changed width on its own — "Source" before any
  *      source existed, "1/3" after, and "2/3" again on every failover. Chips
@@ -197,8 +197,8 @@ interface Bar {
   name: string;
 }
 
-/** Chip text, in the four slots. Order is fixed; CONTENT is not. */
-type Labels = [string, string, string, string];
+/** Chip text, in the five slots. Order is fixed; CONTENT is not. */
+type Labels = [string, string, string, string, string];
 
 const CHIP = { padH: 10, padV: 7, icon: 18, gap: 6, fontSize: 13 };
 const ROW = { padH: 14, play: 38, mute: 38, rowGap: 10, triggerGap: 6 };
@@ -221,7 +221,7 @@ function triggerSpan(bar: Bar) {
 }
 
 /**
- * THE FIX. Four `flex: 1` columns. The slot boundaries are arithmetic on the
+ * THE FIX. Five `flex: 1` columns. The slot boundaries are arithmetic on the
  * window; the chip inside a slot is free to be any width and is centred in it.
  */
 function fixedSlots(bar: Bar, labels: Labels, subsRendered: boolean): number[] {
@@ -237,7 +237,7 @@ function fixedSlots(bar: Bar, labels: Labels, subsRendered: boolean): number[] {
  *
  * `subsRendered` is honoured, because that IS the bug: when it is false the chip
  * is not in the tree at all, so the row genuinely has three children instead of
- * four.
+ * five.
  */
 function autoChips(bar: Bar, labels: Labels, subsRendered: boolean): number[] {
   const span = triggerSpan(bar);
@@ -254,20 +254,20 @@ function autoChips(bar: Bar, labels: Labels, subsRendered: boolean): number[] {
 /**
  * The states the player passes through without anyone touching anything.
  *
- * `labels` is `[speed, quality, source, subtitles]`. Note which entries CHANGE
- * between these — that is the entire point.
+ * `labels` is `[speed, quality, source, subtitles, audio]`. Note which entries
+ * CHANGE between these — that is the entire point.
  */
 const TIMELINE: { name: string; labels: Labels; subsRendered: boolean }[] = [
   // Before anything has resolved. Note the literal placeholder labels.
-  { name: 'initial, nothing resolved', labels: ['1x', 'Auto', 'Source', 'Off'], subsRendered: false },
+  { name: 'initial, nothing resolved', labels: ['1x', 'Auto', 'Source', 'Off', 'Sub'], subsRendered: false },
   // The source resolves. The subs chip appears AND the source label changes.
-  { name: 'stream loaded', labels: ['1x', 'Auto', '1/3', 'English'], subsRendered: true },
+  { name: 'stream loaded', labels: ['1x', 'Auto', '1/3', 'English', 'Sub'], subsRendered: true },
   // A long-press boost widens the speed chip mid-gesture.
-  { name: 'hold-to-boost', labels: ['2.5x', 'Auto', '1/3', 'English'], subsRendered: true },
+  { name: 'hold-to-boost', labels: ['2.5x', 'Auto', '1/3', 'English', 'Sub'], subsRendered: true },
   // The source chip gets shorter on failover, pulling the subs chip left.
-  { name: 'after failover', labels: ['2.5x', 'Auto', '2/3', 'English'], subsRendered: true },
+  { name: 'after failover', labels: ['2.5x', 'Auto', '2/3', 'English', 'Sub'], subsRendered: true },
   // A long track language. One chip that does not fit must not move its peers.
-  { name: 'long track language', labels: ['2.5x', 'Auto', '2/3', 'English (SDH)'], subsRendered: true },
+  { name: 'long track language', labels: ['2.5x', 'Auto', '2/3', 'English (SDH)', 'Dub'], subsRendered: true },
 ];
 
 const DEVICES: Bar[] = [
@@ -291,12 +291,12 @@ for (const device of DEVICES) {
   );
 
   // Three-chip initial state: the subs chip does not exist, so only three slots
-  // are laid out at all. That alone is a 3-vs-4 row.
+  // are laid out at all. That alone is a 3-vs-5 row.
   const oldInitial = autoChips(d, TIMELINE[0].labels, false);
   const oldLoaded = autoChips(d, TIMELINE[1].labels, true);
   check(
     `[${d.name}] the old row dropped the subtitle chip entirely`,
-    oldInitial.length === 3 && oldLoaded.length === 4,
+    oldInitial.length === 3 && oldLoaded.length === 5,
     `initial ${oldInitial.length} chips, loaded ${oldLoaded.length}`
   );
   check(
@@ -307,9 +307,11 @@ for (const device of DEVICES) {
 
   const newXs = TIMELINE.map((s) => fixedSlots(d, s.labels, s.subsRendered));
   const reference = newXs[0];
-  const stable = newXs.every((xs) => xs.length === 4 && xs.every((x, i) => Math.abs(x - reference[i]) < 0.001));
+  const stable = newXs.every(
+    (xs) => xs.length === reference.length && xs.every((x, i) => Math.abs(x - reference[i]) < 0.001)
+  );
   check(
-    `[${d.name}] every state puts all four chips on the same four edges`,
+    `[${d.name}] every state puts all five chips on the same five edges`,
     stable,
     `got ${JSON.stringify(newXs)}`
   );

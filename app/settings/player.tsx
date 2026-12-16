@@ -48,6 +48,7 @@ const TRIGGER_WORDS: Record<(typeof PLAYER_TRIGGER_IDS)[number], { label: string
   quality: { label: 'Quality chip', hint: 'Resolution picker in the bottom bar' },
   source: { label: 'Source chip', hint: 'Stream source switcher' },
   subs: { label: 'Subtitles chip', hint: 'Subtitle track picker' },
+  audio: { label: 'Audio chip', hint: 'Sub/dub picker in the bottom bar' },
 };
 
 export default function PlayerSettings() {

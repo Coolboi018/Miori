@@ -174,6 +174,8 @@ const ICONS = {
   layers: Layers,
   /** Quality picker button. */
   quality: MonitorPlay,
+  /** Audio-language picker button (sub/dub). */
+  audio: Mic,
   /** Episode-back transport button in the player. */
   skipBack: SkipBack,
   /** Episode-forward transport button in the player. */

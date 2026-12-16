@@ -69,7 +69,7 @@ export const Trigger = memo(function Trigger({
   disabled,
   onPress,
 }: {
-  icon: 'speed' | 'quality' | 'layers' | 'subtitles' | 'subtitlesOff' | 'volumeOn' | 'volumeOff';
+  icon: 'speed' | 'quality' | 'layers' | 'subtitles' | 'subtitlesOff' | 'audio' | 'volumeOn' | 'volumeOff';
   label: string;
   active?: boolean;
   disabled?: boolean;

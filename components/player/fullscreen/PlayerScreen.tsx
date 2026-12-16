@@ -6893,6 +6893,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         sourceLabel={sources.length > 1 ? `${srcIndex + 1}/${sources.length}` : 'Source'}
         subsLabel={subsLabel}
         hasSubs={tracks.length > 0}
+        audioLabel={audio === 'dub' ? 'Dub' : 'Sub'}
         onMenu={setMenu}
         onMute={onMute}
         muted={muted}

@@ -330,14 +330,16 @@ export function usePlayerMenuRows({
     const rows: MenuRow[] = [
       {
         key: 'sub',
-        label: 'Japanese (Sub)',
-        hint: audio === 'sub' ? 'playing' : undefined,
+        label: 'Sub',
+        // "Sub"/"Dub", not "Japanese"/"English": a dub is whatever the
+        // provider localized it to, and the app does not know the language.
+        hint: audio === 'sub' ? 'playing' : 'Original audio',
         selected: audio === 'sub',
         busy: audioBusy === 'sub',
       },
       {
         key: 'dub',
-        label: 'English (Dub)',
+        label: 'Dub',
         hint:
           audio === 'dub'
             ? 'playing'
@@ -345,7 +347,7 @@ export function usePlayerMenuRows({
               ? 'Checking…'
               : dubState === 'unavailable'
                 ? 'Not dubbed yet'
-                : undefined,
+                : 'Localized audio',
         selected: audio === 'dub',
         busy: audioBusy === 'dub',
       },

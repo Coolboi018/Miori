@@ -687,7 +687,9 @@ async function buildOneSource(
   return {
     url: masterUrl,
     container: 'hls',
-    quality: typeLabel,
+    // The provider's name belongs in the row: "Soft Sub" alone made a Gotaku
+    // stream look like an anonymous source in the picker.
+    quality: `Gotaku ${typeLabel}`,
     audio: type === 'dub' ? 'dub' : 'sub',
     headers: emptyHeaders(),
     subtitles: subtitles.length ? subtitles : undefined,

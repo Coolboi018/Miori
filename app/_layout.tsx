@@ -441,9 +441,19 @@ export default function RootLayout() {
  * refreshes the app after it has been away, and it is scoped to STALE queries,
  * so a ten-second glance costs nothing.
  */
+/**
+ * How stale the extension catalogue must be before a foreground return asks
+ * GitHub again.
+ *
+ * A resume is not a relaunch: the launch sweep already ran, and the registry
+ * keeps its own single-flight + cooldown guard. Half an hour is the point where
+ * a re-check can plausibly find a new manifest, so a quick app switch costs
+ * nothing at all while an app left open all afternoon still picks up an upload.
+ */
+const EXTENSION_RECHECK_MS = 30 * 60_000;
+
 function useForegroundRefresh(): void {
-  useEffect(() => {
-    // Under the strict TypeScript API `currentState` widens to
+  useEffect(() => {    // Under the strict TypeScript API `currentState` widens to
     // `string | null | undefined`, so `previous` holds the widened read while
     // the `change` events below are always real statuses.
     let previous: string | null | undefined = AppState.currentState;
@@ -484,6 +494,26 @@ function useForegroundRefresh(): void {
        * revalidates under its own rules, as it always did.
        */
       if (leftAt === 0 || Date.now() - leftAt < RESUME_MIN_AWAY_MS) return;
+      /**
+       * THE EXTENSION CATALOGUE RIDES THE SAME RESUME.
+       *
+       * The launch sweep only runs when the app process starts; an app left
+       * open for hours ("Checked 7h ago") never asked again. This closes that
+       * gap without opening a spam path:
+       *
+       *   - only a real return (not a glance, not a permission dialog) reaches
+       *     here at all;
+       *   - the fetchedAt gate means a fresh catalogue costs NOTHING, so
+       *     repeated app switches inside half an hour send no request;
+       *   - `refreshRepo` is single-flight and enforces its own 30s success /
+       *     5s failure cooldown, so even a burst of resumes is one request;
+       *   - the whole walk keeps its 30s deadline and keeps cached manifests
+       *     on a transient failure.
+       */
+      const lastChecked = getRepoStates()[0]?.fetchedAt ?? 0;
+      if (Date.now() - lastChecked > EXTENSION_RECHECK_MS) {
+        void syncExtensions({ delayMs: EXTENSION_SYNC_DELAY_MS }).catch(() => {});
+      }
       // Two policies, one ring: the user's own list is FORCE-refreshed (it is
       // externally mutable — see `refreshUserListOnForeground`), everything
       // else is fetched only if stale. Parallel is safe: the sweep joins an

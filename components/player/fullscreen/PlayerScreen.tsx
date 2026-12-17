@@ -208,6 +208,9 @@ import {
   initialRecovery,
   noteRecovered,
   noteStable,
+  offlineCardDue,
+  reconnectNeedsReload,
+  RECONNECT_SETTLE_MS,
   RECOVERY_EXHAUSTED_MESSAGE,
   type RecoveryState,
 } from '@/lib/player/recovery';
@@ -1027,6 +1030,12 @@ export default function LandscapePlayer() {
   const wasOfflineRef = useRef(false);
   /** Where playback was when the connection dropped, for resume after reconnect. */
   const offlinePositionRef = useRef(0);
+  /** True while an offline, empty buffer shows the "Waiting for network" spinner. */
+  const [offlineWaiting, setOfflineWaiting] = useState(false);
+  /** When the offline empty-buffer wait began, ms. 0 = not waiting. */
+  const offlineWaitingSinceRef = useRef(0);
+  /** Pending post-reconnect check; a new drop, another reconnect or unmount cancels it. */
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Whether a 429 has already earned its one in-place retry this attempt. */
   const rateLimitRetryUsedRef = useRef(false);
   /** Pending 429 retry timer, so unmount can cancel it. */
@@ -2288,6 +2297,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         pipExitTimerRef.current = null;
         if (rateLimitRetryTimerRef.current) clearTimeout(rateLimitRetryTimerRef.current);
         rateLimitRetryTimerRef.current = null;
+        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
         // The "up next" card unmounts with this screen and clears its own
         // countdown, so there is no timer left here to cancel.
       };
@@ -5241,16 +5252,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         const now = Date.now();
         healthRef.current = noteInterruption(readHealth(now), now);
         setHealth((prev) => (prev.kind === 'unknown' ? prev : UNKNOWN_HEALTH));
-        // OFFLINE MID-PLAYBACK. Buffered content keeps playing, but once the
-        // buffer runs out (status flips to 'loading' / the playhead stops) there
-        // is nothing to wait for — surface the offline card instead of a ring
-        // that can never recover. The card pauses the player, which is correct:
-        // there is no stream to resume until the connection returns.
+        // OFFLINE MID-PLAYBACK. Buffered content keeps playing. Once the buffer
+        // runs out (status flips to 'loading' / the playhead stops), show the
+        // buffering ring with "Waiting for network" for the first
+        // `OFFLINE_CARD_AFTER_MS`; only then replace it with the offline card.
+        // A short drop can end and the stream refill by itself — an offline
+        // card on the first empty tick is a verdict before the evidence.
         if (
           desiredPlayingRef.current &&
           (player.status === 'loading' || !player.playing) &&
           !errorRef.current
         ) {
+          if (offlineWaitingSinceRef.current === 0) offlineWaitingSinceRef.current = now;
+          if (!offlineCardDue(offlineWaitingSinceRef.current, now)) {
+            setOfflineWaiting(true);
+            return;
+          }
+          setOfflineWaiting(false);
           const at = Math.max(player.currentTime, positionRef.current);
           if (at > 0) offlinePositionRef.current = at;
           // SAVE IT NOW. The reconnect restore reads this ref, but the ref dies
@@ -5262,6 +5280,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           setFailure(null);
           setError(OFFLINE_MESSAGE);
           errorRef.current = OFFLINE_MESSAGE;
+        } else {
+          offlineWaitingSinceRef.current = 0;
+          setOfflineWaiting(false);
         }
         return;
       }
@@ -6681,12 +6702,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   useEffect(() => {
     const wasOffline = wasOfflineRef.current;
     wasOfflineRef.current = offline;
-    if (!wasOffline || offline) return;
-
-    const now = Date.now();
-    healthRef.current = noteInterruption(readHealth(now), now);
-    setHealth(UNKNOWN_HEALTH);
-
+    if (offline) {
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+      return;
+    }
+    if (!wasOffline) return;
+    offlineWaitingSinceRef.current = 0;
+    setOfflineWaiting(false);
     const hadError = errorRef.current != null;
     const blocked = offlineBlockedRef.current;
     offlineBlockedRef.current = false;
@@ -6703,6 +6726,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      */
     if (mediaSwitchRef.current) return;
 
+    const now = Date.now();
+    healthRef.current = noteInterruption(readHealth(now), now);
+    setHealth(UNKNOWN_HEALTH);
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+
     // WHERE WERE WE? Three answers, and the LARGEST one is the truth:
     // `player.currentTime` is the live playhead (0 when a failed replace reset
     // it), `offlinePositionRef` is where the offline card stopped a buffered
@@ -6711,25 +6742,58 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // taking the live playhead alone is what made a reconnect reload restart
     // from the beginning of the episode.
     const at = Math.max(player.currentTime, offlinePositionRef.current, positionRef.current);
-    if (at > 0) pendingSeek.current = at;
 
     if (hadError) {
-      if (sourcesRef.current.length > 0) {
-        setFailure(null);
-        setError(null);
-        errorRef.current = null;
-        setReloadNonce((n) => n + 1);
-      } else {
+      if (sourcesRef.current.length === 0) {
         void load();
+        return;
       }
-      return;
+      // Clear the offline card and let the SAME item try to continue from where
+      // it stopped. The reload waits for the settle check below.
+      setFailure(null);
+      setError(null);
+      errorRef.current = null;
+      if (desiredPlayingRef.current) {
+        try {
+          player.play();
+        } catch {
+          /* the player may already be released */
+        }
+      }
     }
-    if (blocked) {
-      if (sourcesRef.current.length > 0) {
-        setReloadNonce((n) => n + 1);
-      } else {
+
+    /**
+     * WAIT BEFORE RELOADING (17 Dec).
+     *
+     * A reconnect used to bump `reloadNonce` at once, which re-opened an item
+     * that was about to refill by itself. Give the pipeline
+     * `RECONNECT_SETTLE_MS` first. At the check, reload ONLY when the player is
+     * in `error` or its playhead did not move; a paused viewer is left alone
+     * (a pause is not a frozen stream). Otherwise the stream recovered on its
+     * own and is left alone.
+     */
+    if (hadError || blocked) {
+      if (sourcesRef.current.length === 0) {
         void load();
+        return;
       }
+      if (at > 0) pendingSeek.current = at;
+      const startAt = player.currentTime;
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!mountedRef.current || offlineRef.current || mediaSwitchRef.current) return;
+        const live = playerRef.current;
+        if (!live) return;
+        const progressed = live.currentTime > startAt + 0.05;
+        const reload = desiredPlayingRef.current && reconnectNeedsReload(live.status, progressed);
+        if (reload) {
+          setReloadNonce((n) => n + 1);
+          return;
+        }
+        // Left alone: no replace is coming, so the armed restore must not linger.
+        pendingSeek.current = null;
+        if (qualityPhaseRef.current === 'failed') void gatherVariants(true);
+      }, RECONNECT_SETTLE_MS);
       return;
     }
     if (qualityPhaseRef.current === 'failed') void gatherVariants(true);
@@ -6951,9 +7015,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       health.kind === 'rebuffering' ||
       health.kind === 'stalled' ||
       playerLoading ||
-      qualityPreparing) &&
+      qualityPreparing ||
+      offlineWaiting) &&
     !error &&
-    !offline;
+    (!offline || offlineWaiting);
 
   /**
    * A malformed deep link renders NOTHING that could stream.
@@ -7087,6 +7152,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // signal; the ring clears from the `timeUpdate` listener the moment
         // frames resume.
         buffering={buffering && !loadStageUp}
+        bufferingLabel={offlineWaiting ? 'Waiting for network' : null}
         hasPrev={epNum > 1}
         // Aired, not the season total: ⏭ must dim on the last RELEASED episode
         // of an airing show, exactly where the countdown declines to fire.

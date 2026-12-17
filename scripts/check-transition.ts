@@ -177,7 +177,7 @@ check(
   'native loading shows the ring immediately and hides subtitles over a blank frame',
   /const \[playerLoading, setPlayerLoading\] = useState\(false\)/.test(screen) &&
     /p\.status === 'loading'/.test(screen) &&
-    /health\.kind === 'stalled' \|\|\s*playerLoading \|\|\s*qualityPreparing\)/.test(screen) &&
+    /health\.kind === 'stalled' \|\|\s*playerLoading \|\|\s*qualityPreparing(?:\s*\|\|\s*offlineWaiting)?\)/.test(screen) &&
     /hidden=\{[\s\S]{0,200}?loadStageUp \|\|[\s\S]{0,120}?!pictureUp \|\|[\s\S]{0,120}?startingPlayback \|\|[\s\S]{0,120}?playerLoading \|\|[\s\S]{0,120}?qualityPreparing/.test(
       screen
     ),

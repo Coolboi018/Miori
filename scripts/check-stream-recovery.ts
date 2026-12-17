@@ -47,7 +47,11 @@ import {
   initialRecovery,
   noteRecovered,
   noteStable,
+  offlineCardDue,
+  reconnectNeedsReload,
+  RECONNECT_SETTLE_MS,
   RECOVERY_COOLDOWN_MS,
+  OFFLINE_CARD_AFTER_MS,
   type RecoveryState,
   type StallEvidence,
 } from '../lib/player/recovery';
@@ -646,6 +650,49 @@ section('8. separate audio + the ABR ceiling');
     'the sources endpoint is asked for the language the viewer chose',
     /apiSources\(anilistId, ep, page\.session, audio\)/.test(filmu),
     'hardcoding audio=sub makes the dub tab a sub tab with a different label'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Offline wait + reconnect settle (17 Dec)
+// ---------------------------------------------------------------------------
+section('9. offline wait, then a settle before any reconnect reload');
+
+{
+  check('the offline card is NOT due before 15s', offlineCardDue(1000, 1000 + OFFLINE_CARD_AFTER_MS - 1), false);
+  check('the offline card is due at 15s', offlineCardDue(1000, 1000 + OFFLINE_CARD_AFTER_MS), true);
+  check('no waiting started means no card', offlineCardDue(0, 999_999), false);
+
+  check('an engine error always needs a reconnect reload', reconnectNeedsReload('error', true), true);
+  check('a frozen playhead needs a reconnect reload', reconnectNeedsReload('readyToPlay', false), true);
+  check('a playing stream is left alone', reconnectNeedsReload('readyToPlay', true), false);
+  check('a buffering stream whose playhead moved is left alone', reconnectNeedsReload('loading', true), false);
+  check('a loading stream with a frozen playhead needs a reload', reconnectNeedsReload('loading', false), true);
+
+  verify(
+    'a reconnect waits 2.5s and reloads only on error or a frozen playhead',
+    /reconnectNeedsReload\(live\.status, progressed\)/.test(screen) &&
+      /const reload = desiredPlayingRef\.current && reconnectNeedsReload/.test(screen) &&
+      /setTimeout\(\(\) => \{[\s\S]{0,500}?reconnectNeedsReload[\s\S]{0,250}?setReloadNonce/.test(screen) &&
+      /RECONNECT_SETTLE_MS/.test(screen),
+    'an immediate reload reopened a stream that was about to refill by itself'
+  );
+  verify(
+    'the old immediate reload on reconnect is gone',
+    !/if \(hadError\) \{[\s\S]{0,300}?setReloadNonce/.test(screen),
+    'bumping reloadNonce at the reconnect edge is the bug this pass fixes'
+  );
+  verify(
+    'offline + empty buffer shows the spinner with "Waiting for network" first',
+    /if \(!offlineCardDue\(offlineWaitingSinceRef\.current, now\)\) \{\s*setOfflineWaiting\(true\);\s*return;/.test(screen) &&
+      /bufferingLabel=\{offlineWaiting \? 'Waiting for network' : null\}/.test(screen) &&
+      /offlineWaiting\) &&\s*!error &&\s*\(!offline \|\| offlineWaiting\)/.test(screen),
+    'the offline card used to replace the ring on the first empty tick'
+  );
+  verify(
+    'the reconnect timer is cancelled on unmount and on a new drop',
+    (screen.match(/clearTimeout\(reconnectTimerRef\.current\)/g) ?? []).length >= 3,
+    'a pending reconnect check holding a released VideoPlayer throws on the way out, and a stale check must not act on the next drop'
   );
 }
 

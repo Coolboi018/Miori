@@ -280,3 +280,43 @@ export function decideRecovery(
   // walk's wrap is where an episode is declared unplayable (`failover.ts`).
   return { action: { kind: 'failover' }, state: spend(state, now, {}) };
 }
+
+/**
+ * How long the player waits after the network returns before it may reload.
+ *
+ * A reconnect used to bump `reloadNonce` at once, which re-opened an item that
+ * was about to refill by itself — the same "reload during a hiccup" this file
+ * already fixed for a slow but alive pipe. 2.5s is long enough for the native
+ * player to show a moving playhead or an error, and short enough that a truly
+ * dead pipeline does not sit frozen.
+ */
+export const RECONNECT_SETTLE_MS = 2_500;
+
+/**
+ * How long an offline stream with an empty buffer shows the buffering spinner
+ * (with "Waiting for network") before the offline card replaces it.
+ *
+ * 15s matches `STALL_MS`: a short drop is waited out, not reported as an error
+ * on the first empty tick.
+ */
+export const OFFLINE_CARD_AFTER_MS = 15_000;
+
+/** Is the offline empty-buffer wait past the grace, so the card is due? */
+export function offlineCardDue(waitingSince: number, now: number): boolean {
+  return waitingSince > 0 && now - waitingSince >= OFFLINE_CARD_AFTER_MS;
+}
+
+/**
+ * At the reconnect settle check: does the player need a reload?
+ *
+ * ONLY an engine error or a frozen playhead earns one. A playhead that moved
+ * (or a status that is merely loading with the clock advancing) is a player
+ * that recovered on its own — leave it alone. The caller decides about a
+ * paused viewer (`desiredPlayingRef`), because a pause is not a frozen stream.
+ */
+export function reconnectNeedsReload(
+  status: 'idle' | 'loading' | 'readyToPlay' | 'error',
+  progressed: boolean
+): boolean {
+  return status === 'error' || !progressed;
+}

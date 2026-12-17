@@ -347,6 +347,7 @@ export const CenterTransport = memo(function CenterTransport({
   // visibility comes from the external store, not a prop
   playing,
   buffering,
+  bufferingLabel,
   hasPrev,
   hasNext,
   onPlayPause,
@@ -357,6 +358,8 @@ export const CenterTransport = memo(function CenterTransport({
   // visibility from store
   playing: boolean;
   buffering: boolean;
+  /** Caption under the ring, only for the offline wait ("Waiting for network"). */
+  bufferingLabel?: string | null;
   hasPrev: boolean;
   hasNext: boolean;
   onPlayPause: () => void;
@@ -394,7 +397,8 @@ export const CenterTransport = memo(function CenterTransport({
   // Buffering replaces the transport rather than sitting under it. See the
   // header: the button is useless mid-rebuffer and its presence suggests it is
   // not. The ring has no caption and no buffer readout — see the words
-  // decision above the component.
+  // decision above the component — except for the offline wait, which names
+  // what it is waiting on.
   if (buffering) {
     return (
       <Animated.View style={[styles.centerBox, appearance]} pointerEvents={visible ? 'box-none' : 'none'}>
@@ -413,6 +417,11 @@ export const CenterTransport = memo(function CenterTransport({
         >
           <ActivityRing />
         </Pressable>
+        {bufferingLabel ? (
+          <Text style={styles.bufferingLabel} accessibilityLiveRegion="polite">
+            {bufferingLabel}
+          </Text>
+        ) : null}
       </Animated.View>
     );
   }
@@ -1004,6 +1013,14 @@ const styles = StyleSheet.create({
   ringPressable: {
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  bufferingLabel: {
+    marginTop: 14,
+    color: 'rgba(255,255,255,0.85)',
+    fontFamily: font.medium,
+    fontSize: 13,
+    lineHeight: 18,
+    textAlign: 'center',
   },
   centerRow: {
     flexDirection: 'row',

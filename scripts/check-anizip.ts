@@ -117,7 +117,9 @@ section('4. Protections and wiring (static)');
   const mod = src('lib/media/anizipEpisodes.ts');
   const kitsu = src('lib/media/kitsuEpisodes.ts');
   const detail = src('app/anime/[id].tsx');
-  const player = src('components/player/fullscreen/PlayerScreen.tsx');
+  const player =
+    src('components/player/fullscreen/PlayerScreen.tsx') +
+    src('components/player/fullscreen/hooks/useEpisodeMeta.ts');
   const data = src('app/settings/data.tsx');
   const ok = (name: string, pass: boolean) => check(name, pass, true);
 

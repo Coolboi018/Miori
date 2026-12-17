@@ -758,6 +758,7 @@ const ROOT = process.cwd();
  * so an unstripped search for that pattern finds the explanation and reports it
  * as the bug.
  */
+const subsHook = readFileSync(`${ROOT}/components/player/fullscreen/hooks/usePlayerSubtitles.ts`, 'utf8');
 const screen = readFileSync(`${ROOT}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/^[ \t]*\/\/.*$/gm, '');
@@ -917,7 +918,7 @@ check(
 );
 check(
   'the subtitle fetch has a deadline',
-  /fetchText\(t\.url, 10_000/.test(screen),
+  /fetchText\(t\.url, 10_000/.test(screen + subsHook),
   'a bare `fetch` on a stalled host never settles and never says so'
 );
 check(

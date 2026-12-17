@@ -917,6 +917,7 @@ console.log('\n[player wiring]');
 
 {
   const screen = code('components/player/fullscreen/PlayerScreen.tsx');
+  const cueHook = code('components/player/fullscreen/hooks/usePlayerSubtitles.ts');
 
   // The `off` branch specifically, not the whole file: `useState<SubtitleTrack[]>([])`
   // is a legal initialiser and has the same text as the bug.
@@ -971,7 +972,7 @@ console.log('\n[player wiring]');
   // the shared placeholder clock instead of calling `publishCue` itself.
   check(
     'the cue fetch goes through the cache, so a reload does not re-download the track',
-    /cueLoad\(\s*t\.url/.test(screen),
+    /cueLoad\(\s*t\.url/.test(cueHook),
     'found no cueLoad(t.url …) in the player'
   );
   check(

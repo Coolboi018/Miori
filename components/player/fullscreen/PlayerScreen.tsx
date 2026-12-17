@@ -60,7 +60,7 @@ import {
   TopBar,
   TOP_BAR_TOTAL,
 } from './Chrome';
-import { EpisodePanel, type PanelEpisode } from './EpisodePanel';
+import { EpisodePanel } from './EpisodePanel';
 import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
 import { LoadingStage } from './LoadingStage';
 import PlayerDebugOverlay, {
@@ -73,6 +73,8 @@ import { useChromeState } from './hooks/useChromeState';
 import { useSpeedControl } from './hooks/useSpeedControl';
 import { usePipLifecycle } from './hooks/usePipLifecycle';
 import { useVerticalSwipe } from './hooks/useVerticalSwipe';
+import { usePlayerSubtitles } from './hooks/usePlayerSubtitles';
+import { useEpisodeMeta } from './hooks/useEpisodeMeta';
 import { SettingsPanel } from './SettingsPanel';
 import { shouldAutoEnterPip } from '@/lib/player/pip';
 import { SubtitleStage } from './SubtitleStage';
@@ -101,15 +103,13 @@ import {
   type PlaybackHealth,
 } from '@/lib/player/health';
 import { effectiveRate, formatRate, isBoosting } from '@/lib/player/speed';
-import { parseVTT, type Cue } from '@/lib/subtitles/vtt';
+import type { Cue } from '@/lib/subtitles/vtt';
 import { buildSubtitleFrame } from '@/lib/subtitles/frame';
-import { cueLoad } from '@/lib/subtitles/cueCache';
 import { cueLookupTime, SUBTITLE_TICK_MS } from '@/lib/subtitles/clock';
 import { resolveSubtitleStyle } from '@/lib/subtitles/style';
-import { NO_TRACK, SUBTITLE_OFF, pickTrack, preferenceFor } from '@/lib/subtitles/select';
+import { NO_TRACK, SUBTITLE_OFF, preferenceFor } from '@/lib/subtitles/select';
 import { clearPosition, loadPosition, loadPositions, SAVE_EVERY, savePosition, markSynced } from '@/lib/progress';
 import { createRegistry, NoSourcesError, resolveEpisode } from '@/lib/extensions/registry';
-import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
 import { capFor, QUALITY_HANDOFF_SETTLE_MS, QUALITY_HANDOFF_TIMEOUT_MS } from '@/lib/player/rung';
 import {
@@ -119,23 +119,13 @@ import {
   NO_AUDIO_RECHECK_MS,
   SILENCE_MAX_POSITION_S,
 } from '@/lib/player/silence';
-import type { AudioLanguage, EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
+import type { AudioLanguage, EpisodeInfo, WatchSource } from '@/lib/extensions/types';
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
-import { episodesToShow, isPlaceholderEpisodeTitle, nextPlayableEpisode } from '@/lib/anilist/episodes';
+import { episodesToShow, nextPlayableEpisode } from '@/lib/anilist/episodes';
 import { MARK_FINISHED, SHORT_EPISODE, SYNC_AT } from '@/lib/anilist/progress';
-import {
-  kitsuEpisodeVersion,
-  mergeKitsuMeta,
-  peekKitsuEpisodes,
-  resolveKitsuEpisodes,
-  titleNames,
-} from '@/lib/media/kitsuEpisodes';
-import {
-  anizipEpisodeVersion,
-  peekAniZipEpisodes,
-  resolveAniZipEpisodes,
-} from '@/lib/media/anizipEpisodes';
+import { mergeKitsuMeta, peekKitsuEpisodes } from '@/lib/media/kitsuEpisodes';
+import { anizipEpisodeVersion, peekAniZipEpisodes, resolveAniZipEpisodes } from '@/lib/media/anizipEpisodes';
 import { needsAniZip } from '@/lib/media/anizipMeta';
 import { useQueryClient } from '@tanstack/react-query';
 import { useUserId } from '@/lib/auth/session';
@@ -405,10 +395,6 @@ export default function LandscapePlayer() {
   // separate so the merge can be re-run without re-reading progress from disk.
   const [sourceEpisodes, setSourceEpisodes] = useState<EpisodeInfo[]>([]);
   const [resumePositions, setResumePositions] = useState<Record<number, number>>({});
-  const [kitsuVersion, setKitsuVersion] = useState(0);
-  /** ani.zip fallback version — bumped when the fallback title lands. */
-  const [anizipVersion, setAnizipVersion] = useState(0);
-  const [visibleNums, setVisibleNums] = useState('');
   const [totalEps, setTotalEps] = useState(0);
   /**
    * The AniList detail payload this episode was loaded against — kept as state
@@ -441,121 +427,24 @@ export default function LandscapePlayer() {
   const anilistProgress = listEntry?.progress ?? 0;
   const anilistOwnsProgress = listEntry != null;
 
-  // Derived panel episodes: source list decorated by Kitsu, keyed on the version
-  // counter so a late Kitsu page landing re-merges without re-fetching.
-  const episodes = useMemo<PanelEpisode[]>(() => {
-    void kitsuVersion;
-    void anizipVersion;
-    const merged = mergeKitsuMeta(
-      sourceEpisodes,
-      peekKitsuEpisodes(animeId),
-      peekAniZipEpisodes(animeId)
-    );
-    return merged.map((e) => ({
-      number: e.number,
-      title: e.title,
-      poster: e.poster ?? null,
-      duration: e.duration ?? null,
-      // A local position is DROPPED, not merged, when AniList tracks the title
-      // — same as the details page. It still does its real job (the player
-      // seeks with it); it just cannot vote on whether an episode was watched.
-      position: anilistOwnsProgress ? 0 : resumePositions[e.number] ?? 0,
-      watchedOverride: anilistOwnsProgress && e.number <= anilistProgress,
-    }));
-  }, [
+  // Episode list decoration (Kitsu + ani.zip), the episode title and the
+  // visible-row fetch live in `useEpisodeMeta`.
+  const {
+    episodes,
+    episodeTitle,
+    visibleNums,
+    setVisibleNums,
+    handleVisibleNumbers,
+    setAnizipVersion,
+  } = useEpisodeMeta({
+    animeId,
+    epNum,
+    mediaDetail,
     sourceEpisodes,
     resumePositions,
-    animeId,
-    kitsuVersion,
-    anizipVersion,
     anilistOwnsProgress,
     anilistProgress,
-  ]);
-
-  /**
-   * The name of the episode that is coming, from whatever is already known.
-   *
-   * This used to be STATE, committed only after the SOURCE's episode list
-   * returned — the very fetch the scrape is waiting on — so the first-load stage
-   * said "Episode 2" and no name for its entire life, then the name appeared
-   * once the stage was gone. The panel's list is the right source: source rows
-   * decorated by Kitsu, and Kitsu is the side that actually carries episode
-   * names. Deriving it means the name paints as soon as either side has it,
-   * which on the usual details → play route is at mount (the cache is warm).
-   * `isPlaceholderEpisodeTitle` keeps the padding `episodesToShow` inserts from
-   * being rendered as if it were a name.
-   */
-  const episodeTitle = useMemo(() => {
-    const found = episodes.find((e) => e.number === epNum)?.title;
-    return isPlaceholderEpisodeTitle(found, epNum) ? null : found;
-  }, [episodes, epNum]);
-
-  /**
-   * The title's names, for Kitsu's mapping fallback (see `titleNames`).
-   *
-   * `mediaDetail` lands after the first render, so this starts empty and the
-   * effects below re-run once it arrives — they are idempotent and cached.
-   */
-  const kitsuTitles = useMemo(() => titleNames(mediaDetail?.title), [mediaDetail?.title]);
-
-  /**
-   * Ask Kitsu for THIS episode's page at load time.
-   *
-   * The panel only resolves Kitsu pages from its own visible rows, so an
-   * auto-advance into an episode the viewer has not scrolled to had no name to
-   * show while the source was being scraped. Kitsu is the cheap side of this
-   * screen (one page, cached per title), and it does not depend on the video
-   * scrape at all, so it is asked in parallel and the name fills in mid-load.
-   */
-  useEffect(() => {
-    if (!animeId || !epNum) return;
-    let cancelled = false;
-    void resolveKitsuEpisodes(animeId, [epNum], kitsuTitles, mediaDetail?.idMal).then(() => {
-      if (cancelled) return;
-      setKitsuVersion(kitsuEpisodeVersion(animeId));
-      if (!needsAniZip([epNum], peekKitsuEpisodes(animeId))) return;
-      void resolveAniZipEpisodes(animeId, [epNum]).then(() => {
-        if (!cancelled) setAnizipVersion(anizipEpisodeVersion(animeId));
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [animeId, epNum, kitsuTitles, mediaDetail?.idMal]);
-
-  // Kitsu fill-in for the panel. Viewability comes from the EpisodePanel's
-  // FlatList (no pager here — the panel is a scrollable list), debounced so a
-  // fast scroll collapses into one request. `visibleNums` is a string key so
-  // the effect only re-fires when the visible set actually changes.
-  useEffect(() => {
-    if (!visibleNums || !animeId) return;
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void resolveKitsuEpisodes(
-        animeId,
-        visibleNums.split(',').map(Number),
-        kitsuTitles,
-        mediaDetail?.idMal
-      ).then(() => {
-        if (cancelled) return;
-        setKitsuVersion(kitsuEpisodeVersion(animeId));
-        const nums = visibleNums.split(',').map(Number);
-        if (!needsAniZip(nums, peekKitsuEpisodes(animeId))) return;
-        void resolveAniZipEpisodes(animeId, nums).then(() => {
-          if (!cancelled) setAnizipVersion(anizipEpisodeVersion(animeId));
-        });
-      });
-    }, 200);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [animeId, visibleNums, kitsuTitles, mediaDetail?.idMal]);
-
-  const handleVisibleNumbers = useCallback((nums: number[]) => {
-    const key = nums.slice().sort((a, b) => a - b).join(',');
-    setVisibleNums((prev) => (prev === key ? prev : key));
-  }, []);
+  });
 
   const [resolving, setResolving] = useState(true);
   /**
@@ -718,9 +607,6 @@ export default function LandscapePlayer() {
   liveHeightRef.current = liveHeight;
 
   // --- Subtitles ----------------------------------------------------------
-  const [tracks, setTracks] = useState<SubtitleTrack[]>([]);
-  const [trackIndex, setTrackIndex] = useState(0);
-  const [cues, setCues] = useState<Cue[]>([]);
 
   /**
    * The subtitle preferences, read through the store's hook rather than
@@ -735,6 +621,8 @@ export default function LandscapePlayer() {
   const subsBackground = useSetting('subs.background');
   const subsColor = useSetting('subs.color');
   const subsDelayMs = useSetting('subs.delayMs');
+  // Tracks, selected track and cues live in `usePlayerSubtitles`.
+  const { tracks, setTracks, trackIndex, setTrackIndex, cues, setCues } = usePlayerSubtitles(subsLanguage);
   /**
    * Which half of the screen drives volume and which drives brightness — see
    * `PLAYER_SWIPE_SIDES`. Mapped to the gesture's shape here (once per change)
@@ -804,7 +692,7 @@ export default function LandscapePlayer() {
   useEffect(() => {
     if (!panelOpen || visibleNums || !episodes.length) return;
     setVisibleNums(String(epNum));
-  }, [panelOpen, visibleNums, episodes.length, epNum]);
+  }, [panelOpen, visibleNums, episodes.length, epNum, setVisibleNums]);
   /**
    * PiP support, read SYNCHRONOUSLY.
    *
@@ -2675,7 +2563,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         loadBusyRef.current = false;
       }
     }
-  }, [animeId, epNum, linkOk, queryClient, bumpLedger, audioFallback]);
+  }, [animeId, epNum, linkOk, queryClient, bumpLedger, audioFallback, setAnizipVersion]);
 
   useEffect(() => {
     // `linkOk` rather than an isFinite check. `Number.isFinite(NaN)` is false so
@@ -5354,75 +5242,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   });
 
   // -------------------------------------------------------------------------
-  // Subtitles
-  // -------------------------------------------------------------------------
-  useEffect(() => {
-    const t = tracks[trackIndex];
-    if (!t) {
-      setCues([]);
-      return;
-    }
-    let live = true;
-    /**
-     * `fetchText`, NOT a bare `fetch`.
-     *
-     * A bare `fetch` with no signal has no deadline at all: a subtitle host that
-     * accepts the connection and then stalls holds the request open forever, the
-     * `.catch` below never runs, and the viewer gets silence with no spinner, no
-     * message and no retry — indistinguishable from a source that ships no
-     * subtitles at all. That is the same hang `fetchTimed` was written to close
-     * for the extension client, arriving through a door nobody checked.
-     *
-     * It also cannot be aborted mid-flight; `live` only suppresses the state
-     * write, so switching tracks stacked one open request per tap.
-     */
-    // THROUGH THE CUE CACHE. A source reload, a quality switch, a failover and
-    // a reconnect all hand over a fresh `tracks` array and re-run this effect
-    // — and every one of them used to re-download and re-parse the same .vtt,
-    // leaving the screen wordless for the length of that round trip. The cache
-    // (and its in-flight map, so two rapid switches share one download) makes
-    // the handover instant; `fetchText` is still the only network edge, with
-    // its deadline, because the parse is not allowed to own a URL's lifetime.
-    void cueLoad(t.url, () =>
-      fetchText(t.url, 10_000, { headers: t.headers }, 'Subtitles').then(parseVTT)
-    )
-      .then((list) => {
-        if (live) setCues(list);
-      })
-      .catch(() => {
-        // Empty cues is the right failure value — the overlay renders nothing —
-        // but it must not be the ONLY signal, which is why the row is greyed
-        // rather than hidden. See the `subsLabel` comment below.
-        if (live) setCues([]);
-      });
-    return () => {
-      live = false;
-    };
-  }, [tracks, trackIndex]);
-
-  /**
-   * Which track plays, derived — never stored as an index the user has to be
-   * right about.
-   *
-   * The previous version was two effects: one reset the index to `0` on every
-   * source load, and another pushed it to the first English track. That second
-   * effect fired whenever the `tracks` ARRAY changed identity, and a source load
-   * hands over a fresh array — so switching quality, or failing over to another
-   * CDN, silently threw the viewer's choice away and put English back. Nothing
-   * errored; the pick was just gone.
-   *
-   * One derived index, recomputed from the stored LANGUAGE, is what makes the
-   * choice survive a reload. `pickTrack` holds the precedence — honour the
-   * preference, else English, else the first track — and
-   * `scripts/check-subtitles.ts` pins it.
-   */
-  const wantedTrack = useMemo(() => pickTrack(tracks, subsLanguage), [tracks, subsLanguage]);
-
-  useEffect(() => {
-    setTrackIndex(wantedTrack);
-  }, [wantedTrack]);
-
-  // -------------------------------------------------------------------------
   // Skip markers
   // -------------------------------------------------------------------------
   /**
@@ -5934,7 +5753,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       if (pref) setSetting('subs.language', pref);
     }
     setMenu(null);
-  }, [tracks, setMenu]);
+  }, [tracks, setMenu, setTrackIndex]);
 
   /**
    * THE SKIP BUTTON, AT SCREEN LEVEL — one seat, two jobs.

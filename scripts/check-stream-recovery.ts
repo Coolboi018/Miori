@@ -340,6 +340,9 @@ const ROOT = process.cwd();
 const screen = readFileSync(`${ROOT}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8')
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/^[ \t]*\/\/.*$/gm, '');
+const pipHook = readFileSync(`${ROOT}/components/player/fullscreen/hooks/usePipLifecycle.ts`, 'utf8')
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/^[ \t]*\/\/.*$/gm, '');
 
 /** A boolean assertion, with the reason a failure matters. */
 function verify(name: string, ok: boolean, detail: string): void {
@@ -460,8 +463,8 @@ verify(
 );
 verify(
   'the heal timer, the PiP timers and the 429 retry cannot outlive the screen',
-  /clearTimeout\(pipExitTimerRef\.current\)/.test(screen) &&
-    /clearTimeout\(subsRestoreTimerRef\.current\)/.test(screen) &&
+  /clearTimeout\(pipExitTimerRef\.current\)/.test(pipHook) &&
+    /clearTimeout\(subsRestoreTimerRef\.current\)/.test(pipHook) &&
     /clearTimeout\(rateLimitRetryTimerRef\.current\)/.test(screen),
   'a timer holding a released VideoPlayer is the red box on the way out'
 );

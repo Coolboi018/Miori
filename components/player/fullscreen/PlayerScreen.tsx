@@ -45,7 +45,6 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useEvent } from 'expo';
 import {
-  isPictureInPictureSupported,
   useVideoPlayer,
   VideoView,
   type VideoPlayer,
@@ -60,42 +59,22 @@ import {
   CenterTransport,
   TopBar,
   TOP_BAR_TOTAL,
-  type MenuId,
 } from './Chrome';
 import { EpisodePanel, type PanelEpisode } from './EpisodePanel';
 import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
 import { LoadingStage } from './LoadingStage';
+import PlayerDebugOverlay, {
+  PLAYER_DEBUG_ENABLED,
+  markLoadReason,
+  type PlayerDebugSnapshot,
+} from './PlayerDebugOverlay';
 import { GestureSurface } from './GestureSurface';
-import {
-  clampUnit,
-  sidesFor,
-  type SwipeKind,
-  type SwipeSide,
-} from './verticalSwipe';
-import {
-  beginBrightnessSession,
-  endBrightnessSession,
-  readBrightness,
-  setBrightness,
-} from '@/lib/player/brightness';
-import { scheduleSideHudHide, showSideHud } from '@/lib/player/sideHud';
-import {
-  beginVolumeSession,
-  cancelVolumeWrites,
-  commitVolume,
-  readVolume,
-  setVolume,
-  setVolumeFallback,
-  usingDeviceVolume,
-} from '@/lib/player/volume';
+import { useChromeState } from './hooks/useChromeState';
+import { useSpeedControl } from './hooks/useSpeedControl';
+import { usePipLifecycle } from './hooks/usePipLifecycle';
+import { useVerticalSwipe } from './hooks/useVerticalSwipe';
 import { SettingsPanel } from './SettingsPanel';
-import {
-  PIP_HANDOFF_GRACE_MS,
-  PIP_SUBS_SETTLE_MS,
-  playbackStage,
-  shouldAutoEnterPip,
-  shouldHoldPlayback,
-} from '@/lib/player/pip';
+import { shouldAutoEnterPip } from '@/lib/player/pip';
 import { SubtitleStage } from './SubtitleStage';
 import { publishCue } from '@/lib/player/cueStore';
 import { applyTuning, tuningFor } from '@/lib/player/tuning';
@@ -121,17 +100,7 @@ import {
   type HealthState,
   type PlaybackHealth,
 } from '@/lib/player/health';
-import {
-  beginBoost,
-  commitSpeed,
-  effectiveRate,
-  endBoost,
-  formatRate,
-  initialSpeed,
-  isBoosting,
-  rampBoost,
-  type SpeedState,
-} from '@/lib/player/speed';
+import { effectiveRate, formatRate, isBoosting } from '@/lib/player/speed';
 import { parseVTT, type Cue } from '@/lib/subtitles/vtt';
 import { buildSubtitleFrame } from '@/lib/subtitles/frame';
 import { cueLoad } from '@/lib/subtitles/cueCache';
@@ -181,7 +150,6 @@ import {
   type SubtitleSizeKey,
 } from '@/lib/settings/store';
 import { useSetting } from '@/lib/settings/useSetting';
-import { motion } from '@/lib/ui/tokens';
 // The resolve's two windows and the failover budgets live in `lib/player/`
 // (`resolveWindow.ts`, `failover.ts`) rather than inline here: the check
 // battery has to drive the REAL decision code, and a component cannot be
@@ -242,7 +210,6 @@ import {
   writeDubAbsence,
   writeResolveCache,
 } from '@/lib/player/resolveCache';
-import { setChromeVisible } from '@/lib/player/chromeVisibility';
 import {
   isOffline,
   isOfflineError,
@@ -624,6 +591,8 @@ export default function LandscapePlayer() {
    * immediately instead of following it. Cleared on the next status event.
    */
   const [playerLoading, setPlayerLoading] = useState(false);
+  /** Temporary debug overlay switch: off by default, debug-enabled builds only. */
+  const [debugOverlay, setDebugOverlay] = useState(false);
   /**
    * Whether this player screen is the one on top. Used to stop the screen from
    * staying awake on OTHER pages: the player can stay mounted in the navigation
@@ -772,8 +741,6 @@ export default function LandscapePlayer() {
    * rather than passed as the raw key, so the surface never has to know what a
    * setting is.
    */
-  const swipeSideSetting = useSetting('player.swipeSides');
-  const swipeSides = useMemo(() => sidesFor(swipeSideSetting), [swipeSideSetting]);
 
   /**
    * One resolved object for the overlay, so the offset arithmetic exists once.
@@ -794,25 +761,28 @@ export default function LandscapePlayer() {
     [subsSize, subsPosition, subsPositionFrac, subsBackground, subsColor]
   );
 
-  // --- Speed --------------------------------------------------------------
-  /**
-   * ONE state object, ONE writer of `player.playbackRate`.
-   *
-   * `speed` is `{committed, boost}`; the engine always gets `effectiveRate(speed)`.
-   * Nothing in this file may assign `player.playbackRate` from anything else —
-   * that single rule is the fix. See the header of `lib/player/speed.ts` for the
-   * ShonenX bug this prevents.
-   */
-  const [speed, setSpeed] = useState<SpeedState>(() => initialSpeed(1));
-  const [customSpeedOpen, setCustomSpeedOpen] = useState(false);
-  const [customSpeedText, setCustomSpeedText] = useState('');
+  // Speed lives in `useSpeedControl` (hooks/useSpeedControl.ts) — one state
+  // object and one writer of `player.playbackRate`, as `lib/player/speed.ts` requires.
 
   // --- Chrome -------------------------------------------------------------
-  const showControlsRef = useRef(true);
-  const [locked, setLocked] = useState(false);
-  const lockedRef = useRef(false);
-  lockedRef.current = locked;
-  const [menu, setMenu] = useState<MenuId>(null);
+  const {
+    locked,
+    lockedRef,
+    menu,
+    setMenu,
+    panelOpen,
+    setPanelOpen,
+    hideChrome,
+    pokeControls,
+    toggleControls,
+    holdChrome,
+    onToggleLock,
+    onOpenEpisodes,
+    onToggleSettingsMenu,
+    onCloseMenu,
+    onNavigateMenu,
+    onClosePanel,
+  } = useChromeState(setUpNext);
   /**
    * A LIST REFRESH IN FLIGHT, SHOWN IN THE SHEET (5 Dec).
    *
@@ -827,7 +797,6 @@ export default function LandscapePlayer() {
    */
   const [refreshingSources, setRefreshingSources] = useState(false);
   const refreshTicketRef = useRef(0);
-  const [panelOpen, setPanelOpen] = useState(false);
 
   // Seed the Kitsu fetch when the panel opens at the current episode, in case
   // the FlatList's viewability callback is slow to fire on the first render.
@@ -848,7 +817,6 @@ export default function LandscapePlayer() {
    * the viewer's finger, before they settled. The lazy initialiser has the right
    * value on the very first render, so the top bar is laid out once.
    */
-  const [pipSupported] = useState(isPictureInPictureSupported);
   /**
    * WHETHER THE SYSTEM OWNS THE PICTURE RIGHT NOW, as RENDER state.
    *
@@ -872,7 +840,6 @@ export default function LandscapePlayer() {
    * The PiP window's own expand/close overlay is the system's, and a headset's
    * media button still reaches the player through the session it already keeps.
    */
-  const [pipOn, setPipOn] = useState(false);
   /**
    * IS THE VIDEO IN A SYSTEM PIP WINDOW?
    *
@@ -882,22 +849,18 @@ export default function LandscapePlayer() {
    * than state because the transport policy reads it from timers and player
    * listeners that must not be rebuilt when PiP toggles.
    */
-  const pipActiveRef = useRef(false);
   /**
    * Timestamp until which subtitle publishing is parked after a PiP exit — 0
    * means "not parked". See `PIP_SUBS_SETTLE_MS`.
    */
   const subsHoldUntilRef = useRef(0);
   /** Timer that restores subtitle publishing once the PiP window has settled. */
-  const subsRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Pending "did a PiP handoff start?" timer. See `PIP_HANDOFF_GRACE_MS`. */
-  const pipHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /**
    * True once the app has backgrounded with no PiP handoff and playback has been
    * held. Stays true until the viewer returns, and is what makes a remote play
    * (a headset button) unable to restart audio behind a locked screen.
    */
-  const backgroundHoldRef = useRef(false);
   /**
    * Pending "was that PiP exit a close or an expand?" check.
    *
@@ -906,13 +869,11 @@ export default function LandscapePlayer() {
    * episode the viewer just brought back to the screen. The check is deferred
    * instead; see `onPipStop`.
    */
-  const pipExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /**
    * The video surface. Needed because `startPictureInPicture()` is a method on
    * the VIEW — the view owns the native PiP surface, and there is no
    * player-side equivalent to call instead.
    */
-  const videoViewRef = useRef<VideoView>(null);
   /** Pending "this source never rendered" timer. */
   const frameWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** The pending silent-picture check; cleared by every new media item. */
@@ -1075,6 +1036,18 @@ export default function LandscapePlayer() {
    * already use.
    */
   const playerRef = useRef<VideoPlayer | null>(null);
+  /**
+   * TEMPORARY DEBUG OVERLAY (17 Dec). Refs only: no state is added to this
+   * screen, so the overlay cannot change timing or add a re-render here. Flip
+   * `EXPO_PUBLIC_PLAYER_DEBUG=1` at bundle time to see it (the preview profile sets it).
+   */
+  const debugSnapshotRef = useRef<PlayerDebugSnapshot>({
+    loadState: 'opening',
+    isBuffering: false,
+    spinnerVisible: false,
+    lastLoadReason: 'open',
+    terms: {},
+  });
 
   const clearFrameWatchdog = useCallback(() => {
     if (frameWatchdogRef.current) clearTimeout(frameWatchdogRef.current);
@@ -1761,7 +1734,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   const refreshedRef = useRef<Set<number>>(new Set());
   /** Synchronous guard so two failover calls in one tick cannot both refresh. */
   const refreshBusyRef = useRef(false);
-  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const presenceTitle = useRef('');
   const presenceMedia = useRef<PresenceMedia | undefined>(undefined);
   const syncProgressRef = useRef<(ep: number) => Promise<unknown>>(async () => {});
@@ -2063,113 +2035,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // -------------------------------------------------------------------------
   // SPEED — the one write path to `player.playbackRate`
   // -------------------------------------------------------------------------
-  useEffect(() => {
-    player.playbackRate = effectiveRate(speed);
-  }, [player, speed]);
-
-  /**
-   * Persist only the COMMITTED rate.
-   *
-   * Called from the menu path, never from the hold path. A user who long-presses
-   * to 2.5x and lets go must not have written 2.5x into their preferences — the
-   * gesture is a momentary accelerator, not a choice.
-   */
-  const persistSpeed = useCallback((s: SpeedState) => {
-    setSetting('player.speed', s.committed);
-  }, []);
-
-  const onPickSpeed = useCallback(
-    (key: string) => {
-      if (key === '__custom') {
-        setCustomSpeedText(formatRate(speed.committed));
-        setCustomSpeedOpen(true);
-        setMenu(null);
-        return;
-      }
-      const rate = Number(key);
-      if (!Number.isFinite(rate)) return;
-      setSpeed((prev) => {
-        const next = commitSpeed(prev, rate);
-        persistSpeed(next);
-        return next;
-      });
-      setMenu(null);
-    },
-    [persistSpeed, speed.committed]
-  );
-
-  const applyCustomSpeed = useCallback(() => {
-    const rate = Number(customSpeedText.replace(',', '.'));
-    if (!Number.isFinite(rate)) {
-      setCustomSpeedOpen(false);
-      return;
-    }
-    setSpeed((prev) => {
-      const next = commitSpeed(prev, rate);
-      persistSpeed(next);
-      return next;
-    });
-    setCustomSpeedOpen(false);
-  }, [customSpeedText, persistSpeed]);
-
-  /**
-   * Hold-to-boost. `onHoldEnd` ends the OVERRIDE — it does not restore a rate,
-   * because there is nothing to restore TO. See `endBoost`.
-   */
-  const onHoldStart = useCallback(() => {
-    setSpeed((prev) => beginBoost(prev));
-  }, []);
-
-  const onHoldMove = useCallback((dyPx: number) => {
-    setSpeed((prev) => rampBoost(prev, dyPx));
-  }, []);
-
-  const onHoldEnd = useCallback(() => {
-    setSpeed((prev) => endBoost(prev));
-  }, []);
+  const {
+    speed,
+    speedRef,
+    customSpeedOpen,
+    setCustomSpeedOpen,
+    customSpeedText,
+    setCustomSpeedText,
+    onPickSpeed,
+    applyCustomSpeed,
+    onHoldStart,
+    onHoldMove,
+    onHoldEnd,
+  } = useSpeedControl(player, onCloseMenu);
 
   // -------------------------------------------------------------------------
   // Controls visibility
   // -------------------------------------------------------------------------
-  /**
-   * Show the chrome AND re-arm the auto-hide window.
-   *
-   * `pokeNonce` exists because the hide effect fires on STATE CHANGE, and
-   * `setShowControls(true)` onto an already-true chrome is a state no-op — so
-   * beeping the chrome awake during a burst of double-tap seeks would leave the
-   * ORIGINAL countdown running and yank the chrome away mid-burst. The nonce
-   * makes every interaction restart the same single countdown the effect owns:
-   * "3s of quiet, then hide" — which is the behaviour every real player has and
-   * what previously lived in three ad-hoc `hideTimerRef` poke sites (the last
-   * of which is why a seek sequence could hide the chrome under the user's
-   * thumb).
-   */
-  const pokeControls = useCallback(() => {
-    showControlsRef.current = true;
-    setChromeVisible(true);
-    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    if (menu || panelOpen || locked) return;
-    hideTimerRef.current = setTimeout(() => {
-      showControlsRef.current = false;
-      setChromeVisible(false);
-    }, motion.controlsHide);
-  }, [menu, panelOpen, locked]);
-
-  const toggleControls = useCallback(() => {
-    const s = showControlsRef.current;
-    const next = !s;
-    if (s) setMenu(null);
-    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-    if (next && !menu && !panelOpen && !locked) {
-      hideTimerRef.current = setTimeout(() => {
-        showControlsRef.current = false;
-        setChromeVisible(false);
-      }, motion.controlsHide);
-    }
-    showControlsRef.current = next;
-    setChromeVisible(next);
-  }, [menu, panelOpen, locked]);
-
   /**
    * ⚠️ THE GESTURE WRITES NOTHING TO THE PLAYER, AND THAT IS THE WHOLE FIX.
    *
@@ -2227,16 +2109,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // snapped back and no seek was committed at all, so a long hold read
         // as "the player reloaded".
         //
-        // Every path that hides the chrome runs through `hideTimerRef`
-        // (`pokeControls`, `toggleControls`, the mount effect), so clearing
-        // it here and arming nothing holds the overlay up for as long as the
-        // finger is down. The release branch re-arms the SAME countdown every
-        // other interaction uses, so the chrome still goes away 3s after the
-        // finger lifts rather than staying up because a drag once happened.
-        if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-        hideTimerRef.current = null;
-        showControlsRef.current = true;
-        setChromeVisible(true);
+        // Every path that hides the chrome runs through `useChromeState`'s
+        // `hideTimerRef` (`pokeControls`, `toggleControls`, the mount effect),
+        // so `holdChrome` clears it and arms nothing, keeping the overlay up
+        // while the finger is down. The release branch re-arms the SAME
+        // countdown every other interaction uses so the chrome still goes away
+        // 3s after the finger lifts.
+        holdChrome();
       } else {
         // POKE, not a bare re-arm: it restores the chrome if a switch or a
         // panel hid it during the drag, and it keeps ONE definition of
@@ -2245,37 +2124,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       }
       setScrubActive(active);
     },
-    [withdrawAdvance, pokeControls]
+    [withdrawAdvance, holdChrome, pokeControls]
   );
-
-  useEffect(() => {
-    if (menu || panelOpen || locked) {
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = null;
-    }
-  }, [menu, panelOpen, locked]);
-
-  useEffect(() => {
-    if (showControlsRef.current && !menu && !panelOpen && !locked) {
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = setTimeout(() => {
-        showControlsRef.current = false;
-        setChromeVisible(false);
-      }, motion.controlsHide);
-    }
-    return () => {
-      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(
     () => {
       mountedRef.current = true;
       return () => {
         mountedRef.current = false;
-        if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
         if (frameWatchdogRef.current) clearTimeout(frameWatchdogRef.current);
         // THE SILENCE CHECK OUTLIVES THE SCREEN OTHERWISE. It is a 3s+5s timer
         // created on the first frame; backing out inside that window used to
@@ -2289,12 +2145,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // it on unmount — a `player.pause()` from a PiP-exit timer after that is
         // the "shared object that was already released" throw, on the way out of
         // the player, which is the least diagnosable place it can happen.
-        if (subsRestoreTimerRef.current) clearTimeout(subsRestoreTimerRef.current);
-        subsRestoreTimerRef.current = null;
-        if (pipHandoffTimerRef.current) clearTimeout(pipHandoffTimerRef.current);
-        pipHandoffTimerRef.current = null;
-        if (pipExitTimerRef.current) clearTimeout(pipExitTimerRef.current);
-        pipExitTimerRef.current = null;
         if (rateLimitRetryTimerRef.current) clearTimeout(rateLimitRetryTimerRef.current);
         rateLimitRetryTimerRef.current = null;
         if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
@@ -2934,15 +2784,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
   // PiP support is read synchronously at initialisation above — see `pipSupported`.
 
-  // Restore the saved rate on open. Safe to read synchronously because the root
-  // layout AWAITS `hydrateSettings()` before it renders anything, so by the time
-  // this mounts the store is already populated — the default-fallback path in
-  // `readSetting` cannot hand back a stale 1.
-  useEffect(() => {
-    const stored = readSetting('player.speed');
-    if (typeof stored === 'number' && stored > 0) setSpeed(initialSpeed(stored));
-  }, []);
-
   // -------------------------------------------------------------------------
   // Source loading + failover
   // -------------------------------------------------------------------------
@@ -3026,6 +2867,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the honest answer for that window. Set here rather than at each of the
     // walks's exits so no future exit can forget it.
     setRecovering(true);
+    markLoadReason(debugSnapshotRef, 'failover');
     // The hop this decision leads to is a RECOVERY re-open — see `useCaching`.
     recoveryOpenRef.current = true;
 
@@ -3033,6 +2875,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       rateLimitRetryUsedRef.current = true;
       clearFrameWatchdog();
       armResume();
+      markLoadReason(debugSnapshotRef, 'failover-rate-limit');
       const timer = setTimeout(() => {
         setReloadNonce((n) => n + 1);
       }, 2000);
@@ -3132,7 +2975,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // ⚠ `keepBudget: true` IS THE FIX for the endless loop: this load belongs
       // to the stretch that is already failing, so it inherits the budget
       // instead of resetting it and starting the walk over from nothing.
-      if (!loadBusyRef.current) void load({ fresh: true, keepBudget: true });
+      if (!loadBusyRef.current) {
+        markLoadReason(debugSnapshotRef, 'failover-wrap');
+        void load({ fresh: true, keepBudget: true });
+      }
     };
 
     const i = srcIndexRef.current;
@@ -3295,6 +3141,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         case 'reload':
           armResume();
           setRecovering(true);
+          markLoadReason(debugSnapshotRef, 'recovery-reload');
           recoveryOpenRef.current = true;
           setReloadNonce((n) => n + 1);
           return;
@@ -3826,11 +3673,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the rule anchors to, not the dependency array itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [player, sources, srcIndex, reloadNonce, qualitySel]);
-
-  // Latest speed for the load path above, without putting `speed` in its deps —
-  // otherwise every speed change would re-resolve the episode.
-  const speedRef = useRef(speed);
-  speedRef.current = speed;
 
   /**
    * Playback has begun (or the item failed): the startup ring is done.
@@ -4737,10 +4579,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // memory would re-lock the old height on the next resolve and this
         // button would be a lie.
         qualityPrefRef.current = null;
+        markLoadReason(debugSnapshotRef, 'quality-auto');
         void saveQualityPref(animeId, null);
         pendingSeek.current = at;
         setReloadNonce((n) => n + 1);
       } else {
+        markLoadReason(debugSnapshotRef, 'quality-reload');
         const [src, v] = key.split(':').map(Number);
         if (!Number.isFinite(src) || !Number.isFinite(v)) return;
         qualitySelRef.current = { src, v };
@@ -4758,6 +4602,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           // you pick a quality — the picture simply re-seats itself.
           try {
             const nextCap = capFor(variantsRef.current[src]?.[v]);
+            markLoadReason(debugSnapshotRef, 'quality-ceiling');
             const changed =
               (player.maxResolution?.height ?? null) !== (nextCap?.height ?? null);
             player.maxResolution = nextCap;
@@ -4768,6 +4613,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           pendingSeek.current = null;
         } else if (src !== srcIndexRef.current) {
           pendingSeek.current = at;
+          markLoadReason(debugSnapshotRef, 'quality-source');
           setSrcIndex(src);
         } else {
           pendingSeek.current = at;
@@ -4776,7 +4622,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       }
       setMenu(null);
     },
-    [player, gatherVariants, animeId, resetAutoRecovery, resumeAt, beginQualityHandoff]
+    [player, gatherVariants, animeId, resetAutoRecovery, resumeAt, beginQualityHandoff, setMenu]
   );
 
   /**
@@ -4868,6 +4714,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         const listOnly = firstFrameRef.current && !errorRef.current;
         const ticket = ++refreshTicketRef.current;
         setRefreshingSources(true);
+        markLoadReason(debugSnapshotRef, 'source-refresh');
         void load({ fresh: true, listOnly }).finally(() => {
           if (mountedRef.current && refreshTicketRef.current === ticket) {
             setRefreshingSources(false);
@@ -4892,6 +4739,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       const carried = qualityForSource(i);
       qualitySelRef.current = carried;
       setQualitySel(carried);
+      markLoadReason(debugSnapshotRef, 'source-pick');
       setSrcIndex(i);
       // THE VIEWER'S CHOICE IS THE INTENT — save it here, not only when a
       // frame proves it. `onFirstFrame` would save the same value moments
@@ -4911,7 +4759,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       void saveSourcePref(animeId, picked?.extId);
       setMenu(null);
     },
-    [animeId, load, qualityForSource, bumpLedger, resetAutoRecovery, armResume]
+    [animeId, load, qualityForSource, bumpLedger, resetAutoRecovery, armResume, setMenu]
   );
 
   /**
@@ -5047,6 +4895,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           budgetRef.current = freshBudget();
           walkFailuresRef.current = emptyWalkTally();
           armResume();
+          markLoadReason(debugSnapshotRef, 'audio-switch');
           setSources(cached.sources.slice());
           // The ladders belong to the list being replaced — same rule as the
           // cached open path.
@@ -5097,7 +4946,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         }
       })();
     },
-    [animeId, resolveLanguageList, armResume]
+    [animeId, resolveLanguageList, armResume, setMenu]
   );
 
   /**
@@ -5488,97 +5337,21 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     return () => sub.remove();
   }, [readHealth, showCueAt, player]);
 
-  /**
-   * AWAY WITHOUT PIP MEANS PAUSED.
-   *
-   * The policy and its reasoning live in `lib/player/pip.ts`; this effect is the
-   * wiring. Two details belong here:
-   *
-   *  • The handoff window. An automatic PiP handoff is not synchronous with the
-   *    `AppState` change, so acting on 'background' immediately would pause the
-   *    video the OS is about to float. The timer gives the handoff its window
-   *    (`PIP_HANDOFF_GRACE_MS`) and does nothing if PiP claimed the player first.
-   *  • 'inactive' is not away. On iOS a pulled-down notification shade or control
-   *    centre produces it while the player is still on screen; pausing for that
-   *    would stop the episode every time the viewer checks the time.
-   *
-   * The play INTENT is dropped along with the pause. Otherwise a failover, a
-   * token refresh or the return to the foreground would each be free to press
-   * play again on a decision the viewer never made.
-   */
-  useEffect(() => {
-    const clearHandoff = () => {
-      if (pipHandoffTimerRef.current) clearTimeout(pipHandoffTimerRef.current);
-      pipHandoffTimerRef.current = null;
-    };
-
-    const sub = AppState.addEventListener('change', (next) => {
-      if (next === 'active') {
-        backgroundHoldRef.current = false;
-        clearHandoff();
-        // A pending PiP-exit check belongs to the close case only; coming back
-        // to the app answers it the other way.
-        if (pipExitTimerRef.current) clearTimeout(pipExitTimerRef.current);
-        pipExitTimerRef.current = null;
-        return;
-      }
-      if (next !== 'background' || pipActiveRef.current) return;
-      clearHandoff();
-      pipHandoffTimerRef.current = setTimeout(() => {
-        pipHandoffTimerRef.current = null;
-        const stage = playbackStage(appActiveRef.current, pipActiveRef.current);
-        if (!shouldHoldPlayback(stage)) return;
-        backgroundHoldRef.current = true;
-        desiredPlayingRef.current = false;
-        player.pause();
-        // THE SAVE THAT IS NOT AN UNMOUNT. The 10s backstop and the unmount
-        // cleanup both assume the process is still alive to run them, and a
-        // phone that backgrounds a paused player is precisely the one that gets
-        // killed by the OS without ever unmounting this screen. That leaves the
-        // stored position up to `SAVE_EVERY` behind — the viewer comes back to
-        // a resume that is ten seconds off from where they stopped, for no
-        // reason they can see. Written here, at the one moment we know the
-        // picture has stopped on purpose.
-        //
-        // The guards are the same ones every other write keeps: a malformed
-        // deep link never produces a `NaN` key, a switch in flight belongs to
-        // the OUTGOING episode's playhead, and under five seconds is not a
-        // position worth resuming from.
-        if (linkOk && !mediaSwitchRef.current && positionRef.current > 5) {
-          void savePosition(animeId, epNum, positionRef.current);
-        }
-      }, PIP_HANDOFF_GRACE_MS);
-    });
-
-    return () => {
-      clearHandoff();
-      if (pipExitTimerRef.current) clearTimeout(pipExitTimerRef.current);
-      pipExitTimerRef.current = null;
-      sub.remove();
-    };
-  }, [player, animeId, epNum, linkOk]);
-
-  /**
-   * A REMOTE PLAY IS NOT THE VIEWER'S PLAY.
-   *
-   * `expo-video` keeps a media session for the player, so a headset's play
-   * button is a `play()` that arrives with no gesture behind it — the device
-   * report was an episode starting from a phone with the screen off after one
-   * earbud tap. The engine's own background pause cannot stop that, because the
-   * remote command is exactly what it is being asked to obey. Once this app has
-   * decided to hold (see the effect above), any play that arrives while it is
-   * still backgrounded with no PiP window is undone immediately. A real gesture
-   * cannot be affected: the app is not on screen to receive one.
-   */
-  useEffect(() => {
-    const sub = player.addListener('playingChange', ({ isPlaying }) => {
-      if (!isPlaying || !backgroundHoldRef.current) return;
-      if (!shouldHoldPlayback(playbackStage(appActiveRef.current, pipActiveRef.current))) return;
-      player.pause();
-      desiredPlayingRef.current = false;
-    });
-    return () => sub.remove();
-  }, [player]);
+  // PiP state, timers and the background hold live in `usePipLifecycle`.
+  const { pipSupported, pipOn, videoViewRef, onPip, onPipStart, onPipStop } = usePipLifecycle({
+    player,
+    animeId,
+    epNum,
+    linkOk,
+    mediaSwitchRef,
+    positionRef,
+    appActiveRef,
+    desiredPlayingRef,
+    subsHoldUntilRef,
+    hideChrome,
+    closeMenu: onCloseMenu,
+    showCueAt,
+  });
 
   // -------------------------------------------------------------------------
   // Subtitles
@@ -5712,6 +5485,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setPanelOpen(false);
       setCustomSpeedOpen(false);
       mediaSwitchRef.current = true;
+      markLoadReason(debugSnapshotRef, 'next-episode');
       setSwitchPending(true);
       desiredPlayingRef.current = true;
       endedRef.current = false;
@@ -5726,7 +5500,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       }
       router.setParams({ ep: String(n) });
     },
-    [player, epNum, withdrawAdvance]
+    [player, epNum, withdrawAdvance, setCustomSpeedOpen, setMenu, setPanelOpen]
   );
 
   /**
@@ -5747,7 +5521,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setPanelOpen(false);
       goToEpisode(n);
     },
-    [goToEpisode, withdrawAdvance]
+    [goToEpisode, withdrawAdvance, setPanelOpen]
   );
 
   const onPrev = useCallback(() => {
@@ -5806,6 +5580,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * failures and writes `error`, but a rejection escaping a press handler is
      * an uncaught exception, and a failed retry must not cost more than a card.
      */
+    markLoadReason(debugSnapshotRef, 'retry');
     void load({ fresh: true }).catch((e: unknown) => {
       if (__DEV__) console.warn('[player] retry failed:', e);
     });
@@ -5898,8 +5673,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       };
       const next =
         order.find((k) => k !== i && usable(k)) ?? order.find((k) => k !== i) ?? i;
+      markLoadReason(debugSnapshotRef, 'change-source');
       setSrcIndex(next);
     } else {
+      markLoadReason(debugSnapshotRef, 'change-source-load');
       void load({ fresh: true });
     }
   }, [load, resetAutoRecovery, armResume]);
@@ -5908,87 +5685,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     if (router.canGoBack?.()) router.back();
     else router.replace('/(tabs)');
   }, []);
-
-  const onPip = useCallback(() => {
-    // On the VIEW, not the player — `startPictureInPicture` is a VideoView
-    // method. The ref is null for the frame before the view mounts and on web,
-    // and both are handled rather than thrown.
-    void videoViewRef.current?.startPictureInPicture().catch((e: unknown) => {
-      // The button only exists when the platform reports PiP support, so this
-      // is a runtime refusal rather than a missing feature. Keep it out of the
-      // player's UI: the old toast sat over the video and, on a slow device,
-      // could outlive the tap that asked for it.
-      if (__DEV__) console.warn('[player] picture in picture unavailable:', e);
-    });
-  }, []);
-
-  /**
-   * PIP START is a handoff, not a screen: the system owns the picture now.
-   *
-   * The native side hides the app's views while the window is up, so nothing
-   * here draws anything — this exists so the transport policy knows playback is
-   * allowed to continue, and so the player comes back in its at-rest
-   * presentation (no toolbar frozen mid-open) when the viewer expands it again.
-   */
-  const onPipStart = useCallback(() => {
-    pipActiveRef.current = true;
-    setPipOn(true);
-    if (subsRestoreTimerRef.current) {
-      clearTimeout(subsRestoreTimerRef.current);
-      subsRestoreTimerRef.current = null;
-    }
-    backgroundHoldRef.current = false;
-    if (pipHandoffTimerRef.current) clearTimeout(pipHandoffTimerRef.current);
-    pipHandoffTimerRef.current = null;
-    showControlsRef.current = false;
-    setChromeVisible(false);
-    setMenu(null);
-    // NO LINE FROZEN IN THE DRAWER. While the window is up the native side hides
-    // every view (see `pipOn`), so the live cue frame would be the last one from
-    // before the handoff — and that stale line is the first thing painted when
-    // the viewer expands again, over a playhead that has moved on. Cleared here,
-    // it cannot be what they come back to.
-    publishCue(null);
-  }, []);
-
-  /**
-   * PIP STOP is either an expand (back to the player) or a close (the window is
-   * gone but the app is still away). They look identical here, and the expand's
-   * `AppState` change lands AFTER the callback, so the decision is deferred: if
-   * the app is still backgrounded a moment later, this was a close and playback
-   * has nowhere to be seen.
-   */
-  const onPipStop = useCallback(() => {
-    pipActiveRef.current = false;
-    setPipOn(false);
-    // Park the subtitles until the window has finished resizing (PIP_SUBS_SETTLE_MS
-    // in `lib/player/pip.ts`) — publishing through that layout is the "subs jump
-    // when I come back" glitch. See the ref for the full picture.
-    publishCue(null);
-    subsHoldUntilRef.current = Date.now() + PIP_SUBS_SETTLE_MS;
-    if (subsRestoreTimerRef.current) clearTimeout(subsRestoreTimerRef.current);
-    subsRestoreTimerRef.current = setTimeout(() => {
-      subsRestoreTimerRef.current = null;
-      subsHoldUntilRef.current = 0;
-      try {
-        showCueAt(player.currentTime);
-      } catch {
-        /* player may be released */
-      }
-    }, PIP_SUBS_SETTLE_MS);
-    if (pipExitTimerRef.current) clearTimeout(pipExitTimerRef.current);
-    pipExitTimerRef.current = setTimeout(() => {
-      pipExitTimerRef.current = null;
-      if (!shouldHoldPlayback(playbackStage(AppState.currentState === 'active', pipActiveRef.current))) {
-        return;
-      }
-      backgroundHoldRef.current = true;
-      desiredPlayingRef.current = false;
-      // Safe bare: the unmount cleanup clears `pipExitTimerRef`, so this cannot
-      // fire against a player `useVideoPlayer` has already released.
-      player.pause();
-    }, PIP_HANDOFF_GRACE_MS);
-  }, [player, showCueAt]);
 
   /**
    * ⚠️ NO STATE UPDATER DOES WORK IN THIS FILE.
@@ -6003,129 +5699,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * plain handler. The callback is re-made when that state changes; the cost is
    * one new function identity per toggle, against a warning on every lock tap.
    */
-  const onToggleLock = useCallback(() => {
-    const next = !locked;
-    if (locked) {
-      // Unlocking brings the chrome back. Leaving it hidden means the user
-      // taps "unlock" and then has to tap again to find the controls they
-      // just asked to get back.
-      pokeControls();
-    } else {
-      showControlsRef.current = false;
-      setChromeVisible(false);
-      setMenu(null);
-      // A LOCKED FRAME DOES NOT ADVANCE. The lock exists so a phone in a bag
-      // cannot pocket-seek; leaving a live "Up next" countdown on that frame
-      // lets a pocket do the one thing the lock is for — change the episode
-      // with no viewer present. The queue is a decision made now, and locking
-      // withdraws it; unlocking does not resurrect it.
-      setUpNext(null);
-    }
-    setLocked(next);
-  }, [locked, pokeControls]);
-
-  // -------------------------------------------------------------------------
-  // Vertical swipe — volume (one half) and brightness (the other)
-  // -------------------------------------------------------------------------
-  /**
-   * THE TWO VALUES LIVE IN REFS, NOT STATE, and that is the whole performance
-   * decision.
-   *
-   * A drag emits a value every frame. In `useState` that would re-render this
-   * entire screen — chrome, timeline, subtitles, episode panel — sixty times a
-   * second for a number only the HUD shows. So the engine gets the value
-   * directly, and `lib/player/sideHud.ts` hands it to the one component that
-   * displays it. Nothing else on this screen moves while a finger drags.
-   *
-   * THE TWO HALVES ACT ON DIFFERENT THINGS, deliberately (16 Nov). The volume
-   * half moves the DEVICE's music stream (`lib/player/volume.ts`) — the same
-   * thing the hardware volume keys move, so the readout and the phone cannot
-   * disagree about the level. The brightness half moves only THIS APP'S window
-   * (`lib/player/brightness.ts`) and is handed back on exit: a screen dimmed
-   * from inside a video player is a change nobody can trace back to the app that
-   * made it.
-   */
-  /**
-   * The last level that was actually audible — what unmuting at 0% restores.
-   * Kept here rather than in the mute handler so a mute/unmute cycle never needs
-   * its own memory of the volume.
-   */
-  const lastAudibleRef = useRef(1);
-  /** Where the current drag started — set on start, cleared on end. */
-  const swipeBaseRef = useRef<{
-    kind: SwipeKind;
-    side: SwipeSide;
-    base: number;
-  } | null>(null);
-
-  /**
-   * ONE BASELINE PER SESSION, AND IT IS GIVEN BACK ON THE WAY OUT.
-   *
-   * The brightness the player sets is the app/window brightness, and on iOS it
-   * outlives the screen — so leaving without restoring would hand the user a dim
-   * phone. `beginBrightnessSession` reads what to return to; the cleanup below
-   * puts it back for every exit path (back, auto-advance replace, a crash in a
-   * child) because it is an effect cleanup rather than a button handler.
-   */
-  useEffect(() => {
-    // The fallback write. Expo Go and web have no device-volume API, so the
-    // gesture moves the player's own gain there; see `lib/player/volume.ts`.
-    setVolumeFallback((value) => {
-      player.volume = value;
-    });
-    void beginVolumeSession().then(() => {
-      // With the DEVICE stream in play our own gain stays at unity — the phone
-      // decides how loud the episode is, and mute remains the player's own flag.
-      player.volume = usingDeviceVolume() ? 1 : readVolume();
-      lastAudibleRef.current = Math.max(0.2, readVolume());
-    });
-    void beginBrightnessSession();
-    return () => {
-      void endBrightnessSession();
-      // Nothing queued may land on a player that is being torn down.
-      cancelVolumeWrites();
-    };
-  }, [player]);
-
-  const onVerticalStart = useCallback((kind: SwipeKind, side: SwipeSide) => {
-    const base = kind === 'volume' ? readVolume() : readBrightness();
-    swipeBaseRef.current = { kind, side, base };
-    showSideHud(kind, base, side);
-  }, []);
-
-  const onVerticalMove = useCallback(
-    (fraction: number) => {
-      const swipe = swipeBaseRef.current;
-      if (!swipe) return;
-      const value = clampUnit(swipe.base + fraction);
-      if (swipe.kind === 'volume') {
-        // Device volume when the native module is in the build, the player's own
-        // gain when it is not. Coalesced inside the module.
-        setVolume(value);
-        if (value > 0) lastAudibleRef.current = value;
-        // Raising the volume out of a mute has to unmute: the engine stays muted
-        // at any volume, so without this the gesture reads as doing nothing.
-        if (value > 0 && player.muted) {
-          player.muted = false;
-        }
-      } else {
-        // Throttled and trailing inside the module — a per-frame native write is
-        // a window-attribute change on Android.
-        setBrightness(value);
-      }
-      showSideHud(swipe.kind, value, swipe.side);
-    },
-    [player]
-  );
-
-  const onVerticalEnd = useCallback(() => {
-    const ended = swipeBaseRef.current;
-    swipeBaseRef.current = null;
-    // The finger has stopped: land the last volume now rather than on the trailing
-    // timer, so the level they stopped on is the level they hear.
-    if (ended?.kind === 'volume') commitVolume();
-    scheduleSideHudHide();
-  }, []);
+  // Vertical swipe — volume (one half) and brightness (the other) — lives in
+  // `useVerticalSwipe`.
+  const { swipeSides, onVerticalStart, onVerticalMove, onVerticalEnd } = useVerticalSwipe(player);
 
   /**
    * EVERY SEEK WE ISSUE GETS A GRACE PERIOD.
@@ -6281,7 +5857,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // double-tap skips flashing the controls up over the video. The HUDs
       // carry the receipt; the chrome stays wherever the user last left it.
     },
-    [player, seekWithGrace]
+    [player, seekWithGrace, lockedRef]
   );
 
   // Save on the way out. The unmount cleanup is the ONLY reliable place for
@@ -6358,7 +5934,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       if (pref) setSetting('subs.language', pref);
     }
     setMenu(null);
-  }, [tracks]);
+  }, [tracks, setMenu]);
 
   /**
    * THE SKIP BUTTON, AT SCREEN LEVEL — one seat, two jobs.
@@ -6434,19 +6010,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }),
     [sources, srcIndex]
   );
-  const onOpenEpisodes = useCallback(() => {
-    setMenu(null);
-    setPanelOpen(true);
-  }, []);
-  const onToggleSettingsMenu = useCallback(() => {
-    setMenu(menu === 'root' || menu === 'subsSettings' || menu === 'playback' ? null : 'root');
-  }, [menu]);
   const onTrackWidth = useCallback((w: number) => {
     trackWidthRef.current = w;
   }, []);
-  const onCloseMenu = useCallback(() => setMenu(null), []);
-  const onNavigateMenu = useCallback((to: string) => setMenu(to as MenuId), []);
-  const onClosePanel = useCallback(() => setPanelOpen(false), []);
 
   /**
    * The card's countdown reached zero, or the viewer pressed Play now — the
@@ -6508,7 +6074,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       return locked;
     });
     return () => sub.remove();
-  }, [customSpeedOpen, menu, panelOpen, locked, onCloseMenu, onClosePanel]);
+  }, [customSpeedOpen, menu, panelOpen, locked, onCloseMenu, onClosePanel, setCustomSpeedOpen]);
 
   /**
    * STABLE HANDLERS FOR THE ALWAYS-MOUNTED SHEET.
@@ -6745,6 +6311,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
     if (hadError) {
       if (sourcesRef.current.length === 0) {
+        markLoadReason(debugSnapshotRef, 'reconnect-load');
         void load();
         return;
       }
@@ -6774,6 +6341,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      */
     if (hadError || blocked) {
       if (sourcesRef.current.length === 0) {
+        markLoadReason(debugSnapshotRef, 'reconnect-load');
         void load();
         return;
       }
@@ -6787,6 +6355,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         const progressed = live.currentTime > startAt + 0.05;
         const reload = desiredPlayingRef.current && reconnectNeedsReload(live.status, progressed);
         if (reload) {
+          markLoadReason(debugSnapshotRef, 'reconnect-reload');
           setReloadNonce((n) => n + 1);
           return;
         }
@@ -7029,6 +6598,27 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * already done the damage. Reachable via `miori://watch/<id>/<not-a-number>`,
    * `scheme: "miori"` being in `app.json`.
    */
+  debugSnapshotRef.current.loadState = transition;
+  debugSnapshotRef.current.isBuffering = buffering;
+  debugSnapshotRef.current.spinnerVisible = buffering && !loadStageUp;
+  debugSnapshotRef.current.terms = {
+    desiredPlaying: desiredPlayingRef.current,
+    upNext: upNext != null,
+    startingPlayback,
+    playerLoading,
+    qualityPreparing,
+    seekPending,
+    awaitingTarget: seekOwedTo != null,
+    resumeSeeking,
+    recovering,
+    switching,
+    firstFrame,
+    playbackProgress,
+    loadStageUp,
+    offlineWaiting,
+    transportOff: switching || stageUp || transportCovered,
+  };
+
   if (!linkOk) {
     return (
       <View style={styles.root}>
@@ -7282,6 +6872,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         onSubsBackground={onSubsBackground}
         onSubsColor={onSubsColor}
         onSubsDelay={onSubsDelay}
+        debugOverlay={debugOverlay}
+        onDebugOverlay={setDebugOverlay}
       />
 
       {customSpeedOpen ? (
@@ -7321,6 +6913,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         insets={insets}
         onVisibleNumbers={handleVisibleNumbers}
       />
+
+      {PLAYER_DEBUG_ENABLED && debugOverlay ? (
+        <PlayerDebugOverlay debugRef={debugSnapshotRef} playerRef={playerRef} />
+      ) : null}
 
       {error ? (
         <PlaybackErrorCard

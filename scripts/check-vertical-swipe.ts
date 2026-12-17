@@ -198,6 +198,7 @@ function read(path: string): string {
 
 const surface = read('components/player/fullscreen/GestureSurface.tsx');
 const screen = read('components/player/fullscreen/PlayerScreen.tsx');
+const swipeHook = read('components/player/fullscreen/hooks/useVerticalSwipe.ts');
 const store = read('lib/settings/store.ts');
 const hud = read('lib/player/sideHud.ts');
 const hudView = read('components/player/fullscreen/Hud.tsx');
@@ -254,8 +255,8 @@ check(
 );
 check(
   'the brightness session is ended on the way out (iOS keeps the value)',
-  /beginBrightnessSession\(\)/.test(screen) &&
-    /return \(\) => \{[\s\S]{0,120}endBrightnessSession\(\)/.test(screen)
+  /beginBrightnessSession\(\)/.test(swipeHook) &&
+    /return \(\) => \{[\s\S]{0,120}endBrightnessSession\(\)/.test(swipeHook)
 );
 check(
   'brightness writes are coalesced, not one native call per frame',
@@ -286,7 +287,7 @@ check(
   'the volume write is coalesced the same way',
   /createLatestWriter/.test(volumeSrc) &&
     /VOLUME_WRITE_MS/.test(volumeSrc) &&
-    /setVolume\(value\)/.test(screen),
+    /setVolume\(value\)/.test(swipeHook),
   'a per-frame native volume write is a platform call plus an event back into JS'
 );
 //
@@ -299,7 +300,7 @@ check(
   'the volume swipe moves the DEVICE stream, not our own gain',
   /VolumeManager/.test(volumeSrc) &&
     /setVolume\(value, \{ showUI: false/.test(volumeSrc) &&
-    /beginVolumeSession\(\)/.test(screen),
+    /beginVolumeSession\(\)/.test(swipeHook),
   'the hardware keys move the device volume — two numbers for one word is a HUD that lies'
 );
 check(
@@ -330,7 +331,7 @@ check(
 );
 check(
   '…falling back to the player gain when there is no device API',
-  /setVolumeFallback/.test(volumeSrc) && /setVolumeFallback\(/.test(screen)
+  /setVolumeFallback/.test(volumeSrc) && /setVolumeFallback\(/.test(swipeHook)
 );
 check(
   "brightness stays THIS APP'S window, never the device setting",
@@ -348,7 +349,7 @@ check(
 );
 check(
   'the store carries the SIDE, so swapping the halves moves the readout too',
-  /side: SideHudSide/.test(hud) && /showSideHud\([\s\S]{0,80}side[\s\S]{0,40}\)/.test(screen)
+  /side: SideHudSide/.test(hud) && /showSideHud\([\s\S]{0,80}side[\s\S]{0,40}\)/.test(swipeHook)
 );
 check(
   'the surface reports the side it started on',

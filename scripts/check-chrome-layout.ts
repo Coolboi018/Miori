@@ -61,6 +61,7 @@ const read = (rel: string) => readFileSync(`${ROOT}/${rel}`, 'utf8');
 
 const chromeSrc = read('components/player/fullscreen/Chrome.tsx');
 const screenSrc = read('components/player/fullscreen/PlayerScreen.tsx');
+const pipHookSrc = read('components/player/fullscreen/hooks/usePipLifecycle.ts');
 // The scrim and the floating skip button moved to their own module on 24 Nov;
 // the mount conditions they own are still rules, so they are read where they
 // actually live now — the same way `check-player-health` reads `PlayerCards`.
@@ -119,8 +120,8 @@ check(
 
 check(
   'PiP support is read at init, not in an effect',
-  /useState\(isPictureInPictureSupported\)/.test(screenSrc) &&
-    !/setPipSupported/.test(screenSrc),
+  /useState\(isPictureInPictureSupported\)/.test(screenSrc + pipHookSrc) &&
+    !/setPipSupported/.test(screenSrc + pipHookSrc),
   'a button inserted after mount slides the rest of the top bar'
 );
 

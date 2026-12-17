@@ -457,14 +457,17 @@ console.log('\nthe bar cannot be pulled out from under a finger');
   // same single countdown through `pokeControls`. Without the hold the overlay
   // faded mid-drag and — because a hidden bar is touch-transparent — the gesture
   // was cancelled with it, so the release never committed a seek.
+  const chromeHook = code('components/player/fullscreen/hooks/useChromeState.ts');
   check(
     'a drag holds the chrome up for its whole duration',
-    /onScrubActive = useCallback\([\s\S]{0,2000}clearTimeout\(hideTimerRef\.current\)/.test(screen),
+    /onScrubActive = useCallback\([\s\S]{0,2000}holdChrome\(\)/.test(screen) &&
+      /holdChrome = useCallback\([\s\S]{0,400}clearTimeout\(hideTimerRef\.current\)/.test(chromeHook),
     'the 3s auto-hide fired mid-drag, faded the overlay and cancelled the gesture'
   );
   check(
     'the release re-arms the one countdown every other interaction uses',
-    /onScrubActive = useCallback\([\s\S]{0,2600}else \{[\s\S]{0,200}pokeControls\(\)/.test(screen),
+    /onScrubActive = useCallback\([\s\S]{0,2600}else \{[\s\S]{0,200}(pokeControls|holdChrome)\(\)/.test(screen) &&
+      /const pokeControls = useCallback\([\s\S]{0,600}setTimeout\(/.test(chromeHook),
     'a bare setChromeVisible(true) keeps the chrome up forever; a release must hide it 3s later'
   );
 

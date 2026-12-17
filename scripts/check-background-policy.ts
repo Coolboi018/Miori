@@ -49,6 +49,7 @@ const ROOT = process.cwd();
 const read = (rel: string) => readFileSync(`${ROOT}/${rel}`, 'utf8');
 
 const screenSrc = read('components/player/fullscreen/PlayerScreen.tsx');
+const pipSrc = screenSrc + read('components/player/fullscreen/hooks/usePipLifecycle.ts');
 const appJson = JSON.parse(read('app.json')) as {
   expo: { plugins?: (string | [string, Record<string, unknown>])[] };
 };
@@ -147,26 +148,26 @@ check(
 
 check(
   'the handoff window exists and is used',
-  /PIP_HANDOFF_GRACE_MS/.test(screenSrc) && /pipHandoffTimerRef/.test(screenSrc),
+  /PIP_HANDOFF_GRACE_MS/.test(pipSrc) && /pipHandoffTimerRef/.test(pipSrc),
   'acting on background immediately would kill the handoff'
 );
 
 check(
   'only a real background starts the hold',
-  /next\s*!==\s*'background'/.test(screenSrc),
+  /next\s*!==\s*'background'/.test(pipSrc),
   "'inactive' is a pulled-down shade on iOS, not the app being away"
 );
 
 check(
   'the hold drops the play intent',
-  /backgroundHoldRef\.current = true;[\s\S]{0,200}?desiredPlayingRef\.current = false/.test(screenSrc),
+  /backgroundHoldRef\.current = true;[\s\S]{0,200}?desiredPlayingRef\.current = false/.test(pipSrc),
   'otherwise a failover or the return to foreground presses play again'
 );
 
 check(
   'a remote play is undone while held',
   /addListener\('playingChange', \(\{ isPlaying \}\) => \{[\s\S]{0,400}?backgroundHoldRef\.current[\s\S]{0,300}?player\.pause\(\)/.test(
-    screenSrc
+    pipSrc
   ),
   'the earbud button resumes through the media session, not through JS'
 );
@@ -179,7 +180,7 @@ check(
   // could fail this check without the rule changing at all (24 Nov: two blocks
   // of player refs pushed the distance from 564 to 935 characters). The rule is
   // about the HANDLER, so the pattern starts at the handler.
-  /const onPipStop = useCallback[\s\S]{0,1400}?player\.pause\(\)/.test(screenSrc),
+  /const onPipStop = useCallback[\s\S]{0,1400}?player\.pause\(\)/.test(pipSrc),
   'an expand must not pause; a close must'
 );
 

@@ -33,6 +33,7 @@
      * measured there is a worst case, not what a user sees.
      */
     "preview": {
+      "env": { "EXPO_PUBLIC_PLAYER_DEBUG": "1" },
       "distribution": "internal",
       "android": {
         "buildType": "apk"

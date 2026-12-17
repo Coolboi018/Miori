@@ -89,6 +89,7 @@ import {
 } from '@/lib/settings/store';
 import { useSetting, useSetSetting } from '@/lib/settings/useSetting';
 import { SettingToggle } from '@/components/ui/settings';
+import { PLAYER_DEBUG_ENABLED } from './PlayerDebugOverlay';
 import { SUBTITLE_TYPEGRAPHY } from '@/lib/subtitles/style';
 import { formatSubtitleDelay } from '@/lib/subtitles/vtt';
 
@@ -431,6 +432,8 @@ export const SettingsPanel = memo(function SettingsPanel({
   onClose,
   insets,
   subsStyle = null,
+  debugOverlay = false,
+  onDebugOverlay,
   onSubsSize,
   onSubsPosition,
   onSubsPositionFrac,
@@ -447,6 +450,8 @@ export const SettingsPanel = memo(function SettingsPanel({
   onClose: () => void;
   insets: EdgeInsets;
   subsStyle: SubsStyleValue | null;
+  debugOverlay?: boolean;
+  onDebugOverlay?: (v: boolean) => void;
   onSubsSize: (key: SubtitleSizeKey) => void;
   onSubsPosition: (key: SubtitlePositionKey) => void;
   onSubsPositionFrac: (frac: number) => void;
@@ -992,6 +997,20 @@ export const SettingsPanel = memo(function SettingsPanel({
                   These are the same switches as Settings › Player, so changing them here is
                   the default for every episode.
                 </Text>
+                {PLAYER_DEBUG_ENABLED && onDebugOverlay ? (
+                  <Group label="Debug">
+                    <ToggleRow
+                      label="Debug overlay"
+                      value={debugOverlay}
+                      onChange={onDebugOverlay}
+                      hint={
+                        debugOverlay
+                          ? 'Shows live player values on screen'
+                          : 'Hidden — turn on to inspect the player'
+                      }
+                    />
+                  </Group>
+                ) : null}
               </ScrollView>
             ) : isRoot ? (
               <ScrollView

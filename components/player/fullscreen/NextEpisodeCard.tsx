@@ -3,6 +3,17 @@ import { Animated, AppState, Pressable, StyleSheet, Text, View } from 'react-nat
 import { font, radii } from '@/lib/ui/tokens';
 
 /**
+ * How long the "up next" card counts down before the next episode starts.
+ *
+ * It is a COUNTDOWN now, not a hidden delay: `NextEpisodeCard` puts the queued
+ * episode and this number on the frame, with Play now and Cancel. Five seconds
+ * is the shape the big players use — long enough to read a title and stop it,
+ * short enough that a viewer who does nothing keeps watching. A silent timer
+ * that swaps episodes is the one autoplay behaviour viewers call a bug.
+ */
+export const AUTO_ADVANCE_SECONDS = 5;
+
+/**
  * "UP NEXT" — what a player shows when an episode actually ends.
  *
  * Auto-advance used to be a silent 1.5s timer: the last frame held, then the

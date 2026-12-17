@@ -6,6 +6,9 @@ import { flagStillBlocks } from '@/lib/anilist/progress';
 
 const key = (animeId: number, ep: number) => `miori:pos:${animeId}:${ep}`;
 
+/** Seconds between resume writes. Matches the old page; not worth churning. */
+export const SAVE_EVERY = 10;
+
 export async function loadPosition(animeId: number, ep: number): Promise<number> {
   try {
     const raw = await AsyncStorage.getItem(key(animeId, ep));

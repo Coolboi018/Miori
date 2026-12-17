@@ -191,3 +191,17 @@ export function clearResolveCache(): void {
 export function resolveCacheSize(): number {
   return entries.size;
 }
+
+/**
+ * Minimum gap between failed dub checks for the same episode. A known-absent
+ * dub is remembered for minutes by `readDubAbsence` above; this covers a network
+ * failure, where the cache deliberately has no verdict yet.
+ */
+export const DUB_RETRY_COOLDOWN_MS = 3000;
+
+/**
+ * How long the Audio view says "Checking…" before letting the background dub
+ * check run quietly. A slow provider must not hold the label hostage; the
+ * viewer can tap Dub at any time and join the same in-flight resolve.
+ */
+export const DUB_CHECK_LABEL_MS = 6000;

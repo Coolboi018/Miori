@@ -40,3 +40,28 @@ export function cueLookupTime(playhead: number, restoreArmed: boolean): number |
   if (restoreArmed && playhead < PLACEHOLDER_PLAYHEAD_S) return null;
   return playhead;
 }
+
+/**
+ * How often the subtitle overlay re-reads the playhead, in ms.
+ *
+ * The active cue is picked inside the `timeUpdate` listener, and `timeUpdate`
+ * fires at `timeUpdateEventInterval` — 0.5s here, because presence, the health
+ * monitor and the auto-skip all read that same tick and none of them want it
+ * faster. That cadence is too coarse for SUBTITLES: a cue boundary that passes
+ * just after one sample is not drawn until the next, so a line can appear up to
+ * HALF A SECOND after its audio — the reported "the audio comes before the
+ * subtitles", and the reason it varies from title to title (it depends where
+ * each cue's start happens to fall between ticks).
+ *
+ * So the overlay gets a tick of its own. It is deliberately NOT a smaller
+ * `timeUpdateEventInterval`: that would change the cadence of every other
+ * reader of the tick to fix a subtitle problem, which is how a fix for one
+ * thing becomes a regression in three. This timer only reads the playhead and
+ * looks up a cue — and `setCue`'s identity check drops the many ticks that land
+ * inside the cue already on screen, so the extra wake-ups cost almost nothing.
+ *
+ * 120ms puts the worst-case lag below the threshold at which lip-sync drift is
+ * perceptible, and is ~4× lighter than the 30ms a frame-rate sampler would use.
+ * The viewer's own sync correction lives on top of this, in `cueAtSync`.
+ */
+export const SUBTITLE_TICK_MS = 120;

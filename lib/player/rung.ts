@@ -71,3 +71,14 @@ export function capFor(v: RungLike | null | undefined): { width: number; height:
   if (!v?.height) return null;
   return { width: v.width ?? Math.round((v.height * 16) / 9), height: v.height };
 }
+
+/**
+ * A quality change applied as an ABR ceiling (`maxResolution` only) does not
+ * call `replaceAsync`, so there is no loading stage to own its re-seat window.
+ * The ring shows at once and clears on the first post-change tick that proves
+ * frames are moving again; these bound that window so a missed tick or event
+ * cannot pin it. The short settle keeps a tick that was already in flight when
+ * the cap was written from clearing the ring before the new track exists.
+ */
+export const QUALITY_HANDOFF_SETTLE_MS = 350;
+export const QUALITY_HANDOFF_TIMEOUT_MS = 12_000;

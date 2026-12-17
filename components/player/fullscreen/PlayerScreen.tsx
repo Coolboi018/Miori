@@ -63,7 +63,7 @@ import {
   type MenuId,
 } from './Chrome';
 import { EpisodePanel, type PanelEpisode } from './EpisodePanel';
-import { NextEpisodeCard } from './NextEpisodeCard';
+import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
 import { LoadingStage } from './LoadingStage';
 import { GestureSurface } from './GestureSurface';
 import {
@@ -102,6 +102,7 @@ import { applyTuning, tuningFor } from '@/lib/player/tuning';
 import {
   allWalkFailuresWereNetwork,
   BLOCKED_NETWORK_MESSAGE,
+  CHANGE_SOURCE_HOPS,
   describeFailure,
   emptyWalkTally,
   NO_ANSWER_MESSAGE,
@@ -115,6 +116,7 @@ import {
   noteSeek,
   observeHealth,
   resetHealth,
+  UNKNOWN_HEALTH,
   type HealthProfile,
   type HealthState,
   type PlaybackHealth,
@@ -133,18 +135,26 @@ import {
 import { parseVTT, type Cue } from '@/lib/subtitles/vtt';
 import { buildSubtitleFrame } from '@/lib/subtitles/frame';
 import { cueLoad } from '@/lib/subtitles/cueCache';
-import { cueLookupTime } from '@/lib/subtitles/clock';
+import { cueLookupTime, SUBTITLE_TICK_MS } from '@/lib/subtitles/clock';
 import { resolveSubtitleStyle } from '@/lib/subtitles/style';
 import { NO_TRACK, SUBTITLE_OFF, pickTrack, preferenceFor } from '@/lib/subtitles/select';
-import { clearPosition, loadPosition, loadPositions, savePosition, markSynced } from '@/lib/progress';
+import { clearPosition, loadPosition, loadPositions, SAVE_EVERY, savePosition, markSynced } from '@/lib/progress';
 import { createRegistry, NoSourcesError, resolveEpisode } from '@/lib/extensions/registry';
 import { fetchText } from '@/lib/extensions/fetch';
 import { listVariants, type HlsVariant } from '@/lib/extensions/hls';
-import { capFor } from '@/lib/player/rung';
+import { capFor, QUALITY_HANDOFF_SETTLE_MS, QUALITY_HANDOFF_TIMEOUT_MS } from '@/lib/player/rung';
+import {
+  MAX_SILENT_HOPS,
+  NO_AUDIO_GRACE_MS,
+  NO_AUDIO_MESSAGE,
+  NO_AUDIO_RECHECK_MS,
+  SILENCE_MAX_POSITION_S,
+} from '@/lib/player/silence';
 import type { AudioLanguage, EpisodeInfo, SubtitleTrack, WatchSource } from '@/lib/extensions/types';
 import { releasePresence, updatePresence, type PresenceMedia } from '@/lib/presence/discord';
 import { fetchMedia, mediaTitle, type MediaDetail } from '@/lib/anilist';
 import { episodesToShow, isPlaceholderEpisodeTitle, nextPlayableEpisode } from '@/lib/anilist/episodes';
+import { MARK_FINISHED, SHORT_EPISODE, SYNC_AT } from '@/lib/anilist/progress';
 import {
   kitsuEpisodeVersion,
   mergeKitsuMeta,
@@ -177,16 +187,19 @@ import { motion } from '@/lib/ui/tokens';
 // battery has to drive the REAL decision code, and a component cannot be
 // imported into a Node script. The full reasoning for each constant lives at
 // its definition.
-import { resolveInTwoWindows } from '@/lib/player/resolveWindow';
+import { resolveInTwoWindows, RESOLVE_HANDOFF_MS } from '@/lib/player/resolveWindow';
 // The constants are referenced in comments below; the decision functions
 // default to them inside the modules, so the component imports only the verbs.
 import {
   budgetOnLoad,
+  FIRST_FRAME_TIMEOUT,
+  FRAME_RECOVERY_TIMEOUT,
   freshBudget,
   healOnFrame,
   noteFailure,
   provesStable,
   spendRound,
+  STABLE_HEARTBEAT_MS,
   wrapVerdict,
   type FailBudget,
 } from '@/lib/player/failover';
@@ -219,6 +232,8 @@ import {
 import { readQualityPref, saveQualityPref } from '@/lib/player/qualityPref';
 import {
   dropResolveCache,
+  DUB_CHECK_LABEL_MS,
+  DUB_RETRY_COOLDOWN_MS,
   readDubAbsence,
   readResolveCache,
   writeDubAbsence,
@@ -231,154 +246,6 @@ import {
   OFFLINE_MESSAGE,
 } from '@/lib/net/connectivity';
 import { useNetworkStatus } from '@/lib/net/network';
-
-/**
- * HOW MANY "Change source" TAPS ONE EPISODE GETS.
- *
- * Two, not unlimited. The walk wraps, so before this the button could hop
- * forever through the same handful of dead sources — each hop a resolve plus its
- * 14-second first-frame window — and the card looked the same at the start and
- * the end. After two hops the honest answer is "this will not play here", and
- * the card says so with Try again and an exit instead of one more invitation to
- * repeat itself. Reset by moving to another episode, not by a retry.
- */
-const CHANGE_SOURCE_HOPS = 2;
-/**
- * Minimum gap between failed dub checks for the same episode. A known-absent
- * dub is remembered for minutes by `resolveCache`; this covers a network
- * failure, where the cache deliberately has no verdict yet.
- */
-const DUB_RETRY_COOLDOWN_MS = 3000;
-/**
- * How long the Audio view says "Checking…" before letting the background dub
- * check run quietly. A slow provider must not hold the label hostage; the
- * viewer can tap Dub at any time and join the same in-flight resolve.
- */
-const DUB_CHECK_LABEL_MS = 6000;
-
-/** Seconds between resume writes. Matches the old page; not worth churning. */
-const SAVE_EVERY = 10;
-/**
- * Fraction of the runtime past which the episode is written to AniList.
- *
- * 82% is inherited from the old page and is deliberate rather than round: an
- * episode's last act is where "did I actually finish this" is decided, so
- * syncing before it lets a user who rewinds the ending mark an episode they
- * bounced off of.
- */
-const SYNC_AT = 0.82;
-
-/**
- * 🎧 HOW LONG A MOVING PICTURE MAY STAY SILENT.
- *
- * An HLS master with a separate audio rendition, played as a bare variant URL,
- * renders video forever and never makes a sound — and no error is raised, so
- * every existing guard (watchdog, health, budgets) calls it healthy. A frame is
- * proof of a picture, never of an audio track, so the two are checked apart.
- *
- * Two windows, 3s then 5s: some decoders enumerate tracks a beat after the
- * first frame, and walking away from a good source over a slow enumeration
- * would be worse than the bug. Eight seconds of confirmed silence is not a
- * timing accident.
- */
-const NO_AUDIO_GRACE_MS = 3000;
-const NO_AUDIO_RECHECK_MS = 5000;
-const NO_AUDIO_MESSAGE =
-  'This server is sending video with no audio track. Trying another source…';
-/**
- * ⚠️ THE SILENCE VERDICT IS BOUNDED, AND ONLY TRUSTED AT AN ITEM'S START.
- *
- * `availableAudioTracks` is a synchronous native read of a list the decoder is
- * still populating, and a stream that has been playing for ten minutes with
- * sound is not evidence that a zero-length list right now means anything. So
- * the verdict is only taken:
- *
- *   • inside the first `SILENCE_MAX_POSITION_S` of an item — a genuinely
- *     video-only rendition is silent from its first seconds, which is the bug
- *     this guard exists for; a reading taken mid-episode is far more likely to
- *     be a transient enumeration state than a silent source;
- *   • ONCE per source URL, so one misread cannot become a hop every eight
- *     seconds; and
- *   • at most `MAX_SILENT_HOPS` times per episode, so an all-silent provider
- *     matrix costs two hops and the episode keeps playing (a picture with no
- *     sound beats a stream that never settles).
- *
- * Every hop re-opens the native media source, and `expo-video` prepares that on
- * the Android main thread — so an unbounded silence walk is not a cosmetic
- * annoyance, it is the UI-thread stall this pass exists to remove.
- */
-const SILENCE_MAX_POSITION_S = 45;
-const MAX_SILENT_HOPS = 2;
-/**
- * How often the stability heartbeat asks whether the stream has earned its
- * budgets back. See `armStableProof` below; `provesStable` owns the rule.
- */
-const STABLE_HEARTBEAT_MS = 20_000;
-/** Below this a source's runtime is too short to judge "finished" by. */
-const SHORT_EPISODE = 300;
-const MARK_FINISHED = 0.9;
-/**
- * How long the "up next" card counts down before the next episode starts.
- *
- * It is a COUNTDOWN now, not a hidden delay: `NextEpisodeCard` puts the queued
- * episode and this number on the frame, with Play now and Cancel. Five seconds
- * is the shape the big players use — long enough to read a title and stop it,
- * short enough that a viewer who does nothing keeps watching. A silent timer
- * that swaps episodes is the one autoplay behaviour viewers call a bug.
- */
-const AUTO_ADVANCE_SECONDS = 5;
-
-/**
- * How often the subtitle overlay re-reads the playhead, in ms.
- *
- * The active cue is picked inside the `timeUpdate` listener, and `timeUpdate`
- * fires at `timeUpdateEventInterval` — 0.5s here, because presence, the health
- * monitor and the auto-skip all read that same tick and none of them want it
- * faster. That cadence is too coarse for SUBTITLES: a cue boundary that passes
- * just after one sample is not drawn until the next, so a line can appear up to
- * HALF A SECOND after its audio — the reported "the audio comes before the
- * subtitles", and the reason it varies from title to title (it depends where
- * each cue's start happens to fall between ticks).
- *
- * So the overlay gets a tick of its own. It is deliberately NOT a smaller
- * `timeUpdateEventInterval`: that would change the cadence of every other
- * reader of the tick to fix a subtitle problem, which is how a fix for one
- * thing becomes a regression in three. This timer only reads the playhead and
- * looks up a cue — and `setCue`'s identity check drops the many ticks that land
- * inside the cue already on screen, so the extra wake-ups cost almost nothing.
- *
- * 120ms puts the worst-case lag below the threshold at which lip-sync drift is
- * perceptible, and is ~4× lighter than the 30ms a frame-rate sampler would use.
- * The viewer's own sync correction lives on top of this, in `cueAtSync`.
- */
-const SUBTITLE_TICK_MS = 120;
-
-/**
- * How long a source gets to produce its FIRST FRAME before it is written off.
- *
- * Not the same as `statusChange: 'error'`, and it has to be separate: a source
- * can reach `readyToPlay`, accept `play()`, and never render — wrong MIME type,
- * an extractor that declines, a playlist the CDN answers but does not honour.
- * None of those raise an error. All of them look identical to the user, which
- * is a black screen with a working subtitle track over it.
- *
- * Generous, because first frame legitimately takes a while on a cold HLS
- * connection. Only ever fires after a replace, and is cancelled the instant a
- * frame lands.
- */
-const FIRST_FRAME_TIMEOUT = 14_000;
-/**
- * A quality change applied as an ABR ceiling (`maxResolution` only) does not
- * call `replaceAsync`, so there is no loading stage to own its re-seat window.
- * The ring shows at once and clears on the first post-change tick that proves
- * frames are moving again; these bound that window so a missed tick or event
- * cannot pin it. The short settle keeps a tick that was already in flight when
- * the cap was written from clearing the ring before the new track exists.
- */
-const QUALITY_HANDOFF_SETTLE_MS = 350;
-const QUALITY_HANDOFF_TIMEOUT_MS = 12_000;
-/** Allow one short native-surface remount before showing a render error. */
-const FRAME_RECOVERY_TIMEOUT = 5_000;
 
 
 
@@ -393,31 +260,6 @@ const FRAME_RECOVERY_TIMEOUT = 5_000;
  */
 const BOTTOM_BAR_H = CHROME_BOTTOM_BAR_H;
 
-/**
- * The one value the health readout rests on when nothing is known.
- *
- * A MODULE CONSTANT rather than a fresh `{ kind: 'unknown' }` per tick. The
- * monitor runs once a second and the consumer compares by identity, so an
- * object literal would defeat the very guard that stops it re-rendering — the
- * classic way a "memoised" value quietly stops being memoised.
- */
-const UNKNOWN_HEALTH = { kind: 'unknown' } as const;
-
-/**
- * How long the next resolve waits for the previous one.
- *
- * A switch during a resolving episode used to leave BOTH resolves probing the
- * same hosts: the episode being left kept its 25s+30s window running while the
- * new one started its own, so a slow connection got the traffic of two searches
- * and every wrong answer twice. One resolve at a time fixes the common case for
- * free (the old one has usually settled by the time the viewer presses next).
- *
- * The cap is what makes it safe: a resolve can leak (third-party calls have
- * their own deadlines but a promise can still never settle), and an unbounded
- * queue would then hand that stall to the next episode. After this long the new
- * attempt starts anyway — bounded overlap beats a frozen open.
- */
-const RESOLVE_HANDOFF_MS = 6_000;
 
 // THE SOURCE-KIND AND ROUTE RULES now live in `lib/player/source.ts`.
 //

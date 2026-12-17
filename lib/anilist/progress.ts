@@ -9,6 +9,21 @@
 import type { ListEntry, MediaListStatus } from './lists';
 
 /**
+ * Fraction of the runtime past which the episode is written to AniList.
+ *
+ * 82% is inherited from the old page and is deliberate rather than round: an
+ * episode's last act is where "did I actually finish this" is decided, so
+ * syncing before it lets a user who rewinds the ending mark an episode they
+ * bounced off of.
+ */
+export const SYNC_AT = 0.82;
+
+/** Below this a source's runtime is too short to judge "finished" by. */
+export const SHORT_EPISODE = 300;
+/** A short episode is marked finished past this fraction instead of `SYNC_AT`. */
+export const MARK_FINISHED = 0.9;
+
+/**
  * Would writing `episode` move AniList's progress FORWARD?
  *
  * `progress` is an ABSOLUTE value on `SaveMediaListEntry`: AniList ends up with

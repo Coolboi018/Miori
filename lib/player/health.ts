@@ -464,3 +464,13 @@ export function observeHealth(
   return { state: { ...base, starvingSince }, health: { kind: 'ok', ahead } };
 }
 
+/**
+ * The one value the health readout rests on when nothing is known.
+ *
+ * A MODULE CONSTANT rather than a fresh `{ kind: 'unknown' }` per tick. The
+ * monitor runs once a second and the consumer compares by identity, so an
+ * object literal would defeat the very guard that stops it re-rendering — the
+ * classic way a "memoised" value quietly stops being memoised.
+ */
+export const UNKNOWN_HEALTH = { kind: 'unknown' } as const;
+

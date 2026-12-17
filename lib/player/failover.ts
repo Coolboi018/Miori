@@ -187,3 +187,27 @@ export function healOnFrame(
   const clearError = error != null;
   return { clearError, resume: clearError && desiredPlaying && !playing };
 }
+
+/**
+ * How often the stability heartbeat asks whether the stream has earned its
+ * budgets back. See `provesStable` above; `provesStable` owns the rule.
+ */
+export const STABLE_HEARTBEAT_MS = 20_000;
+
+/**
+ * How long a source gets to produce its FIRST FRAME before it is written off.
+ *
+ * Not the same as `statusChange: 'error'`, and it has to be separate: a source
+ * can reach `readyToPlay`, accept `play()`, and never render — wrong MIME type,
+ * an extractor that declines, a playlist the CDN answers but does not honour.
+ * None of those raise an error. All of them look identical to the user, which
+ * is a black screen with a working subtitle track over it.
+ *
+ * Generous, because first frame legitimately takes a while on a cold HLS
+ * connection. Only ever fires after a replace, and is cancelled the instant a
+ * frame lands.
+ */
+export const FIRST_FRAME_TIMEOUT = 14_000;
+
+/** Allow one short native-surface remount before showing a render error. */
+export const FRAME_RECOVERY_TIMEOUT = 5_000;

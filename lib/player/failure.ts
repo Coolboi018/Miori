@@ -230,3 +230,15 @@ function truncate(raw: string): string {
   if (firstLine.length <= DETAIL_MAX) return firstLine;
   return `${firstLine.slice(0, DETAIL_MAX - 1).trimEnd()}…`;
 }
+
+/**
+ * HOW MANY "Change source" TAPS ONE EPISODE GETS.
+ *
+ * Two, not unlimited. The walk wraps, so before this the button could hop
+ * forever through the same handful of dead sources — each hop a resolve plus its
+ * 14-second first-frame window — and the card looked the same at the start and
+ * the end. After two hops the honest answer is "this will not play here", and
+ * the card says so with Try again and an exit instead of one more invitation to
+ * repeat itself. Reset by moving to another episode, not by a retry.
+ */
+export const CHANGE_SOURCE_HOPS = 2;

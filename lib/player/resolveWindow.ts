@@ -32,6 +32,22 @@ export const RESOLVE_TIMEOUT = 25_000;
 export const RESOLVE_GRACE_MS = 30_000;
 
 /**
+ * How long the next resolve waits for the previous one.
+ *
+ * A switch during a resolving episode used to leave BOTH resolves probing the
+ * same hosts: the episode being left kept its 25s+30s window running while the
+ * new one started its own, so a slow connection got the traffic of two searches
+ * and every wrong answer twice. One resolve at a time fixes the common case for
+ * free (the old one has usually settled by the time the viewer presses next).
+ *
+ * The cap is what makes it safe: a resolve can leak (third-party calls have
+ * their own deadlines but a promise can still never settle), and an unbounded
+ * queue would then hand that stall to the next episode. After this long the new
+ * attempt starts anyway — bounded overlap beats a frozen open.
+ */
+export const RESOLVE_HANDOFF_MS = 6_000;
+
+/**
  * Sentinel the first window rejects with when its deadline (not the work)
  * fires. The catch classifies on it: sentinel → keep waiting; anything else is
  * a REAL failure and surfaces immediately. An extension message cannot collide

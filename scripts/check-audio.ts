@@ -244,7 +244,10 @@ section('7. Every extension/tool carries the language through (static)');
   ok('the audio chip uses the speaker icon', /icon="volumeOn"[\s\S]{0,120}label=\{audioLabel\}/.test(chrome));
   ok('player checks dub lazily with a cooldown', /DUB_RETRY_COOLDOWN_MS/.test(screen) && /LAZY DUB CHECK/.test(screen));
   ok('background dub check asks only dub-capable providers', /capabilities\?\.dub === true/.test(screen));
-  ok('dub check label is capped, not stuck', /DUB_CHECK_LABEL_MS = 6000/.test(screen));
+  ok(
+    'dub check label is capped, not stuck',
+    /DUB_CHECK_LABEL_MS = 6000/.test(src('lib/player/resolveCache.ts')) && /DUB_CHECK_LABEL_MS/.test(screen)
+  );
   ok('dub check and tap share one in-flight resolve', /audioResolvesRef/.test(screen) && /if \(running\) return running/.test(screen));
   ok(
     'registry reports the first matching row early without changing the list',

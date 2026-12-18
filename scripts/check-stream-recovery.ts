@@ -718,6 +718,31 @@ section('9. offline wait, then a settle before any reconnect reload');
     (screen.match(/clearTimeout\(reconnectTimerRef\.current\)/g) ?? []).length >= 3,
     'a pending reconnect check holding a released VideoPlayer throws on the way out, and a stale check must not act on the next drop'
   );
+
+  const offlineCard = readFileSync(`${ROOT}/components/player/fullscreen/OfflineCard.tsx`, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^[ \t]*\/\/.*$/gm, '');
+  const icons = readFileSync(`${ROOT}/components/ui/AppIcon.tsx`, 'utf8');
+  verify(
+    'the offline card is its own component: dark scrim, pulsing wifi-off ring, resume time, Retry and Change source, fade-out',
+    /backgroundColor: 'rgba\(0,0,0,0\.78\)'/.test(offlineCard) &&
+      /name="wifiOff"/.test(offlineCard) &&
+      /withRepeat\(/.test(offlineCard) &&
+      /formatClock\(resume\)/.test(offlineCard) &&
+      /onPress=\{onRetry\}/.test(offlineCard) &&
+      /onPress=\{onChangeSource\}/.test(offlineCard) &&
+      /withTiming\(0, \{ duration: FADE_OUT_MS/.test(offlineCard) &&
+      /wifiOff: WifiOff/.test(icons) &&
+      !/BlurView|expo-blur|backdropFilter/.test(offlineCard),
+    'the offline state shared the playback failure card, had no resume time and no connection glyph'
+  );
+  verify(
+    'the offline card is wired beside the failure card and fades out on reconnect',
+    /<OfflineCard[\s\S]{0,300}?visible=\{error === OFFLINE_MESSAGE\}[\s\S]{0,300}?onChangeSource=\{onChangeSource\}/.test(screen) &&
+      /error && error !== OFFLINE_MESSAGE \? \([\s\S]{0,80}?<PlaybackErrorCard/.test(screen) &&
+      /offlineResumeAt=\{Math\.max\(offlinePositionRef\.current, positionRef\.current\)\}/.test(screen),
+    'an offline error must draw the offline card only, with the playhead it will resume from'
+  );
 }
 
 // ---------------------------------------------------------------------------

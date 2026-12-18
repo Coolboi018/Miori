@@ -20,6 +20,7 @@ import { GestureSurface } from './GestureSurface';
 import { LoadingStage } from './LoadingStage';
 import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
 import { InvalidLinkCard, PlaybackErrorCard } from './PlayerCards';
+import { OfflineCard } from './OfflineCard';
 import PlayerDebugOverlay, { PLAYER_DEBUG_ENABLED, type PlayerDebugSnapshot } from './PlayerDebugOverlay';
 import { Scrim, SkipButtonHost, UnlockAffordance } from './PlayerOverlays';
 import { SettingsPanel } from './SettingsPanel';
@@ -189,6 +190,8 @@ export interface PlayerSceneProps {
   error: string | null;
   failure: FailureReport | null;
   sourceHops: number;
+  /** Seconds where playback will resume after the connection returns. */
+  offlineResumeAt: number;
   onRetry: () => void;
   onChangeSource: () => void;
 }
@@ -305,6 +308,7 @@ export function PlayerScene(props: PlayerSceneProps) {
     error,
     failure,
     sourceHops,
+    offlineResumeAt,
     onRetry,
     onChangeSource,
   } = props;
@@ -589,9 +593,20 @@ export function PlayerScene(props: PlayerSceneProps) {
         <PlayerDebugOverlay debugRef={debugSnapshotRef} playerRef={playerRef} />
       ) : null}
 
-      {error ? (
+      {/* ALWAYS MOUNTED, driven by `visible`: a reconnect clears the error at
+          once, and the offline card fades out on its own before it unmounts. */}
+      <OfflineCard
+        visible={error === OFFLINE_MESSAGE}
+        resumeAt={offlineResumeAt}
+        sourceCount={sources.length}
+        changeSourceLeft={CHANGE_SOURCE_HOPS - sourceHops}
+        onRetry={onRetry}
+        onChangeSource={onChangeSource}
+        onBack={onBack}
+      />
+
+      {error && error !== OFFLINE_MESSAGE ? (
         <PlaybackErrorCard
-          offline={error === OFFLINE_MESSAGE}
           headline={failure ? failure.headline : error}
           detail={failure && failure.detail !== failure.headline ? failure.detail : null}
           sourceCount={sources.length}

@@ -6603,6 +6603,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       error={error}
       failure={failure}
       sourceHops={sourceHops}
+      offlineResumeAt={Math.max(offlinePositionRef.current, positionRef.current)}
       onRetry={onRetry}
       onChangeSource={onChangeSource}
     />

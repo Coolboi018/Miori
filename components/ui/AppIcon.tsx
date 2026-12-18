@@ -104,6 +104,7 @@ import TriangleAlert from 'lucide-react-native/icons/triangle-alert';
 import LoaderCircle from 'lucide-react-native/icons/loader-circle';
 import FastForward from 'lucide-react-native/icons/fast-forward';
 import ExternalLink from 'lucide-react-native/icons/external-link';
+import WifiOff from 'lucide-react-native/icons/wifi-off';
 
 const ICONS = {
   home: House,
@@ -215,6 +216,8 @@ const ICONS = {
   expand: Maximize2,
   /** Playback failure state. */
   alert: TriangleAlert,
+  /** The offline card: no connection. */
+  wifiOff: WifiOff,
   /** Buffering + resolving spinner. */
   spinner: LoaderCircle,
   /**

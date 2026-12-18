@@ -74,8 +74,6 @@ export const InvalidLinkCard = memo(function InvalidLinkCard({ onBack }: { onBac
 });
 
 export interface PlaybackErrorCardProps {
-  /** The offline sentence earns its own title; everything else is a failure. */
-  offline: boolean;
   /**
    * THE CAUSE FIRST, IN THE VIEWER'S TERMS.
    *
@@ -114,7 +112,6 @@ export interface PlaybackErrorCardProps {
 }
 
 export const PlaybackErrorCard = memo(function PlaybackErrorCard({
-  offline,
   headline,
   detail,
   sourceCount,
@@ -131,19 +128,16 @@ export const PlaybackErrorCard = memo(function PlaybackErrorCard({
 
   // No sources at all means there is nothing to change TO — the resolve itself
   // failed, so hops are not an option and Try again is the only useful lever.
-  const canChange = !offline && count > 1 && left > 0;
+  const canChange = count > 1 && left > 0;
 
   return (
     <View style={styles.scrim} pointerEvents="auto">
       <Animated.View entering={FadeInDown.duration(200)} style={styles.card}>
-        <View style={[styles.iconWell, offline ? styles.iconWellOffline : null]}>
-          {/* The app has no wifi glyph, and inventing one for a single card is
-              how icon sets drift. Amber alert vs red alert says the same thing:
-              this one is your connection, that one is the episode. */}
-          <AppIcon name="alert" size={26} color={offline ? WARNING : DANGER} strokeWidth={2} />
+        <View style={styles.iconWell}>
+          <AppIcon name="alert" size={26} color={DANGER} strokeWidth={2} />
         </View>
-        <Text style={styles.kicker}>{offline ? 'CONNECTION' : 'PLAYBACK'}</Text>
-        <Text style={styles.title}>{offline ? "You're offline" : 'Playback failed'}</Text>
+        <Text style={styles.kicker}>PLAYBACK</Text>
+        <Text style={styles.title}>Playback failed</Text>
         <Text style={styles.body}>{headline}</Text>
 
         {detail ? (
@@ -151,9 +145,7 @@ export const PlaybackErrorCard = memo(function PlaybackErrorCard({
             {detail}
           </Text>
         ) : null}
-        {count > 1 && !offline ? (
-          <Text style={styles.detail}>Tried all {count} sources.</Text>
-        ) : null}
+        {count > 1 ? <Text style={styles.detail}>Tried all {count} sources.</Text> : null}
 
         <View style={styles.actions}>
           <CardButton label="Try again" icon="refresh" variant="primary" onPress={onRetry} />
@@ -179,16 +171,16 @@ export const PlaybackErrorCard = memo(function PlaybackErrorCard({
 });
 
 const DANGER = '#FF6B6B';
-const WARNING = '#FBBF24';
 
 /**
- * One action on the error card.
+ * One action on a full-screen card. Shared with `OfflineCard` so the primary,
+ * quiet and ghost shapes are the same control on both cards.
  *
  * Press feedback is `RoundedPressable`'s spring (the same one the nav plates
  * use) rather than an opacity dip: this card appears when something has already
  * gone wrong, and a button that merely dims reads as another thing that failed.
  */
-function CardButton({
+export function CardButton({
   label,
   icon,
   variant,
@@ -278,10 +270,6 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(255,107,107,0.28)',
     marginBottom: 4,
-  },
-  iconWellOffline: {
-    backgroundColor: 'rgba(251,191,36,0.14)',
-    borderColor: 'rgba(251,191,36,0.3)',
   },
   kicker: {
     color: 'rgba(255,255,255,0.42)',

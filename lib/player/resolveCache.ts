@@ -105,6 +105,13 @@ export function writeResolveCache(
   const key = keyOf(animeId, ep, audio);
   entries.delete(key);
   entries.set(key, { sources, failed, at: now });
+  // A POSITIVE DUB RESOLVE SUPERSEDES A STALE ABSENCE. The absence row is
+  // written from a failed attempt and read BEFORE this cache (see the player's
+  // load), so a dub that exists but was briefly unreachable would keep being
+  // answered "no dub" until the TTL expired. A real list is the newer, stronger
+  // verdict — forget the negative one. A sub write must not touch it: sub rows
+  // say nothing about whether a dub exists.
+  if (audio === 'dub') dubAbsences.delete(absenceKey(animeId, ep));
   while (entries.size > CACHE_MAX_ENTRIES) {
     const oldest = entries.keys().next().value;
     if (oldest === undefined) break;

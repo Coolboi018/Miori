@@ -198,6 +198,23 @@ section('6. A known "no dub" is remembered, so tapping again cannot spam');
   check('a full clear forgets it too', readDubAbsence(8, 1, T0 + 1), null);
 }
 
+section('6b. A positive dub resolve supersedes a remembered "no dub"');
+
+{
+  clearResolveCache();
+  // The absence is read BEFORE the list cache by the player's load, so a dub
+  // that exists but was briefly unreachable would keep answering "no dub" for
+  // the whole TTL unless the real list clears it.
+  writeDubAbsence(9, 1, 'No dub for this episode yet.', T0);
+  writeResolveCache(9, 1, [row('https://a/dub3.m3u8', 'dub')], [], 'dub', T0 + 1);
+  check('the list landed', readResolveCache(9, 1, 'dub', T0 + 2)?.sources[0].url, 'https://a/dub3.m3u8');
+  check('the stale absence is gone', readDubAbsence(9, 1, T0 + 2), null);
+
+  writeDubAbsence(9, 2, 'No dub for this episode yet.', T0);
+  writeResolveCache(9, 2, [row('https://a/sub3.m3u8')], [], 'sub', T0 + 1);
+  check('a sub write leaves the absence alone', readDubAbsence(9, 2, T0 + 2), 'No dub for this episode yet.');
+}
+
 section('7. Every extension/tool carries the language through (static)');
 
 {
@@ -249,6 +266,39 @@ section('7. Every extension/tool carries the language through (static)');
     /DUB_CHECK_LABEL_MS = 6000/.test(src('lib/player/resolveCache.ts')) && /DUB_CHECK_LABEL_MS/.test(screen)
   );
   ok('dub check and tap share one in-flight resolve', /audioResolvesRef/.test(screen) && /if \(running\) return running/.test(screen));
+  ok(
+    'in-flight audio resolves are keyed by anime, episode and language',
+    /\$\{animeId\}:\$\{targetEp\}:\$\{lang\}/.test(screen)
+  );
+  ok(
+    'an audio switch is fenced like an episode switch',
+    /audioSwitchRef\.current = true/.test(screen) &&
+      /mediaSwitchRef\.current = true/.test(screen) &&
+      /setReloadNonce\(\(n\) => n \+ 1\)/.test(screen)
+  );
+  ok(
+    'the source effect skips the disk cache for an audio switch too',
+    /const audioSwitch = audioSwitchRef\.current/.test(screen) && /!audioSwitch &&/.test(screen)
+  );
+  ok(
+    'an audio switch keeps the subtitles the episode already had',
+    /audioSwitch && prev\.length/.test(screen)
+  );
+  ok(
+    'tapping the playing language cancels an in-flight switch',
+    /audioBusyRef\.current !== next/.test(screen) &&
+      /dubCheckTimerRef\.current = null/.test(screen)
+  );
+  ok(
+    'a blocked or cooled-down tap says why instead of dying silently',
+    /Still loading this episode/.test(screen) && /Just checked — try again in a moment\./.test(screen)
+  );
+  ok(
+    'the background dub check carries its own ticket and timer',
+    /dubCheckTicketRef\.current \+= 1/.test(screen) &&
+      /ticket !== dubCheckTicketRef\.current/.test(screen) &&
+      /dubCheckTimerRef/.test(screen)
+  );
   ok(
     'registry reports the first matching row early without changing the list',
     /notifyFirst/.test(src('lib/extensions/registry.ts')) && /onFirst\?: \(\) => void/.test(src('lib/extensions/registry.ts'))

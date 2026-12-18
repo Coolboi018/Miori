@@ -950,12 +950,25 @@ console.log('\n[player wiring]');
   // the cue refresh — keyed on `[tracks, trackIndex]` — never fired: cues wiped,
   // never refetched, subtitles gone until the next source switch. Mega only
   // recovered because its picks land on a different source object.
+  //
+  // The handover is now a functional updater with three branches, and EVERY
+  // one must hand over a fresh array identity so the cue effect re-runs:
+  //   - the source ships tracks -> their slice;
+  //   - an audio switch landed on a source with none -> the PREVIOUS tracks,
+  //     sliced (same episode, and the cue cache hands the same .vtt back);
+  //   - otherwise -> [].
   const handover =
-    /setTracks\s*\(\s*s\.subtitles\s*\?\s*s\.subtitles\.slice\(\)\s*:\s*\[\s*\]\s*\)/.exec(screen)?.[0] ?? '';
+    /setTracks\s*\(\s*\(\s*prev\s*\)\s*=>\s*[\s\S]{0,200}?s\.subtitles\?\.length\s*\?\s*s\.subtitles\.slice\(\)/.exec(
+      screen
+    )?.[0] ?? '';
   check(
     'the source load hands over a FRESH tracks copy, so a same-source quality switch refetches cues',
     handover.length > 0,
     handover || 'found no sliced handover of s.subtitles'
+  );
+  check(
+    'an audio switch keeps the previous tracks when the new source ships none',
+    /audioSwitch && prev\.length/.test(screen)
   );
   check(
     'the old reference-passing handover is gone (the mutation this replaces)',

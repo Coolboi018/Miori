@@ -351,6 +351,22 @@ export default function LandscapePlayer() {
   /** Episode whose background dub check is still running, or null. */
   const dubCheckEpRef = useRef<number | null>(null);
   /**
+   * The background dub check's own ticket and label timer. The check is NOT a
+   * switch: a Dub tap must be able to take the row over without spending a
+   * switch ticket on it, and the "Checking…" label must be cleared by whoever
+   * takes over — not left to a promise continuation that may belong to an
+   * attempt that has since been superseded.
+   */
+  const dubCheckTicketRef = useRef(0);
+  const dubCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * Set when an AUDIO switch has landed and is about to replace the stream.
+   * The source effect reads it to give that replace the episode switch's
+   * transition treatment — disk cache off (see `useCaching`) and the previous
+   * subtitles kept when the new language ships none.
+   */
+  const audioSwitchRef = useRef(false);
+  /**
    * Set when the preference was dub but this episode has none: the load falls
    * back to sub, says so, and this makes the effect run the sub load once more.
    * The PREFERENCE is deliberately left alone — the next episode may be dubbed.
@@ -2595,11 +2611,17 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // dub must not leak into the badge or the Audio view of this one.
   useEffect(() => {
     // A switch or dub check from the previous episode must not land on this
-    // one: bump the ticket (stale callbacks bail) and drop the busy spinner.
+    // one: bump both tickets (stale callbacks bail) and drop the busy spinner.
     audioTicketRef.current += 1;
+    dubCheckTicketRef.current += 1;
     audioBusyRef.current = null;
     setAudioBusy(null);
+    if (dubCheckTimerRef.current) {
+      clearTimeout(dubCheckTimerRef.current);
+      dubCheckTimerRef.current = null;
+    }
     dubCheckEpRef.current = null;
+    audioSwitchRef.current = false;
     setDubState('unknown');
     setAudioNotice(null);
   }, [epNum]);
@@ -3092,6 +3114,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
        * landed to hand the playhead over to.
        */
       setSwitchPending(false);
+      // An audio flag must not outlive the commit it described (see
+      // `audioSwitchRef`): with no item arriving there is nothing to open, and
+      // a later open must not inherit "keep the previous subtitles".
+      audioSwitchRef.current = false;
       return;
     }
 
@@ -3255,10 +3281,20 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * main-thread lock turns into a killed app (see `useCaching`).
      */
     const episodeSwitch = mediaSwitchRef.current;
+    /**
+     * …AND WAS IT AN AUDIO SWITCH? `onPickAudio` raises the same
+     * `mediaSwitchRef` fence for a language change — the stream being left may
+     * still have a segment download holding the disk cache's lock, exactly the
+     * shape described above. This flag says WHICH transition it was, for the
+     * two places that differ: `useCaching` below, and the subtitle hand-over,
+     * where an audio switch keeps the tracks the episode already had.
+     */
+    const audioSwitch = audioSwitchRef.current;
     // A new media item is here, so any episode switch is over: the playhead
     // from here on belongs to `epNum`. A layout effect, so this lands before
     // the replace is issued and before a tick of the new item can be filed.
     mediaSwitchRef.current = false;
+    audioSwitchRef.current = false;
     // …and the transport comes back with it: the viewer is looking at the
     // episode they asked for, so every control now points at the right item.
     setSwitchPending(false);
@@ -3274,7 +3310,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // a DIFFERENT source object whose fresh array identity re-fires the fetch.
     // The copy forces a new identity on every load, so the subtitle fetch fires
     // on a quality switch exactly as it already does on a source switch.
-    setTracks(s.subtitles ? s.subtitles.slice() : []);
+    //
+    // 🎧 AN AUDIO SWITCH KEEPS THE SUBTITLES THE EPISODE ALREADY HAD. A dub row
+    // from a provider that ships no subtitle list would otherwise wipe the
+    // tracks the sub list carried — same episode, same cues, and the viewer's
+    // language preference (derived from `subsLanguage` in the hook) would have
+    // nothing left to select. When the arriving source has no tracks and an
+    // audio switch brought it here, the previous list is kept (with the fresh
+    // identity the rule above needs, so the cue effect re-runs and the cue
+    // cache hands the same .vtt back instantly). An EPISODE switch must not do
+    // this: the previous episode's tracks would be wrong.
+    setTracks((prev) =>
+      s.subtitles?.length
+        ? s.subtitles.slice()
+        : audioSwitch && prev.length
+          ? prev.slice()
+          : []
+    );
     // `trackIndex` is deliberately NOT reset here. It used to be set to 0 on
     // every source load, which is what made the English-default effect
     // unreachable for a viewer who had picked something else — the reset
@@ -3403,10 +3455,18 @@ const applyResumePosition = useCallback((resumeAt: number) => {
        *
        * A switch is a transition, and a transition goes straight to the
        * network. The viewer's own opens keep whatever they configured.
+       *
+       * An AUDIO switch is the same shape and the same rule (18 Dec): tapping
+       * Dub replaces the stream while the sub stream may still be downloading,
+       * so `onPickAudio` raises `mediaSwitchRef` and this condition skips the
+       * cache for that replace too (`!audioSwitch` guards the flag's own
+       * identity — an episode switch must not keep the old episode's tracks,
+       * see `setTracks`).
        */
       useCaching:
         !recoveryOpenRef.current &&
         !episodeSwitch &&
+        !audioSwitch &&
         Platform.OS === 'android' &&
         readSetting('player.cache') !== 'off' &&
         !stallRecent,
@@ -4695,7 +4755,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     ): Promise<{ sources: WatchSource[]; failed: { id: string; reason: string }[]; at: number }> => {
       const hit = readResolveCache(animeId, targetEp, lang);
       if (hit) return hit;
-      const key = `${targetEp}:${lang}`;
+      // Keyed by ANIME too. Two titles can hold resolves at once (a prefetch
+      // warming the next episode, a deep link), and `${ep}:${lang}` alone would
+      // let one join the other's scrape and file its list under the wrong show.
+      const key = `${animeId}:${targetEp}:${lang}`;
       // A resolve already on the wire for this episode and language is joined,
       // not repeated: the background dub check and a Dub tap are ONE scrape.
       const running = audioResolvesRef.current.get(key);
@@ -4748,13 +4811,46 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     (key: string) => {
       const next: AudioLanguage = key === 'dub' ? 'dub' : 'sub';
       if (next === audioRef.current) {
+        /**
+         * TAPPING THE LANGUAGE THAT IS ALREADY PLAYING CANCELS A SWITCH.
+         *
+         * The old code closed the menu and left a switch to the OTHER language
+         * running — a Sub tap during a slow dub resolve was answered seconds
+         * later by the dub stream landing anyway. With exactly two languages,
+         * this branch is the only way to reverse course, so it owns the
+         * cancellation: both tickets bump (the in-flight callbacks bail), the
+         * background check's timer and claim are dropped, and the row returns
+         * to its before-attempt hint.
+         */
+        if (audioBusyRef.current && audioBusyRef.current !== next) {
+          const wasDub = audioBusyRef.current === 'dub';
+          audioTicketRef.current += 1;
+          dubCheckTicketRef.current += 1;
+          if (dubCheckTimerRef.current) {
+            clearTimeout(dubCheckTimerRef.current);
+            dubCheckTimerRef.current = null;
+          }
+          dubCheckEpRef.current = null;
+          audioBusyRef.current = null;
+          setAudioBusy(null);
+          if (wasDub) setDubState('unknown');
+          setAudioNotice(null);
+        }
         setMenu(null);
         return;
       }
+      // A repeat tap on the language already being resolved: the row's own
+      // spinner and hint are the feedback. Starting a second attempt is the
+      // bug this tap would cause, not the answer to it.
+      if (audioBusyRef.current === next) return;
       // One switch at a time, and never while a resolve owns the player: the
       // load generation would not know about this attempt, and two writers on
-      // `sources` is the race this whole design avoids.
-      if (audioBusyRef.current || isLoadBusy()) return;
+      // `sources` is the race this whole design avoids. A blocked tap SAYS WHY
+      // — a dead menu row reads as a broken app.
+      if (isLoadBusy()) {
+        setAudioNotice('Still loading this episode — try again in a moment.');
+        return;
+      }
       const targetEp = epNumRef.current;
       if (next === 'dub') {
         const knownAbsent = readDubAbsence(animeId, targetEp);
@@ -4764,8 +4860,22 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           return;
         }
         const last = dubAttemptAtRef.current;
-        if (last.ep === targetEp && Date.now() - last.at < DUB_RETRY_COOLDOWN_MS) return;
+        if (last.ep === targetEp && Date.now() - last.at < DUB_RETRY_COOLDOWN_MS) {
+          // A failed attempt seconds ago. Keep any more specific sentence the
+          // failure already put here; only a bare row needs the reason.
+          setAudioNotice((prev) => prev ?? 'Just checked — try again in a moment.');
+          return;
+        }
       }
+      // A Dub tap takes the Audio row over from the background check: its
+      // label timer and claim stop mattering, and the resolve it started is
+      // JOINED below rather than repeated (see `audioResolvesRef`).
+      dubCheckTicketRef.current += 1;
+      if (dubCheckTimerRef.current) {
+        clearTimeout(dubCheckTimerRef.current);
+        dubCheckTimerRef.current = null;
+      }
+      dubCheckEpRef.current = null;
       const ticket = ++audioTicketRef.current;
       audioBusyRef.current = next;
       setAudioBusy(next);
@@ -4803,6 +4913,26 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           walkFailuresRef.current = emptyWalkTally();
           armResume();
           markLoadReason(debugSnapshotRef, 'audio-switch');
+          /**
+           * THE SWITCH IS A TRANSITION, NOT A VIEWER'S OPEN.
+           *
+           * `mediaSwitchRef` puts this replace under the episode switch's
+           * fence: the disk cache is skipped for the replace (the stream being
+           * left may still have a segment download holding
+           * `CacheVariantIndex`'s lock, and taking that lock on the Android UI
+           * thread is the freeze that kills the app — see `useCaching`),
+           * progress writes are fenced, and the automatic remedies stand down
+           * until the new item is handed to the player.
+           *
+           * `audioSwitchRef` says WHICH transition this was, and the nonce bump
+           * guarantees the source effect reaches that transition path even when
+           * both languages' lists happen to start on the same URL — an early
+           * `sameAttempt` return there would otherwise leave the fence set
+           * forever and silently freeze every progress write after it.
+           */
+          audioSwitchRef.current = true;
+          mediaSwitchRef.current = true;
+          setReloadNonce((n) => n + 1);
           setSources(cached.sources.slice());
           // The ladders belong to the list being replaced — same rule as the
           // cached open path.
@@ -4884,15 +5014,22 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }
     const last = dubAttemptAtRef.current;
     if (last.ep === targetEp && Date.now() - last.at < DUB_RETRY_COOLDOWN_MS) return;
-    const ticket = ++audioTicketRef.current;
+    // The check carries its OWN ticket, not the switch's: a Dub tap must be
+    // able to take the row over (bumping this ticket and clearing the label)
+    // without that tap having to spend or disturb a switch attempt.
+    const ticket = ++dubCheckTicketRef.current;
     dubAttemptAtRef.current = { ep: targetEp, at: Date.now() };
     dubCheckEpRef.current = targetEp;
     setDubState('checking');
     // Stop saying "Checking…" after a short cap. The resolve keeps running
     // quietly; the row returns to its normal hint and the viewer can tap Dub
-    // at any time (the tap joins the same in-flight resolve).
-    const labelTimer = setTimeout(() => {
-      if (!mountedRef.current || ticket !== audioTicketRef.current) return;
+    // at any time (the tap joins the same in-flight resolve). The handle is
+    // kept so a takeover or an episode change clears the label NOW instead of
+    // waiting for this promise to settle.
+    if (dubCheckTimerRef.current) clearTimeout(dubCheckTimerRef.current);
+    dubCheckTimerRef.current = setTimeout(() => {
+      dubCheckTimerRef.current = null;
+      if (!mountedRef.current || ticket !== dubCheckTicketRef.current) return;
       if (epNumRef.current !== targetEp) return;
       setDubState((s) => (s === 'checking' ? 'unknown' : s));
     }, DUB_CHECK_LABEL_MS);
@@ -4903,29 +5040,35 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         await resolveLanguageList(targetEp, 'dub', () => {
           if (
             !mountedRef.current ||
-            ticket !== audioTicketRef.current ||
+            ticket !== dubCheckTicketRef.current ||
             epNumRef.current !== targetEp
           ) {
             return;
           }
           setDubState('available');
         });
-        clearTimeout(labelTimer);
+        if (dubCheckTimerRef.current) {
+          clearTimeout(dubCheckTimerRef.current);
+          dubCheckTimerRef.current = null;
+        }
         if (dubCheckEpRef.current === targetEp) dubCheckEpRef.current = null;
         if (
           !mountedRef.current ||
-          ticket !== audioTicketRef.current ||
+          ticket !== dubCheckTicketRef.current ||
           epNumRef.current !== targetEp
         ) {
           return;
         }
         setDubState('available');
       } catch (e) {
-        clearTimeout(labelTimer);
+        if (dubCheckTimerRef.current) {
+          clearTimeout(dubCheckTimerRef.current);
+          dubCheckTimerRef.current = null;
+        }
         if (dubCheckEpRef.current === targetEp) dubCheckEpRef.current = null;
         if (
           !mountedRef.current ||
-          ticket !== audioTicketRef.current ||
+          ticket !== dubCheckTicketRef.current ||
           epNumRef.current !== targetEp
         ) {
           return;

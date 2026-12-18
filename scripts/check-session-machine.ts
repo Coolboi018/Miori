@@ -315,10 +315,22 @@ console.log('\nScenario 5 — sub/dub switch carries the live position');
   const d3 = reduce(d2, resumeApplied({ revision: d2.revision, at: 7130 }));
   check('after the resume seek lands, no target is owed', selectSeekTarget(d3) === null);
 
+  // Seek back, then switch: the saved mirror is still ahead (140), but the
+  // viewer is now at 60. The live playhead wins.
+  let back = openAndPlay({ audio: 'sub' });
+  back = reduce(back, pickAudio({ audio: 'dub', liveTime: 60, savedTime: saved, at: 7150 }));
+  check('seek back then switch -> the live position wins over a saved value ahead of it', selectSeekTarget(back) === 60);
+
   // A failed replace put the live playhead at 0: the saved position wins.
   let d4 = openAndPlay({ audio: 'sub' });
   d4 = reduce(d4, pickAudio({ audio: 'dub', liveTime: 0, savedTime: saved, at: 7200 }));
   check('a reset live playhead falls back to the saved position', selectSeekTarget(d4) === saved);
+  let d4b = openAndPlay({ audio: 'sub' });
+  d4b = reduce(d4b, pickAudio({ audio: 'dub', liveTime: Number.NaN, savedTime: saved, at: 7210 }));
+  check('an unusable live value falls back to the saved position', selectSeekTarget(d4b) === saved);
+  let d4c = openAndPlay({ audio: 'sub' });
+  d4c = reduce(d4c, pickAudio({ audio: 'dub', liveTime: 0, savedTime: 0, at: 7220 }));
+  check('no usable position arms no seek target', selectSeekTarget(d4c) === null);
 
   // A target that is already waiting is not overwritten.
   let d5 = openAndPlay({ audio: 'sub' });

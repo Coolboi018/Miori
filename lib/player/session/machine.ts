@@ -164,16 +164,20 @@ function allTriedError(): PlayerError {
 /**
  * Arm the seek target a switch must come back to.
  *
- * Same rule as `armResume` in the screen: a target that is already waiting
- * wins (a reconnect position belongs to the connection that dropped), and
- * otherwise the LARGEST of the live playhead and the saved one is used, so a
- * failed replace that reset `player.currentTime` to 0 cannot restart the
- * episode.
+ * A target that is already waiting wins (a reconnect position belongs to the
+ * connection that dropped). Otherwise the LIVE playhead wins when it is valid:
+ * the viewer may have seeked back since the position was last saved, and the
+ * saved value is then ahead of where they are. The saved value is a fallback
+ * only — for a failed replace that reset `player.currentTime` to 0, or for a
+ * live value that is not a usable number.
  */
+function usablePosition(value: number | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
 function armPosition(prev: number | null, live?: number, saved?: number): number | null {
   if (prev != null) return prev;
-  const at = Math.max(live ?? 0, saved ?? 0);
-  return at > 0 ? at : null;
+  return usablePosition(live) ?? usablePosition(saved);
 }
 
 function move(

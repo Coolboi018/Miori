@@ -724,12 +724,14 @@ section('9. offline wait, then a settle before any reconnect reload');
     .replace(/^[ \t]*\/\/.*$/gm, '');
   const icons = readFileSync(`${ROOT}/components/ui/AppIcon.tsx`, 'utf8');
   verify(
-    'the offline card is its own component: dark scrim, pulsing wifi-off ring, resume time, Retry and Change source, fade-out',
+    'the offline card is its own component: dark scrim, pulsing wifi-off ring, resume time, Retry and Change source, offline retry notice, fade-out',
     /backgroundColor: 'rgba\(0,0,0,0\.78\)'/.test(offlineCard) &&
       /name="wifiOff"/.test(offlineCard) &&
       /withRepeat\(/.test(offlineCard) &&
       /formatClock\(resume\)/.test(offlineCard) &&
-      /onPress=\{onRetry\}/.test(offlineCard) &&
+      /onPress=\{handleRetry\}/.test(offlineCard) &&
+      /const blocked = isOffline\(\);[\s\S]{0,120}?onRetry\(\);/.test(offlineCard) &&
+      /Still offline/.test(offlineCard) &&
       /onPress=\{onChangeSource\}/.test(offlineCard) &&
       /withTiming\(0, \{ duration: FADE_OUT_MS/.test(offlineCard) &&
       /wifiOff: WifiOff/.test(icons) &&

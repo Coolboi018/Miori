@@ -15,7 +15,9 @@
 //   - one row of actions: Retry (white) and Change source (only when there is
 //     more than one source and the per-episode hop budget allows it), with
 //     Go back as a quiet text link below — three stacked 46dp buttons made
-//     the card taller than a landscape phone;
+//     the card taller than a landscape phone. Tapping Retry while still
+//     offline says so under the buttons for a moment, because the screen's
+//     offline branch is otherwise a no-op and the tap looked ignored;
 //   - a fade-out when the connection returns. The screen clears its error the
 //     moment the network is back, so the card latches its words and fades out
 //     on its own before it unmounts.
@@ -40,11 +42,13 @@ import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { CardButton } from './PlayerCards';
 import { SURFACE } from './playerStyles';
 import { CLOCK_FONT, formatClock } from '@/lib/player/format';
+import { isOffline } from '@/lib/net/connectivity';
 import { font, radii } from '@/lib/ui/tokens';
 
 const FADE_IN_MS = 180;
 const FADE_OUT_MS = 240;
 const PULSE_MS = 1100;
+const NOTICE_MS = 2400;
 
 const AMBER = '#FBBF24';
 
@@ -75,11 +79,37 @@ export const OfflineCard = memo(function OfflineCard({
   const fade = useSharedValue(0);
   const pulse = useSharedValue(0);
   const [mounted, setMounted] = useState(visible);
+  const [notice, setNotice] = useState(false);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Latch the words while the card fades out: reconnect clears the error and
   // the resume value in the same commit, and a card on its way out must not
   // change its sentence.
   const latchRef = useRef({ resumeAt, sourceCount, changeSourceLeft });
   if (visible) latchRef.current = { resumeAt, sourceCount, changeSourceLeft };
+
+  useEffect(
+    () => () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    },
+    []
+  );
+  useEffect(() => {
+    if (!visible) setNotice(false);
+  }, [visible]);
+
+  /**
+   * Retry while the device is still offline is a guaranteed no-op in the
+   * screen (it re-asserts the same error), so acknowledge the tap here:
+   * a short "Still offline" line under the buttons.
+   */
+  const handleRetry = () => {
+    const blocked = isOffline();
+    onRetry();
+    if (!blocked) return;
+    setNotice(true);
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => setNotice(false), NOTICE_MS);
+  };
 
   useEffect(() => {
     if (visible) {
@@ -148,7 +178,7 @@ export const OfflineCard = memo(function OfflineCard({
 
         <View style={styles.actions}>
           <View style={styles.actionSlot}>
-            <CardButton label="Retry" icon="refresh" variant="primary" onPress={onRetry} />
+            <CardButton label="Retry" icon="refresh" variant="primary" onPress={handleRetry} />
           </View>
           {canChange ? (
             <View style={styles.actionSlot}>
@@ -161,6 +191,12 @@ export const OfflineCard = memo(function OfflineCard({
             </View>
           ) : null}
         </View>
+
+        {notice ? (
+          <Text style={styles.notice} accessibilityLiveRegion="polite">
+            Still offline — check your connection.
+          </Text>
+        ) : null}
 
         <RoundedPressable
           onPress={onBack}
@@ -262,6 +298,13 @@ const styles = StyleSheet.create({
   /** One equal half of the action row; `CardButton` keeps its own full width. */
   actionSlot: {
     flex: 1,
+  },
+  notice: {
+    color: AMBER,
+    fontFamily: font.medium,
+    fontSize: 12,
+    lineHeight: 16,
+    textAlign: 'center',
   },
   backPress: {
     alignSelf: 'center',

@@ -195,6 +195,14 @@ check(
   'sharing the ring visibility value made the transport mount at opacity 1 and fade out for 220ms after every rebuffer'
 );
 
+check(
+  'the Waiting for network caption does not push the ring up',
+  /<View pointerEvents="none" style=\{styles\.bufferingLabelWrap\}>/.test(chromeSrc) &&
+    /bufferingLabelWrap:\s*\{[\s\S]{0,220}?position:\s*'absolute'/.test(chromeSrc) &&
+    !/bufferingLabel:\s*\{[\s\S]{0,120}?marginTop/.test(chromeSrc),
+  'the caption was a centered flex sibling, so appearing made the ring+label column taller and moved the ring off center'
+);
+
 // ---------------------------------------------------------------------------
 // A model of the row — the behavioural half
 // ---------------------------------------------------------------------------

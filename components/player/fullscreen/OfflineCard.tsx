@@ -10,10 +10,12 @@
 //   - a pulsing wifi-off ring — the app's one connection glyph, in amber. The
 //     pulse is Reanimated's, on the UI thread, and it stops under reduced
 //     motion;
-//   - the resume time: the playhead where the buffer ran out, or "Starts from
-//     0:00" when nothing has played yet;
-//   - Retry, Change source (only when there is more than one source and the
-//     per-episode hop budget allows it) and Go back;
+//   - the resume time, inline in the body: the playhead where the buffer ran
+//     out, or the plain "starts automatically" line when nothing has played;
+//   - one row of actions: Retry (white) and Change source (only when there is
+//     more than one source and the per-episode hop budget allows it), with
+//     Go back as a quiet text link below — three stacked 46dp buttons made
+//     the card taller than a landscape phone;
 //   - a fade-out when the connection returns. The screen clears its error the
 //     moment the network is back, so the card latches its words and fades out
 //     on its own before it unmounts.
@@ -34,6 +36,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { CardButton } from './PlayerCards';
 import { SURFACE } from './playerStyles';
 import { CLOCK_FONT, formatClock } from '@/lib/player/format';
@@ -122,30 +125,56 @@ export const OfflineCard = memo(function OfflineCard({
   return (
     <Animated.View style={[styles.scrim, fadeStyle]} pointerEvents={visible ? 'auto' : 'none'}>
       <View style={styles.card}>
-        <Animated.View style={[styles.iconRing, ringStyle]}>
-          <AppIcon name="wifiOff" size={30} color={AMBER} strokeWidth={2} />
-        </Animated.View>
-        <Text style={styles.kicker}>CONNECTION</Text>
-        <Text style={styles.title}>{"You're offline"}</Text>
-        <Text style={styles.body}>
-          Playback will start automatically when the connection returns.
-        </Text>
-        <View style={styles.resumeRow}>
-          <Text style={styles.resumeLabel}>{resume > 0 ? 'Resumes from' : 'Starts from'}</Text>
-          <Text style={styles.resumeTime}>{formatClock(resume)}</Text>
+        <View style={styles.header}>
+          <Animated.View style={[styles.iconRing, ringStyle]}>
+            <AppIcon name="wifiOff" size={24} color={AMBER} strokeWidth={2} />
+          </Animated.View>
+          <View style={styles.copy}>
+            <Text style={styles.kicker}>CONNECTION</Text>
+            <Text style={styles.title}>{"You're offline"}</Text>
+            <Text style={styles.body}>
+              {resume > 0 ? (
+                <>
+                  Playback resumes from{' '}
+                  <Text style={styles.resumeTime}>{formatClock(resume)}</Text> when the
+                  connection returns.
+                </>
+              ) : (
+                'Playback will start automatically when the connection returns.'
+              )}
+            </Text>
+          </View>
         </View>
+
         <View style={styles.actions}>
-          <CardButton label="Retry" icon="refresh" variant="primary" onPress={onRetry} />
+          <View style={styles.actionSlot}>
+            <CardButton label="Retry" icon="refresh" variant="primary" onPress={onRetry} />
+          </View>
           {canChange ? (
-            <CardButton
-              label="Change source"
-              icon="layers"
-              variant="quiet"
-              onPress={onChangeSource}
-            />
+            <View style={styles.actionSlot}>
+              <CardButton
+                label="Change source"
+                icon="layers"
+                variant="quiet"
+                onPress={onChangeSource}
+              />
+            </View>
           ) : null}
-          <CardButton label="Go back" icon="back" variant="ghost" onPress={onBack} />
         </View>
+
+        <RoundedPressable
+          onPress={onBack}
+          radius={radii.md}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
+          style={styles.backPress}
+        >
+          <View style={styles.back}>
+            <AppIcon name="back" size={14} color="rgba(255,255,255,0.6)" strokeWidth={2.2} />
+            <Text style={styles.backText}>Go back</Text>
+          </View>
+        </RoundedPressable>
       </View>
     </Animated.View>
   );
@@ -162,12 +191,11 @@ const styles = StyleSheet.create({
   },
   card: {
     width: '100%',
-    maxWidth: 380,
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 20,
-    paddingTop: 24,
-    paddingBottom: 16,
+    maxWidth: 440,
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 10,
     borderRadius: radii.xl + 4,
     // The opaque base the settings panel and the error card use — see the note
     // in `PlayerCards.tsx` on translucent + rounded + elevated cards on Android.
@@ -180,17 +208,28 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.55,
     shadowRadius: 30,
   },
+  /** Icon beside the words, not above them: three stacked buttons plus a
+   *  centred glyph was taller than a landscape phone. */
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    width: '100%',
+  },
   /** The pulsing wifi-off ring. */
   iconRing: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
+    width: 54,
+    height: 54,
+    borderRadius: 27,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: 'rgba(251,191,36,0.12)',
     borderWidth: 1.5,
     borderColor: 'rgba(251,191,36,0.45)',
-    marginBottom: 6,
+  },
+  copy: {
+    flex: 1,
+    gap: 2,
   },
   kicker: {
     color: 'rgba(255,255,255,0.42)',
@@ -201,36 +240,14 @@ const styles = StyleSheet.create({
   title: {
     color: '#fff',
     fontFamily: font.bold,
-    fontSize: 18,
-    lineHeight: 24,
-    textAlign: 'center',
+    fontSize: 17,
+    lineHeight: 22,
   },
   body: {
     color: 'rgba(255,255,255,0.72)',
     fontFamily: font.regular,
     fontSize: 13,
-    lineHeight: 19,
-    textAlign: 'center',
-    maxWidth: 340,
-    marginTop: 2,
-  },
-  /** The resume time: the playhead playback continues from. */
-  resumeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginTop: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: radii.full,
-    backgroundColor: 'rgba(251,191,36,0.12)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(251,191,36,0.32)',
-  },
-  resumeLabel: {
-    color: 'rgba(255,255,255,0.66)',
-    fontFamily: font.medium,
-    fontSize: 12,
+    lineHeight: 18,
   },
   resumeTime: {
     ...CLOCK_FONT,
@@ -239,7 +256,27 @@ const styles = StyleSheet.create({
   },
   actions: {
     width: '100%',
+    flexDirection: 'row',
     gap: 8,
-    marginTop: 14,
+  },
+  /** One equal half of the action row; `CardButton` keeps its own full width. */
+  actionSlot: {
+    flex: 1,
+  },
+  backPress: {
+    alignSelf: 'center',
+    borderRadius: radii.md,
+  },
+  back: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 32,
+    paddingHorizontal: 12,
+  },
+  backText: {
+    color: 'rgba(255,255,255,0.6)',
+    fontFamily: font.medium,
+    fontSize: 13,
   },
 });

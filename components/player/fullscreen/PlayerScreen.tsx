@@ -138,8 +138,10 @@ import {
   initialRecovery,
   noteRecovered,
   noteStable,
+  offlineBufferFrozen,
   offlineCardDue,
   reconnectNeedsReload,
+  OFFLINE_CARD_AFTER_MS,
   RECONNECT_SETTLE_MS,
   RECOVERY_EXHAUSTED_MESSAGE,
   type RecoveryState,
@@ -4987,44 +4989,12 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
       // OFFLINE: the phone is not a verdict about the stream. Keep the clocks
       // from aging into a stall (trap 3 applies to the whole app, not just the
-      // app switcher) and report nothing — the offline pill carries the only
-      // word the viewer needs, and the reconnect effect handles recovery.
+      // app switcher) and report nothing — the offline watch below owns the
+      // waiting ring and the card, and the reconnect effect handles recovery.
       if (offlineRef.current) {
         const now = Date.now();
         healthRef.current = noteInterruption(readHealth(now), now);
         setHealth((prev) => (prev.kind === 'unknown' ? prev : UNKNOWN_HEALTH));
-        // OFFLINE MID-PLAYBACK. Buffered content keeps playing. Once the buffer
-        // runs out (status flips to 'loading' / the playhead stops), show the
-        // buffering ring with "Waiting for network" for the first
-        // `OFFLINE_CARD_AFTER_MS`; only then replace it with the offline card.
-        // A short drop can end and the stream refill by itself — an offline
-        // card on the first empty tick is a verdict before the evidence.
-        if (
-          desiredPlayingRef.current &&
-          (player.status === 'loading' || !player.playing) &&
-          !errorRef.current
-        ) {
-          if (offlineWaitingSinceRef.current === 0) offlineWaitingSinceRef.current = now;
-          if (!offlineCardDue(offlineWaitingSinceRef.current, now)) {
-            setOfflineWaiting(true);
-            return;
-          }
-          setOfflineWaiting(false);
-          const at = Math.max(player.currentTime, positionRef.current);
-          if (at > 0) offlinePositionRef.current = at;
-          // SAVE IT NOW. The reconnect restore reads this ref, but the ref dies
-          // with the screen: a viewer who backs out while the card is up and
-          // returns later must still land where the buffer ran out. The 10s
-          // checkpoint is up to `SAVE_EVERY` seconds behind, and the unmount
-          // save cannot see a playhead the engine has already reset.
-          if (at > 5) void savePosition(animeId, epNum, at);
-          setFailure(null);
-          setError(OFFLINE_MESSAGE);
-          errorRef.current = OFFLINE_MESSAGE;
-        } else {
-          offlineWaitingSinceRef.current = 0;
-          setOfflineWaiting(false);
-        }
         return;
       }
 
@@ -6088,6 +6058,82 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * answers `unknown` and produces no ring), yet the picture IS frozen, and
    * the seek's own issue is the honest signal for that window.
    */
+  /**
+   * OFFLINE + FROZEN BUFFER — one owner, and it does not wait for a tick.
+   *
+   * This used to sit inside the 1 Hz health tick, behind its three early
+   * returns: no rendered frame, a switch in flight, or a backgrounded app all
+   * skipped it. Offline with an empty buffer and no frame yet (an open, an
+   * episode or source switch) therefore armed nothing: `offlineWaiting` stayed
+   * false, the transition was `'none'` because offline owns the frame, and the
+   * offline card waits for `error` — so neither showed until another deadline
+   * (the resolve grace, ~30 s) wrote a failure.
+   *
+   * Now the watch runs whenever the device is offline. It checks at once, then
+   * on the engine's own status and playing events, and arms ONE timer for the
+   * card deadline (`OFFLINE_CARD_AFTER_MS`): the buffering ring with "Waiting
+   * for network" shows immediately, and the offline card replaces it after 15 s.
+   * A drop that refills by itself clears the wait before the card is due.
+   */
+  useEffect(() => {
+    if (!offline) return;
+    let cardTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearCardTimer = () => {
+      if (cardTimer) {
+        clearTimeout(cardTimer);
+        cardTimer = null;
+      }
+    };
+    const check = () => {
+      if (!desiredPlayingRef.current || errorRef.current) {
+        offlineWaitingSinceRef.current = 0;
+        clearCardTimer();
+        setOfflineWaiting(false);
+        return;
+      }
+      if (!offlineBufferFrozen(player.status, player.playing, firstFrameRef.current)) {
+        offlineWaitingSinceRef.current = 0;
+        clearCardTimer();
+        setOfflineWaiting(false);
+        return;
+      }
+      const now = Date.now();
+      if (offlineWaitingSinceRef.current === 0) offlineWaitingSinceRef.current = now;
+      if (!offlineCardDue(offlineWaitingSinceRef.current, now)) {
+        setOfflineWaiting(true);
+        if (cardTimer == null) {
+          const left = OFFLINE_CARD_AFTER_MS - (now - offlineWaitingSinceRef.current);
+          cardTimer = setTimeout(() => {
+            cardTimer = null;
+            check();
+          }, Math.max(0, left));
+        }
+        return;
+      }
+      clearCardTimer();
+      setOfflineWaiting(false);
+      const at = Math.max(player.currentTime, positionRef.current);
+      if (at > 0) offlinePositionRef.current = at;
+      // SAVE IT NOW. The reconnect restore reads this ref, but the ref dies
+      // with the screen: a viewer who backs out while the card is up and
+      // returns later must still land where the buffer ran out. The 10s
+      // checkpoint is up to `SAVE_EVERY` seconds behind, and the unmount
+      // save cannot see a playhead the engine has already reset.
+      if (at > 5) void savePosition(animeId, epNum, at);
+      setFailure(null);
+      setError(OFFLINE_MESSAGE);
+      errorRef.current = OFFLINE_MESSAGE;
+    };
+    check();
+    const statusSub = player.addListener('statusChange', check);
+    const playingSub = player.addListener('playingChange', check);
+    return () => {
+      clearCardTimer();
+      statusSub.remove();
+      playingSub.remove();
+    };
+  }, [offline, player, animeId, epNum]);
+
   /**
    * Reconnect is the one event that can repair an offline attempt.
    */

@@ -47,6 +47,7 @@ import {
   initialRecovery,
   noteRecovered,
   noteStable,
+  offlineBufferFrozen,
   offlineCardDue,
   reconnectNeedsReload,
   RECONNECT_SETTLE_MS,
@@ -670,6 +671,14 @@ section('9. offline wait, then a settle before any reconnect reload');
   check('the offline card is due at 15s', offlineCardDue(1000, 1000 + OFFLINE_CARD_AFTER_MS), true);
   check('no waiting started means no card', offlineCardDue(0, 999_999), false);
 
+  // An offline stream is frozen when it cannot advance: no picture yet, a
+  // loading/errored pipeline, or a ready pipeline that is not playing.
+  check('a ready, playing stream with a picture is not frozen', offlineBufferFrozen('readyToPlay', true, true), false);
+  check('a loading stream is frozen', offlineBufferFrozen('loading', false, true), true);
+  check('an errored stream is frozen', offlineBufferFrozen('error', false, true), true);
+  check('a ready stream with no frame yet is frozen', offlineBufferFrozen('readyToPlay', true, false), true);
+  check('a paused stream is frozen', offlineBufferFrozen('readyToPlay', false, true), true);
+
   check('an engine error always needs a reconnect reload', reconnectNeedsReload('error', true), true);
   check('a frozen playhead needs a reconnect reload', reconnectNeedsReload('readyToPlay', false), true);
   check('a playing stream is left alone', reconnectNeedsReload('readyToPlay', true), false);
@@ -690,11 +699,19 @@ section('9. offline wait, then a settle before any reconnect reload');
     'bumping reloadNonce at the reconnect edge is the bug this pass fixes'
   );
   verify(
-    'offline + empty buffer shows the spinner with "Waiting for network" first',
-    /if \(!offlineCardDue\(offlineWaitingSinceRef\.current, now\)\) \{\s*setOfflineWaiting\(true\);\s*return;/.test(screen) &&
+    'offline + frozen buffer shows the spinner with "Waiting for network" first',
+    /if \(!offlineCardDue\(offlineWaitingSinceRef\.current, now\)\) \{\s*setOfflineWaiting\(true\);/.test(screen) &&
       /bufferingLabel=\{offlineWaiting \? 'Waiting for network' : null\}/.test(screen) &&
       /offlineWaiting\) &&\s*!error &&\s*\(!offline \|\| offlineWaiting\)/.test(screen),
     'the offline card used to replace the ring on the first empty tick'
+  );
+  verify(
+    'the offline watch is not gated on a first frame or the 1 Hz health tick',
+    /if \(!offline\) return;[\s\S]{0,1600}?offlineBufferFrozen\(player\.status, player\.playing, firstFrameRef\.current\)/.test(screen) &&
+      /player\.addListener\('statusChange', check\)/.test(screen) &&
+      /player\.addListener\('playingChange', check\)/.test(screen) &&
+      /OFFLINE_CARD_AFTER_MS - \(now - offlineWaitingSinceRef\.current\)/.test(screen),
+    'inside the health tick the wait never armed without a frame (an open or a switch), so neither the ring nor the card showed until another deadline wrote an error'
   );
   verify(
     'the reconnect timer is cancelled on unmount and on a new drop',

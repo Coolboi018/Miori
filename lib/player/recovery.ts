@@ -306,6 +306,25 @@ export function offlineCardDue(waitingSince: number, now: number): boolean {
   return waitingSince > 0 && now - waitingSince >= OFFLINE_CARD_AFTER_MS;
 }
 
+/** The engine status values the offline check reads (the `expo-video` set). */
+export type OfflineStreamStatus = 'idle' | 'loading' | 'readyToPlay' | 'error';
+
+/**
+ * Is an offline stream frozen right now?
+ *
+ * Buffered content keeps playing without a connection: the engine reports
+ * `readyToPlay`, `playing` true, and a frame is on screen. Once the buffer runs
+ * out — or no frame ever rendered for this item — the playhead cannot move and
+ * the viewer is waiting on the network.
+ */
+export function offlineBufferFrozen(
+  status: OfflineStreamStatus,
+  playing: boolean,
+  pictureUp: boolean
+): boolean {
+  return !pictureUp || status !== 'readyToPlay' || !playing;
+}
+
 /**
  * At the reconnect settle check: does the player need a reload?
  *

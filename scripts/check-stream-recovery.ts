@@ -694,6 +694,20 @@ section('9. offline wait, then a settle before any reconnect reload');
     'an immediate reload reopened a stream that was about to refill by itself'
   );
   verify(
+    'a reconnect inside the 15s grace resumes the SAME item before the error-card reload path',
+    /const waiting = offlineWaitingSinceRef\.current !== 0;/.test(screen) &&
+      /offlineWaitingSinceRef\.current = 0;[\s\S]{0,80}?setOfflineWaiting\(false\);/.test(screen) &&
+      /if \(!hadError && \(waiting \|\| blocked\)\) \{/.test(screen) &&
+      /replaceAsync\(\{ \.\.\.opened, useCaching: false \}\)/.test(screen) &&
+      /openedSourceRef\.current = source;/.test(screen) &&
+      /markLoadReason\(debugSnapshotRef, 'reconnect-resume'\)/.test(screen) &&
+      screen.indexOf('if (!hadError && (waiting || blocked))') <
+        screen.indexOf('if (hadError) {',
+          screen.indexOf('if (!hadError && (waiting || blocked))')
+        ),
+    'a network hiccup inside the 15s spinner used to fall into the full reload path and restart the item'
+  );
+  verify(
     'the old immediate reload on reconnect is gone',
     !/if \(hadError\) \{[\s\S]{0,300}?setReloadNonce/.test(screen),
     'bumping reloadNonce at the reconnect edge is the bug this pass fixes'

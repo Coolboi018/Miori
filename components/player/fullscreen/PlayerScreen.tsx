@@ -38,7 +38,7 @@ import { useEvent } from 'expo';
 import {
   useVideoPlayer,
   type VideoPlayer,
-  type VideoSource,
+  type VideoSourceObject,
 } from 'expo-video';
 import { useSharedValue } from 'react-native-reanimated';
 import { BOTTOM_BAR_H as CHROME_BOTTOM_BAR_H, TOP_BAR_TOTAL } from './Chrome';
@@ -1702,6 +1702,18 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    */
   const committedSourceRef = useRef<WatchSource | null>(null);
   /**
+   * THE EXACT `VideoSource` THE PLAYER WAS LAST GIVEN.
+   *
+   * The reconnect grace path re-prepares the SAME item when ExoPlayer has
+   * already left `loading` for `error` during a short outage. It must reuse
+   * this object rather than rebuilding one from state: the object already
+   * carries the resolved variant URL, headers, content type and caching
+   * decision that the viewer is actually watching. Rebuilding from `sources`
+   * could open a different rung (or the master) and turn a network blip into a
+   * visible quality change.
+   */
+  const openedSourceRef = useRef<VideoSourceObject | null>(null);
+  /**
    * THE LIST A REFRESH JUST ADOPTED (5 Dec) — see the source effect's guard.
    *
    * Set by `applyResolve`'s list-only path, which is the one commit that changes
@@ -3344,7 +3356,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     const stallRecent =
       lastStallAtRef.current !== 0 && Date.now() - lastStallAtRef.current < 120_000;
 
-    const source: VideoSource = {
+    const source: VideoSourceObject = {
       uri: variantUrl ?? s.url,
       headers: s.headers,
       // Android's native cache holds stream data for this watch session. The
@@ -3456,6 +3468,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     committedNonceRef.current = reloadNonce;
     committedSrcRef.current = srcIndex;
     committedSourceRef.current = s;
+    openedSourceRef.current = source;
     // SEE `openInFlightRef`: from this instant the engine's errors belong to
     // the item being replaced, not to this one.
     openInFlightRef.current = true;
@@ -6146,6 +6159,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       return;
     }
     if (!wasOffline) return;
+    const waiting = offlineWaitingSinceRef.current !== 0;
     offlineWaitingSinceRef.current = 0;
     setOfflineWaiting(false);
     const hadError = errorRef.current != null;
@@ -6180,6 +6194,101 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // taking the live playhead alone is what made a reconnect reload restart
     // from the beginning of the episode.
     const at = Math.max(player.currentTime, offlinePositionRef.current, positionRef.current);
+
+    /**
+     * ═══ THE 15s GRACE IS A WAIT, NOT A RELOAD (18 Dec) ═══
+     *
+     * While the "Waiting for network" spinner is up and the card has NOT been
+     * reached, a returning connection must resume the SAME item:
+     *
+     *   • engine still `loading` / `readyToPlay` → it is already retrying the
+     *     current media source. `play()` is all that is needed; calling
+     *     `setReloadNonce` here is what turned a short hiccup into a full
+     *     re-open and a visible restart.
+     *   • engine already `error` / `idle` → Media3 has exhausted its own short
+     *     retry budget and will not leave that state on `play()` alone. Re-issue
+     *     `replaceAsync` with the EXACT source we were playing, quietly: same
+     *     player, same item, same rung, caching off (a recovery prepare must not
+     *     contend with the disk cache's main-thread lock), and restore the
+     *     playhead below. No `reloadNonce`, no reopening/loading stage, no
+     *     source hop and no error card — the viewer only sees the spinner give
+     *     way to buffering and then the episode continuing.
+     *
+     * The error-card path below is deliberately untouched: once the card has
+     * shown (hadError), reconnect uses the existing settle → reload → resume
+     * flow, because that attempt already spent its grace.
+     */
+    if (!hadError && (waiting || blocked)) {
+      if (sourcesRef.current.length === 0) {
+        markLoadReason(debugSnapshotRef, 'reconnect-load');
+        void load();
+        return;
+      }
+      if (desiredPlayingRef.current) {
+        const opened = openedSourceRef.current;
+        if ((player.status === 'error' || player.status === 'idle') && opened) {
+          const cap = player.maxResolution;
+          if (at > 0) pendingSeek.current = at;
+          // SEE `openInFlightRef`: the outgoing item's teardown error is not a
+          // verdict on the same item we are quietly re-preparing.
+          openInFlightRef.current = true;
+          // Keep the ring up across the handoff: `offlineWaiting` was just
+          // cleared, and the native `statusChange → loading` event lands a
+          // render or two later.
+          seekIssuedAtRef.current = Date.now();
+          setSeekPending(true);
+          markLoadReason(debugSnapshotRef, 'reconnect-resume');
+          void player
+            .replaceAsync({ ...opened, useCaching: false })
+            .then(() => {
+              // A newer open took the player while this prepare was in flight;
+              // it owns `openInFlightRef`, the playhead and the rate now.
+              if (openedSourceRef.current !== opened) return;
+              openInFlightRef.current = false;
+              if (!mountedRef.current || offlineRef.current || mediaSwitchRef.current) return;
+              try {
+                player.maxResolution = cap;
+              } catch {
+                /* the player may already be released */
+              }
+              // A replace resets native playback rate, just as the main open
+              // path above documents.
+              player.playbackRate = effectiveRate(speedRef.current);
+              const pending = pendingSeek.current;
+              if (pending != null && pending > 0) {
+                sought.current = true;
+                resumeSeekAfterFrameRef.current = pending;
+                try {
+                  player.currentTime = pending;
+                } catch {
+                  /* deferred to readyToPlay / first frame */
+                }
+              }
+              if (desiredPlayingRef.current) {
+                player.play();
+                seekIssuedAtRef.current = Date.now();
+                setSeekPending(true);
+              }
+            })
+            .catch(() => {
+              if (openedSourceRef.current !== opened) return;
+              openInFlightRef.current = false;
+              pendingSeek.current = null;
+              setSeekPending(false);
+            });
+        } else {
+          // Still loading / ready: the pipeline is already retrying the same
+          // item, so just make sure play intent is on and let it refill.
+          try {
+            player.play();
+          } catch {
+            /* the player may already be released */
+          }
+        }
+      }
+      if (qualityPhaseRef.current === 'failed') void gatherVariants(true);
+      return;
+    }
 
     if (hadError) {
       if (sourcesRef.current.length === 0) {
@@ -6238,7 +6347,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       return;
     }
     if (qualityPhaseRef.current === 'failed') void gatherVariants(true);
-  }, [offline, load, readHealth, gatherVariants, player]);
+  }, [offline, load, readHealth, gatherVariants, player, speedRef]);
 
   /**
    * `starving` is deliberately NOT here.

@@ -58,6 +58,7 @@ import {
   type PlaybackStatus,
 } from '../lib/player/health';
 import { describeFailure } from '../lib/player/failure';
+import { createPickGate, PICK_DEBOUNCE_MS } from '../lib/player/pickGate';
 
 // Declared rather than imported from 'node:*': this project carries no
 // @types/node, and the other source-reading checks do exactly this.
@@ -943,6 +944,23 @@ check(
   /videoTrack\?\.size\.height \?\? null/.test(screen),
   '"Auto" is a claim about a mechanism; the height is a statement about the download'
 );
+
+// A double tap on one pick row must not start two loads (18 Dec). Same key
+// only: a second, DIFFERENT pick is a choice and must go through.
+{
+  const gate = createPickGate(PICK_DEBOUNCE_MS);
+  check('a repeated pick inside the window is dropped', gate('quality:0:1', 1000) && !gate('quality:0:1', 1000 + PICK_DEBOUNCE_MS - 1));
+  check('the same pick is allowed again after the window', gate('quality:0:1', 1000 + PICK_DEBOUNCE_MS + 1));
+  check('a different pick inside the window still goes through', gate('quality:0:2', 1000 + 10));
+  const pickSrc = callbackArgs(screen, 'const onPickQuality = useCallback(');
+  check(
+    'the pick handlers and Retry consult the gate',
+    /pickGateRef\.current\(`quality:\$\{key\}`\)/.test(pickSrc) &&
+      /pickGateRef\.current\(`source:\$\{key\}`\)/.test(callbackArgs(screen, 'const onPickSource = useCallback(')) &&
+      /pickGateRef\.current\('retry'\)/.test(callbackArgs(screen, 'const onRetry = useCallback(')),
+    'without a call site the gate is dead code'
+  );
+}
 
 // ---------------------------------------------------------------------------
 console.log(

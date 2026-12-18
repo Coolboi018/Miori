@@ -191,6 +191,7 @@ import {
   tripSource,
 } from '@/lib/player/sourceLedger';
 import { readQualityPref, saveQualityPref } from '@/lib/player/qualityPref';
+import { createPickGate } from '@/lib/player/pickGate';
 import {
   dropResolveCache,
   DUB_CHECK_LABEL_MS,
@@ -851,6 +852,14 @@ export default function LandscapePlayer() {
    * already replaced.
    */
   const loadGenRef = useRef(0);
+  /**
+   * DROPS A DOUBLE TAP ON THE SAME PICK ACTION.
+   *
+   * A second tap can arrive before React re-renders, so the token fences above
+   * have not moved yet and a second `replaceAsync` (or a second spent hop) would
+   * start on the same item. See `lib/player/pickGate.ts` — same key only, 350 ms.
+   */
+  const pickGateRef = useRef(createPickGate());
   /** True while a `load()` is in flight — the failover wrap joins it instead of starting a second resolve. */
   const loadBusyRef = useRef(false);
   /** Latest `error`, readable inside callbacks without re-creating them. */
@@ -4440,6 +4449,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
   const onPickQuality = useCallback(
     (key: string) => {
+      if (key === '__loading' || key === '__noq' || key === '__failed') return;
+      if (!pickGateRef.current(`quality:${key}`)) return;
       if (key === '__retryq') {
         // The viewer's explicit re-read also satisfies the open's one-shot
         // retry, so the commit that follows does not spend a second one.
@@ -4447,7 +4458,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         void gatherVariants(true);
         return;
       }
-      if (key === '__loading' || key === '__noq' || key === '__failed') return;
 
       // Any manual pick — a rung OR Auto — is the viewer steering. The
       // default-quality applier stands down for the rest of this attempt.
@@ -4583,6 +4593,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
   const onPickSource = useCallback(
     (key: string) => {
+      if (!pickGateRef.current(`source:${key}`)) return;
       // Both paths are a viewer decision about this connection.
       resetAutoRecovery();
       if (key === '__refresh') {
@@ -5332,6 +5343,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
 
   const onPickEpisode = useCallback(
     (n: number) => {
+      if (!pickGateRef.current(`episode:${n}`)) return;
       // A manual pick outranks a queued auto-advance: the viewer said where
       // they want to go, and a countdown finishing a beat later would jump them
       // to the episode they just left. That covers PREV (and the panel's rows)
@@ -5358,6 +5370,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   // Misc actions
   // -------------------------------------------------------------------------
   const onRetry = useCallback(() => {
+    if (!pickGateRef.current('retry')) return;
     /**
      * JOIN, DO NOT STACK. A retry tapped while a resolve is already running used
      * to start a SECOND full probe of every installed extension on the same
@@ -5431,6 +5444,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
   }, [epNum]);
 
   const onChangeSource = useCallback(() => {
+    if (!pickGateRef.current('change-source')) return;
     // A fresh decision by the viewer: the budget and every automatic verdict
     // about this connection restart with it.
     budgetRef.current = freshBudget();

@@ -189,6 +189,8 @@ export interface PlayerSceneProps {
   // Error card
   error: string | null;
   failure: FailureReport | null;
+  /** True while the device has no connection (see `net.kind === 'offline'`). */
+  offline: boolean;
   sourceHops: number;
   /** Seconds where playback will resume after the connection returns. */
   offlineResumeAt: number;
@@ -307,6 +309,7 @@ export function PlayerScene(props: PlayerSceneProps) {
     playerRef,
     error,
     failure,
+    offline,
     sourceHops,
     offlineResumeAt,
     onRetry,
@@ -608,7 +611,14 @@ export function PlayerScene(props: PlayerSceneProps) {
       {error && error !== OFFLINE_MESSAGE ? (
         <PlaybackErrorCard
           headline={failure ? failure.headline : error}
-          detail={failure && failure.detail !== failure.headline ? failure.detail : null}
+          detail={
+            failure &&
+            !offline &&
+            failure.kind !== 'offline' &&
+            failure.detail !== failure.headline
+              ? failure.detail
+              : null
+          }
           sourceCount={sources.length}
           changeSourceLeft={CHANGE_SOURCE_HOPS - sourceHops}
           onRetry={onRetry}

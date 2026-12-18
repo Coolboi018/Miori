@@ -207,8 +207,7 @@ export function CardButton({
       <View
         style={[
           styles.btn,
-          primary ? styles.btnPrimary : null,
-          ghost ? styles.btnGhost : styles.btnQuiet,
+          primary ? styles.btnPrimary : ghost ? styles.btnGhost : styles.btnQuiet,
         ]}
       >
         <AppIcon

@@ -13,6 +13,7 @@
 import { useEffect, useState } from 'react';
 import { Platform, StyleSheet, Text, View } from 'react-native';
 import type { RefObject } from 'react';
+import { playerEventLog } from '@/lib/player/session/eventLog';
 
 /** Development builds or builds with EXPO_PUBLIC_PLAYER_DEBUG=1. */
 export const PLAYER_DEBUG_ENABLED = __DEV__ || process.env.EXPO_PUBLIC_PLAYER_DEBUG === '1';
@@ -48,9 +49,16 @@ export type DebugPlayer = {
   playing?: boolean;
 };
 
-/** Debug-only write: does nothing unless the overlay is enabled in this build. */
+/**
+ * Debug-only write: does nothing unless the overlay is enabled in this build.
+ * Also appends to the shared event log (memory only, last 200), so the overlay
+ * shows the recent reasons instead of only the newest one.
+ */
 export function markLoadReason(ref: { current: PlayerDebugSnapshot }, reason: string): void {
-  if (PLAYER_DEBUG_ENABLED) ref.current.lastLoadReason = reason;
+  if (PLAYER_DEBUG_ENABLED) {
+    ref.current.lastLoadReason = reason;
+    playerEventLog.push({ reason });
+  }
 }
 
 type Props = {
@@ -84,6 +92,10 @@ export default function PlayerDebugOverlay({ debugRef, playerRef }: Props) {
   const line1 = `want=${bit(t.desiredPlaying)} upNext=${bit(t.upNext)} start=${bit(t.startingPlayback)} load=${bit(t.playerLoading)} qPrep=${bit(t.qualityPreparing)} seekP=${bit(t.seekPending)}`;
   const line2 = `owed=${bit(t.awaitingTarget)} resumeS=${bit(t.resumeSeeking)} recov=${bit(t.recovering)} switch=${bit(t.switching)} frame=${bit(t.firstFrame)} prog=${bit(t.playbackProgress)}`;
   const line3 = `stage=${bit(t.loadStageUp)} offWait=${bit(t.offlineWaiting)} off=${bit(t.transportOff)}`;
+  const logLine = playerEventLog
+    .recent(4)
+    .map((e) => e.reason)
+    .join(' > ');
 
   return (
     <View style={styles.box} pointerEvents="none">
@@ -100,6 +112,7 @@ export default function PlayerDebugOverlay({ debugRef, playerRef }: Props) {
         {line1.split(' ').slice(3).join(' ')} {line2.split(' ').slice(3).join(' ')}
       </Text>
       <Text style={styles.line}>{line3}</Text>
+      <Text style={styles.line}>log: {logLine || '-'}</Text>
     </View>
   );
 }

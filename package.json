@@ -76,6 +76,7 @@
     "check:transition": "npx tsx scripts/check-transition.ts",
     "check:timeouts": "npx tsx scripts/check-timeouts.ts",
     "check:errors": "npx tsx scripts/check-errors.ts",
+    "check:events": "npx tsx scripts/check-event-log.ts",
     "check:srcpref": "npx tsx scripts/check-source-pref.ts",
     "check:replay": "npx tsx scripts/check-replay.ts",
     "check:audio": "npx tsx scripts/check-audio.ts",

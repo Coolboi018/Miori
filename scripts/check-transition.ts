@@ -128,7 +128,11 @@ section('5. the wiring (read off the source, not modelled)');
 
 const ROOT = process.cwd();
 /** Comments stripped, as every source-reading check does. */
-const screen = readFileSync(`${ROOT}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8')
+// JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+const screen = (
+  readFileSync(`${ROOT}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8') +
+  readFileSync(`${ROOT}/components/player/fullscreen/PlayerScene.tsx`, 'utf8')
+)
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .replace(/^[ \t]*\/\/.*$/gm, '');
 

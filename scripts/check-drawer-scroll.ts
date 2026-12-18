@@ -99,7 +99,10 @@ const CONTENT = 264; // "Off" + a handful of subtitle tracks
 // ---------------------------------------------------------------------------
 
 const root = process.cwd();
-const player = readFileSync(`${root}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8');
+// JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+const player =
+  readFileSync(`${root}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8') +
+  readFileSync(`${root}/components/player/fullscreen/PlayerScene.tsx`, 'utf8');
 const panel = readFileSync(`${root}/components/player/fullscreen/SettingsPanel.tsx`, 'utf8');
 
 /** The source with comments removed — this file documents what it forbids. */

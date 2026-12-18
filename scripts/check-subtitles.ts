@@ -114,7 +114,13 @@ const read = (rel: string) => readFileSync(`${ROOT}/${rel}`, 'utf8');
  * were written to avoid. Strip them first, then assert.
  */
 function code(rel: string): string {
-  return read(rel)
+  const raw = read(rel);
+  // JSX lives in `PlayerScene.tsx` since step 4 (18 Dec). A read of the screen
+  // covers both files, so call-site checks keep seeing the markup.
+  const src = rel.endsWith('/PlayerScreen.tsx')
+    ? raw + read(rel.replace('PlayerScreen.tsx', 'PlayerScene.tsx'))
+    : raw;
+  return src
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/(^|[^:])\/\/.*$/gm, '$1');
 }
@@ -959,7 +965,11 @@ console.log('\n[player wiring]');
   // One implementation of the cue lookup. It was duplicated — the lib's `cueAt`
   // and a private `findCueAt` in the player — and only one of them could be
   // fixed by editing the lib.
-  const dupes = ['components/player/SubtitleOverlay.tsx', 'components/player/fullscreen/PlayerScreen.tsx']
+  const dupes = [
+    'components/player/SubtitleOverlay.tsx',
+    'components/player/fullscreen/PlayerScreen.tsx',
+    'components/player/fullscreen/PlayerScene.tsx',
+  ]
     .map((f) => [f, code(f)] as const)
     .filter(([, src]) => /findCueAt/.test(src))
     .map(([f]) => f);

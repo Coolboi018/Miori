@@ -48,7 +48,10 @@ declare const process: { cwd(): string; exit(code: number): never };
 const ROOT = process.cwd();
 const read = (rel: string) => readFileSync(`${ROOT}/${rel}`, 'utf8');
 
-const screenSrc = read('components/player/fullscreen/PlayerScreen.tsx');
+// JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+const screenSrc =
+  read('components/player/fullscreen/PlayerScreen.tsx') +
+  read('components/player/fullscreen/PlayerScene.tsx');
 const pipSrc = screenSrc + read('components/player/fullscreen/hooks/usePipLifecycle.ts');
 const appJson = JSON.parse(read('app.json')) as {
   expo: { plugins?: (string | [string, Record<string, unknown>])[] };

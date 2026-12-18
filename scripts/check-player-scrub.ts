@@ -104,7 +104,14 @@ const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
  * own documentation. Strip comments first.
  */
 function code(rel: string): string {
-  return readFileSync(`${process.cwd()}/${rel}`, 'utf8')
+  const raw = readFileSync(`${process.cwd()}/${rel}`, 'utf8');
+  // JSX lives in `PlayerScene.tsx` since step 4 (18 Dec). A read of the screen
+  // covers both files, so call-site checks keep seeing the markup.
+  const src = rel.endsWith('/PlayerScreen.tsx')
+    ? raw +
+      readFileSync(`${process.cwd()}/${rel.replace('PlayerScreen.tsx', 'PlayerScene.tsx')}`, 'utf8')
+    : raw;
+  return src
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/(^|[^:])\/\/.*$/gm, '$1');
 }
@@ -915,7 +922,10 @@ console.log('\nthe shapes match expo-video SDK 58');
 // ---------------------------------------------------------------------------
 console.log('\nthe player honours the plan (source)');
 {
-  const screen = readFileSync('components/player/fullscreen/PlayerScreen.tsx', 'utf8');
+  // JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+  const screen =
+    readFileSync('components/player/fullscreen/PlayerScreen.tsx', 'utf8') +
+    readFileSync('components/player/fullscreen/PlayerScene.tsx', 'utf8');
 
   // The two rules below that cost a crash are enforced in section 1, against a
   // comment-stripped read: "no cleanup writes to the player", and "the bar

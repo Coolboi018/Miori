@@ -60,7 +60,10 @@ const ROOT = process.cwd();
 const read = (rel: string) => readFileSync(`${ROOT}/${rel}`, 'utf8');
 
 const chromeSrc = read('components/player/fullscreen/Chrome.tsx');
-const screenSrc = read('components/player/fullscreen/PlayerScreen.tsx');
+// JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+const screenSrc =
+  read('components/player/fullscreen/PlayerScreen.tsx') +
+  read('components/player/fullscreen/PlayerScene.tsx');
 const pipHookSrc = read('components/player/fullscreen/hooks/usePipLifecycle.ts');
 // The scrim and the floating skip button moved to their own module on 24 Nov;
 // the mount conditions they own are still rules, so they are read where they

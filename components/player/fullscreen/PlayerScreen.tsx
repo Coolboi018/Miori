@@ -31,57 +31,30 @@
 // decision rather than of this screen.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import {
-  AppState,
-  BackHandler,
-  Platform,
-  StyleSheet,
-  View,
-} from 'react-native';
+import { AppState, BackHandler, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useEvent } from 'expo';
 import {
   useVideoPlayer,
-  VideoView,
   type VideoPlayer,
   type VideoSource,
 } from 'expo-video';
-import { StatusBar } from 'expo-status-bar';
-import { NavigationBar } from 'expo-navigation-bar';
 import { useSharedValue } from 'react-native-reanimated';
-import {
-  BottomBar,
-  BOTTOM_BAR_H as CHROME_BOTTOM_BAR_H,
-  CenterTransport,
-  TopBar,
-  TOP_BAR_TOTAL,
-} from './Chrome';
-import { CustomSpeedCard } from './CustomSpeedCard';
-import { EpisodePanel } from './EpisodePanel';
-import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
-import { LoadingStage } from './LoadingStage';
-import PlayerDebugOverlay, {
-  PLAYER_DEBUG_ENABLED,
-  markLoadReason,
-  type PlayerDebugSnapshot,
-} from './PlayerDebugOverlay';
-import { GestureSurface } from './GestureSurface';
+import { BOTTOM_BAR_H as CHROME_BOTTOM_BAR_H, TOP_BAR_TOTAL } from './Chrome';
+import { markLoadReason, type PlayerDebugSnapshot } from './PlayerDebugOverlay';
+import { PlayerScene } from './PlayerScene';
 import { useChromeState } from './hooks/useChromeState';
 import { useSpeedControl } from './hooks/useSpeedControl';
 import { usePipLifecycle } from './hooks/usePipLifecycle';
 import { useVerticalSwipe } from './hooks/useVerticalSwipe';
 import { usePlayerSubtitles } from './hooks/usePlayerSubtitles';
 import { useEpisodeMeta } from './hooks/useEpisodeMeta';
-import { SettingsPanel } from './SettingsPanel';
-import { shouldAutoEnterPip } from '@/lib/player/pip';
-import { SubtitleStage } from './SubtitleStage';
 import { publishCue } from '@/lib/player/cueStore';
 import { applyTuning, tuningFor } from '@/lib/player/tuning';
 import {
   allWalkFailuresWereNetwork,
   BLOCKED_NETWORK_MESSAGE,
-  CHANGE_SOURCE_HOPS,
   describeFailure,
   emptyWalkTally,
   NO_ANSWER_MESSAGE,
@@ -100,7 +73,7 @@ import {
   type HealthState,
   type PlaybackHealth,
 } from '@/lib/player/health';
-import { effectiveRate, formatRate, isBoosting } from '@/lib/player/speed';
+import { effectiveRate, isBoosting } from '@/lib/player/speed';
 import type { Cue } from '@/lib/subtitles/vtt';
 import { buildSubtitleFrame } from '@/lib/subtitles/frame';
 import { cueLookupTime, SUBTITLE_TICK_MS } from '@/lib/subtitles/clock';
@@ -172,11 +145,7 @@ import {
 } from '@/lib/player/recovery';
 import { contentTypeFor, isPlayableRoute, labelDisagrees, paramNumber } from '@/lib/player/source';
 import { transitionPhase } from '@/lib/player/transition';
-import { InvalidLinkCard, PlaybackErrorCard } from './PlayerCards';
-import { Scrim, SkipButtonHost, UnlockAffordance } from './PlayerOverlays';
-import { ABOVE_BAR_GAP } from './playerLayout';
-import { styles } from './playerStyles';
-import { menuTitle, usePlayerMenuRows } from './usePlayerMenuRows';
+import { usePlayerMenuRows } from './usePlayerMenuRows';
 import { nextWalkIndex, pickStartIndex, readSourcePref, saveSourcePref } from '@/lib/player/sourcePref';
 import {
   clearSourceTrip,
@@ -6450,299 +6419,120 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     transportOff: switching || stageUp || transportCovered,
   };
 
-  if (!linkOk) {
-    return (
-      <View style={styles.root}>
-        <StatusBar hidden />
-        <InvalidLinkCard onBack={onBack} />
-      </View>
-    );
-  }
-
   return (
-    <View style={styles.root}>
-      <StatusBar hidden />
-      {Platform.OS === 'android' ? <NavigationBar hidden /> : null}
-
-      <VideoView
-        key={videoViewRevision}
-        ref={videoViewRef}
-        player={player}
-        style={StyleSheet.absoluteFill}
-        nativeControls={false}
-        contentFit="contain"
-        allowsPictureInPicture={pipSupported}
-        // LEAVING THE APP WHILE PLAYING HAND THE VIDEO TO THE SYSTEM. Android 12+
-        // and iOS enter PiP on their own here; older Android ignores the prop and
-        // the background rule above pauses instead, which is the correct
-        // fallback rather than a silent audio stream behind a locked screen.
-        startsPictureInPictureAutomatically={shouldAutoEnterPip(pipSupported, playing)}
-        onPictureInPictureStart={onPipStart}
-        onPictureInPictureStop={onPipStop}
-        surfaceType={tuning.surfaceType}
-        onFirstFrameRender={onFirstFrame}
-      />
-
-      <SubtitleStage
-        style={subtitleStyle}
-        bottomOffset={barHeight}
-        topOffset={chromeTop}
-        sideInset={sideInset}
-        // Subtitles belong to a picture. While the stage covers the frame, or
-        // the new item has no frame yet, or the pipeline is preparing, they
-        // must not draw over black/paused video.
-        hidden={
-          loadStageUp ||
-          !pictureUp ||
-          startingPlayback ||
-          playerLoading ||
-          (qualityPreparing && desiredPlayingRef.current)
-        }
-      />
-
-      {/* A scrim only while the chrome is up, so the title and timeline stay
-          readable over a bright frame without dimming the video at rest. */}
-      {/* No scrim behind the stage: its gradients exist to keep the title and
-          the timeline readable over a live frame, and during a load there is
-          neither — they would just dim the art the stage is already dimming. */}
-      {loadStageUp ? null : (
-        <Scrim locked={locked} panelOpen={panelOpen} menu={menu} scrubActive={scrubActive} />
-      )}
-
-      {loadStageUp ? (
-        <LoadingStage
-          // Banner first: it is the widest art AniList has, and at 50% opacity
-          // behind a 74% wash only the colour field survives anyway.
-          art={mediaDetail?.bannerImage ?? mediaDetail?.coverImage?.extraLarge ?? null}
-          episode={epNum}
-          episodeTitle={episodeTitle}
-          // The order is the order things actually happen; `resolving` is the
-          // scrape, and it outranks a stale `recovering` from the previous item.
-          phase={resolving ? 'resolving' : recovering ? 'recovering' : 'loading'}
-        />
-      ) : null}
-
-      <GestureSurface
-        // NOT `!locked`. The gesture surface has to stay live while the controls
-        // are locked, because a tap on the locked frame is what wakes the unlock
-        // affordance — disabling it here would make the small unlock button the
-        // ONLY exit, which is exactly the accidental-pocket-unlock trap the lock
-        // exists to avoid. `locked` is handled inside the handlers instead.
-        // The switch gate rides along with the panels, and it takes the WHOLE
-        // surface: a double-tap seek would land on the item being replaced, and
-        // a single tap would only raise an overlay that describes that item. The
-        // exit during a transition is the back arrow `TopBar` keeps in its
-        // `off` mode, not a tap.
-        // PiP disables the surface as well: a tap in a 200dp window must land
-        // on the one control in it, not raise a full-size chrome scaled down.
-        // THE STAGE TAKES IT TOO. There is nothing on this frame to seek or to
-        // pause while the episode is being scraped, so a tap can only raise a
-        // chrome that would be wrong about every value on it. The exit during a
-        // load is the back arrow, exactly as it is during a transition.
-        enabled={!menu && !panelOpen && !switching && !pipOn && !stageUp}
-        locked={locked}
-        swipeSides={swipeSides}
-        boostRate={boostRate}
-        handlers={gestureHandlers}
-      />
-
-      <TopBar
-        title={title}
-        episode={epNum}
-        episodeLabel={episodeTitle}
-        onBack={onBack}
-        onEpisodes={onOpenEpisodes}
-        onLock={onToggleLock}
-        onSettings={onToggleSettingsMenu}
-        settingsActive={menu === 'root' || menu === 'subsSettings' || menu === 'playback'}
-        onPip={onPip}
-        pipAvailable={pipSupported}
-        locked={locked}
-        off={controlsOff}
-        insets={insets}
-      />
-
-      <CenterTransport
-        playing={playing}
-        // `seekPending` closes the gap the health monitor structurally
-        // cannot: right after a seek (or a source/quality replace) the buffer
-        // readout is unknowable, which `observeHealth` answers with
-        // `unknown` — a verdict that produces no ring. But the picture IS
-        // frozen, and "frozen with a pause icon" is the one state a player
-        // must not show without a word. The seek's own issue is the honest
-        // signal; the ring clears from the `timeUpdate` listener the moment
-        // frames resume.
-        buffering={buffering && !loadStageUp}
-        bufferingLabel={offlineWaiting ? 'Waiting for network' : null}
-        hasPrev={epNum > 1}
-        // Aired, not the season total: ⏭ must dim on the last RELEASED episode
-        // of an airing show, exactly where the countdown declines to fire.
-        hasNext={nextAired != null}
-        onPlayPause={onPlayPause}
-        onPrev={onPrev}
-        onNext={onNext}
-        // NOT `controlsOff`: a paused load keeps the cover up but the transport
-        // has to stay reachable, or ▶ is missing from the one state that needs
-        // it.
-        off={switching || stageUp || transportCovered}
-      />
-
-      <BottomBar
-        player={player}
-        skip={skipWindow}
-        onSeek={seekTo}
-        position={positionSV}
-        positionKnown={resumeSettled}
-        onScrubActive={onScrubActive}
-        activeMenu={menu}
-        // `x`, not `×`. The multiplication sign was here three times over-encoded
-        // and the button rendered `Ãƒâ€"`. Plain ASCII also matches every other
-        // speed readout in the app — the menu (`${formatRate(s)}x`), the boost
-        // pill, and the player settings page.
-        speedLabel={`${formatRate(effectiveRate(speed))}x`}
-        qualityLabel={qualityLabel}
-        sourceLabel={sources.length > 1 ? `${srcIndex + 1}/${sources.length}` : 'Source'}
-        subsLabel={subsLabel}
-        hasSubs={tracks.length > 0}
-        audioLabel={audio === 'dub' ? 'Dub' : 'Sub'}
-        onMenu={setMenu}
-        insets={insets}
-        onMeasure={onBarMeasure}
-        initialTrackWidth={trackWidthRef.current}
-        onTrackWidth={onTrackWidth}
-        off={controlsOff}
-      />
-
-      {/**
-       * The skip button, AT SCREEN LEVEL — outside the chrome, so a marker's
-       * button survives the chrome hiding (see `skipButton` above for the
-       * two-jobs-one-seat design). `barHeight`-anchored (measured): the
-       * offset is measured, not hardcoded, so the button sits just above the
-       * bar in every state and does not move when the chrome hides. Mounted
-       * after the gesture surface, so the button — not the double-tap zone —
-       * wins the touch that lands on it.
-       */}
-      <SkipButtonHost
-        activeSkip={activeSkip}
-        locked={locked}
-        panelOpen={panelOpen}
-        scrubActive={scrubActive}
-        barHeight={barHeight}
-        // A skip button floating over the loading art is the same two-layers
-        // problem as the bar: it names a moment in an episode with no picture.
-        switching={controlsOff}
-        insets={insets}
-        seekWithGrace={seekWithGrace}
-        player={player}
-        durationRef={durationRef}
-        positionRef={positionRef}
-      />
-
-      {/* Bottom-LEFT: the skip button owns the right edge above the bar, and
-          an outro marker is exactly when both are on screen together. */}
-      <NextEpisodeCard
-        number={locked ? null : upNext}
-        title={
-          upNext == null
-            ? null
-            : (sourceEpisodes.find((e) => e.number === upNext)?.title ?? null)
-        }
-        seconds={AUTO_ADVANCE_SECONDS}
-        bottom={barHeight + ABOVE_BAR_GAP}
-        left={insets.left + 20}
-        onAdvance={onAdvance}
-        onCancel={onCancelAdvance}
-      />
-
-      {locked ? <UnlockAffordance onUnlock={onToggleLock} insets={insets} /> : null}
-
-      {/* ALWAYS MOUNTED, driven by `visible`: a pick sets the view to null
-          while the panel must still animate out — a conditional mount here
-          would cut the exit frame dead. The panel latches its own content for
-          the exit and calls `onClose` when it finishes leaving. Opens at the
-          section the trigger names; the settings chip opens at the root. */}
-      <SettingsPanel
-        visible={menu}
-        title={menuTitle(menu, audio)}
-        rows={
-          menu === 'root'
-            ? rootRows
-            : menu === 'speed'
-              ? speedRows
-              : menu === 'quality'
-                ? qualityRows
-                : menu === 'source'
-                  ? sourceRows
-                  : menu === 'subs'
-                    ? subRows
-                    : menu === 'audio'
-                      ? audioRows
-                      : []
-        }
-        onPick={
-          menu === 'speed'
-            ? onPickSpeed
-            : menu === 'quality'
-              ? onPickQuality
-              : menu === 'source'
-                ? onPickSource
-                : menu === 'audio'
-                  ? onPickAudio
-                  : onPickSubs
-        }
-        onNavigate={onNavigateMenu}
-        onClose={onCloseMenu}
-        insets={insets}
-        // Subtitle settings live IN the panel (the drill-in's last entry), so
-        // size/position/style are adjustable mid-episode — the same keys and
-        // semantics the settings page writes, not a second copy of them.
-        subsStyle={subsStyleProp}
-        onSubsSize={onSubsSize}
-        onSubsPosition={onSubsPosition}
-        onSubsPositionFrac={onSubsPositionFrac}
-        onSubsBackground={onSubsBackground}
-        onSubsColor={onSubsColor}
-        onSubsDelay={onSubsDelay}
-        debugOverlay={debugOverlay}
-        onDebugOverlay={setDebugOverlay}
-      />
-
-      <CustomSpeedCard
-        visible={customSpeedOpen}
-        text={customSpeedText}
-        onChangeText={setCustomSpeedText}
-        onApply={applyCustomSpeed}
-        onClose={() => setCustomSpeedOpen(false)}
-      />
-
-      <EpisodePanel
-        visible={panelOpen}
-        episodes={episodes}
-        loading={resolving}
-        current={epNum}
-        onPick={onPickEpisode}
-        onClose={onClosePanel}
-        insets={insets}
-        onVisibleNumbers={handleVisibleNumbers}
-      />
-
-      {PLAYER_DEBUG_ENABLED && debugOverlay ? (
-        <PlayerDebugOverlay debugRef={debugSnapshotRef} playerRef={playerRef} />
-      ) : null}
-
-      {error ? (
-        <PlaybackErrorCard
-          offline={error === OFFLINE_MESSAGE}
-          headline={failure ? failure.headline : error}
-          detail={failure && failure.detail !== failure.headline ? failure.detail : null}
-          sourceCount={sources.length}
-          changeSourceLeft={CHANGE_SOURCE_HOPS - sourceHops}
-          onRetry={onRetry}
-          onChangeSource={onChangeSource}
-          onBack={onBack}
-        />
-      ) : null}
-    </View>
+    <PlayerScene
+      linkOk={linkOk}
+      onBack={onBack}
+      player={player}
+      videoViewRef={videoViewRef}
+      videoViewRevision={videoViewRevision}
+      pipSupported={pipSupported}
+      playing={playing}
+      onPipStart={onPipStart}
+      onPipStop={onPipStop}
+      surfaceType={tuning.surfaceType}
+      onFirstFrame={onFirstFrame}
+      subtitleStyle={subtitleStyle}
+      barHeight={barHeight}
+      chromeTop={chromeTop}
+      sideInset={sideInset}
+      loadStageUp={loadStageUp}
+      pictureUp={pictureUp}
+      startingPlayback={startingPlayback}
+      playerLoading={playerLoading}
+      qualityPreparing={qualityPreparing}
+      desiredPlayingRef={desiredPlayingRef}
+      locked={locked}
+      panelOpen={panelOpen}
+      menu={menu}
+      scrubActive={scrubActive}
+      controlsOff={controlsOff}
+      switching={switching}
+      pipOn={pipOn}
+      stageUp={stageUp}
+      insets={insets}
+      art={mediaDetail?.bannerImage ?? mediaDetail?.coverImage?.extraLarge ?? null}
+      epNum={epNum}
+      episodeTitle={episodeTitle}
+      resolving={resolving}
+      recovering={recovering}
+      swipeSides={swipeSides}
+      boostRate={boostRate}
+      gestureHandlers={gestureHandlers}
+      title={title}
+      onOpenEpisodes={onOpenEpisodes}
+      onToggleLock={onToggleLock}
+      onToggleSettingsMenu={onToggleSettingsMenu}
+      onPip={onPip}
+      buffering={buffering}
+      offlineWaiting={offlineWaiting}
+      nextAired={nextAired}
+      onPlayPause={onPlayPause}
+      onPrev={onPrev}
+      onNext={onNext}
+      transportCovered={transportCovered}
+      skipWindow={skipWindow}
+      seekTo={seekTo}
+      positionSV={positionSV}
+      resumeSettled={resumeSettled}
+      onScrubActive={onScrubActive}
+      speed={speed}
+      qualityLabel={qualityLabel}
+      sources={sources}
+      srcIndex={srcIndex}
+      subsLabel={subsLabel}
+      tracks={tracks}
+      audio={audio}
+      setMenu={setMenu}
+      onBarMeasure={onBarMeasure}
+      initialTrackWidth={trackWidthRef.current}
+      onTrackWidth={onTrackWidth}
+      activeSkip={activeSkip}
+      seekWithGrace={seekWithGrace}
+      durationRef={durationRef}
+      positionRef={positionRef}
+      upNext={upNext}
+      sourceEpisodes={sourceEpisodes}
+      onAdvance={onAdvance}
+      onCancelAdvance={onCancelAdvance}
+      rootRows={rootRows}
+      speedRows={speedRows}
+      qualityRows={qualityRows}
+      sourceRows={sourceRows}
+      subRows={subRows}
+      audioRows={audioRows}
+      onPickSpeed={onPickSpeed}
+      onPickQuality={onPickQuality}
+      onPickSource={onPickSource}
+      onPickAudio={onPickAudio}
+      onPickSubs={onPickSubs}
+      onNavigateMenu={onNavigateMenu}
+      onCloseMenu={onCloseMenu}
+      subsStyleProp={subsStyleProp}
+      onSubsSize={onSubsSize}
+      onSubsPosition={onSubsPosition}
+      onSubsPositionFrac={onSubsPositionFrac}
+      onSubsBackground={onSubsBackground}
+      onSubsColor={onSubsColor}
+      onSubsDelay={onSubsDelay}
+      debugOverlay={debugOverlay}
+      setDebugOverlay={setDebugOverlay}
+      customSpeedOpen={customSpeedOpen}
+      customSpeedText={customSpeedText}
+      setCustomSpeedText={setCustomSpeedText}
+      applyCustomSpeed={applyCustomSpeed}
+      setCustomSpeedOpen={setCustomSpeedOpen}
+      episodes={episodes}
+      onPickEpisode={onPickEpisode}
+      onClosePanel={onClosePanel}
+      handleVisibleNumbers={handleVisibleNumbers}
+      debugSnapshotRef={debugSnapshotRef}
+      playerRef={playerRef}
+      error={error}
+      failure={failure}
+      sourceHops={sourceHops}
+      onRetry={onRetry}
+      onChangeSource={onChangeSource}
+    />
   );
 }
-

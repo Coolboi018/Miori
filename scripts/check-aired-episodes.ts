@@ -417,7 +417,10 @@ function main() {
   // asked `nextPlayableEpisode`, so ⏭ stayed white on the last released episode
   // and tapping it resolved an unaired episode into an error card mid-binge.
   // One rule, everywhere the question is asked.
-  const player = readFile(`${root()}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8');
+  // JSX lives in `PlayerScene.tsx` since step 4 (18 Dec); read both files.
+  const player =
+    readFile(`${root()}/components/player/fullscreen/PlayerScreen.tsx`, 'utf8') +
+    readFile(`${root()}/components/player/fullscreen/PlayerScene.tsx`, 'utf8');
   check(
     'the transport next button answers to the aired rule, not the season total',
     /const nextAired = nextPlayableEpisode\(epNum, mediaDetail \?\? undefined\)/.test(player) &&

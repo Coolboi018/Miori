@@ -294,7 +294,7 @@ export const RECONNECT_SETTLE_MS = 2_500;
 
 /**
  * How long an offline stream with an empty buffer shows the buffering spinner
- * (with "Waiting for network") before the offline card replaces it.
+ * before the offline card replaces it.
  *
  * 15s matches `STALL_MS`: a short drop is waited out, not reported as an error
  * on the first empty tick.

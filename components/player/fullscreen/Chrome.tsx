@@ -347,7 +347,6 @@ export const CenterTransport = memo(function CenterTransport({
   // visibility comes from the external store, not a prop
   playing,
   buffering,
-  bufferingLabel,
   hasPrev,
   hasNext,
   onPlayPause,
@@ -358,8 +357,6 @@ export const CenterTransport = memo(function CenterTransport({
   // visibility from store
   playing: boolean;
   buffering: boolean;
-  /** Caption under the ring, only for the offline wait ("Waiting for network"). */
-  bufferingLabel?: string | null;
   hasPrev: boolean;
   hasNext: boolean;
   onPlayPause: () => void;
@@ -423,9 +420,8 @@ export const CenterTransport = memo(function CenterTransport({
 
   // Buffering replaces the transport rather than sitting under it. See the
   // header: the button is useless mid-rebuffer and its presence suggests it is
-  // not. The ring has no caption and no buffer readout — see the words
-  // decision above the component — except for the offline wait, which names
-  // what it is waiting on.
+  // not. The ring has no caption and no buffer readout — the ring alone is the
+  // feedback, online or offline.
   if (buffering) {
     return (
       <Animated.View style={[styles.centerBox, appearance]} pointerEvents={visible ? 'box-none' : 'none'}>
@@ -444,18 +440,6 @@ export const CenterTransport = memo(function CenterTransport({
         >
           <ActivityRing />
         </Pressable>
-        {bufferingLabel ? (
-          // Absolutely positioned BELOW the ring rather than a sibling in the
-          // centered flex column: adding a sibling made the ring+label group
-          // taller and pushed the ring up by half the label's height the moment
-          // the offline caption appeared. The ring stays at dead center, where
-          // the play/pause disc sits.
-          <View pointerEvents="none" style={styles.bufferingLabelWrap}>
-            <Text style={styles.bufferingLabel} accessibilityLiveRegion="polite">
-              {bufferingLabel}
-            </Text>
-          </View>
-        ) : null}
       </Animated.View>
     );
   }
@@ -1050,22 +1034,6 @@ const styles = StyleSheet.create({
   ringPressable: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  bufferingLabelWrap: {
-    position: 'absolute',
-    top: '50%',
-    left: 0,
-    right: 0,
-    // Ring is 56pt (28pt half) + 14pt gap = 42pt below the center.
-    marginTop: 42,
-    alignItems: 'center',
-  },
-  bufferingLabel: {
-    color: 'rgba(255,255,255,0.85)',
-    fontFamily: font.medium,
-    fontSize: 13,
-    lineHeight: 18,
-    textAlign: 'center',
   },
   centerRow: {
     flexDirection: 'row',

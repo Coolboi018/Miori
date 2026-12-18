@@ -713,11 +713,12 @@ section('9. offline wait, then a settle before any reconnect reload');
     'bumping reloadNonce at the reconnect edge is the bug this pass fixes'
   );
   verify(
-    'offline + frozen buffer shows the spinner with "Waiting for network" first',
+    'offline + frozen buffer shows the bare spinner first, with no caption',
     /if \(!offlineCardDue\(offlineWaitingSinceRef\.current, now\)\) \{\s*setOfflineWaiting\(true\);/.test(screen) &&
-      /bufferingLabel=\{offlineWaiting \? 'Waiting for network' : null\}/.test(screen) &&
+      !/bufferingLabel/.test(screen) &&
+      !/Waiting for network/.test(screen) &&
       /offlineWaiting\) &&\s*!error &&\s*\(!offline \|\| offlineWaiting\)/.test(screen),
-    'the offline card used to replace the ring on the first empty tick'
+    'the offline card used to replace the ring on the first empty tick, and the ring alone is enough feedback'
   );
   verify(
     'the offline watch is not gated on a first frame or the 1 Hz health tick',

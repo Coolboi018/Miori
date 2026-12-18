@@ -108,7 +108,6 @@ export interface PlayerSceneProps {
 
   // Transport
   buffering: boolean;
-  offlineWaiting: boolean;
   nextAired: number | null;
   onPlayPause: CenterP['onPlayPause'];
   onPrev: CenterP['onPrev'];
@@ -244,7 +243,6 @@ export function PlayerScene(props: PlayerSceneProps) {
     onToggleSettingsMenu,
     onPip,
     buffering,
-    offlineWaiting,
     nextAired,
     onPlayPause,
     onPrev,
@@ -439,7 +437,6 @@ export function PlayerScene(props: PlayerSceneProps) {
         // signal; the ring clears from the `timeUpdate` listener the moment
         // frames resume.
         buffering={buffering && !loadStageUp}
-        bufferingLabel={offlineWaiting ? 'Waiting for network' : null}
         hasPrev={epNum > 1}
         // Aired, not the season total: ⏭ must dim on the last RELEASED episode
         // of an airing show, exactly where the countdown declines to fire.

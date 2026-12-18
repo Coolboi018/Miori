@@ -872,7 +872,7 @@ export default function LandscapePlayer() {
   const wasOfflineRef = useRef(false);
   /** Where playback was when the connection dropped, for resume after reconnect. */
   const offlinePositionRef = useRef(0);
-  /** True while an offline, empty buffer shows the "Waiting for network" spinner. */
+  /** True while an offline, empty buffer shows the waiting spinner. */
   const [offlineWaiting, setOfflineWaiting] = useState(false);
   /** When the offline empty-buffer wait began, ms. 0 = not waiting. */
   const offlineWaitingSinceRef = useRef(0);
@@ -6084,8 +6084,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    *
    * Now the watch runs whenever the device is offline. It checks at once, then
    * on the engine's own status and playing events, and arms ONE timer for the
-   * card deadline (`OFFLINE_CARD_AFTER_MS`): the buffering ring with "Waiting
-   * for network" shows immediately, and the offline card replaces it after 15 s.
+   * card deadline (`OFFLINE_CARD_AFTER_MS`): the buffering ring shows
+   * immediately, and the offline card replaces it after 15 s.
    * A drop that refills by itself clears the wait before the card is due.
    */
   useEffect(() => {
@@ -6198,7 +6198,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     /**
      * ═══ THE 15s GRACE IS A WAIT, NOT A RELOAD (18 Dec) ═══
      *
-     * While the "Waiting for network" spinner is up and the card has NOT been
+     * While the offline waiting spinner is up and the card has NOT been
      * reached, a returning connection must resume the SAME item:
      *
      *   • engine still `loading` / `readyToPlay` → it is already retrying the
@@ -6646,7 +6646,6 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       onToggleSettingsMenu={onToggleSettingsMenu}
       onPip={onPip}
       buffering={buffering}
-      offlineWaiting={offlineWaiting}
       nextAired={nextAired}
       onPlayPause={onPlayPause}
       onPrev={onPrev}

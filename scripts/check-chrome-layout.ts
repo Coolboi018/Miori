@@ -196,11 +196,12 @@ check(
 );
 
 check(
-  'the Waiting for network caption does not push the ring up',
-  /<View pointerEvents="none" style=\{styles\.bufferingLabelWrap\}>/.test(chromeSrc) &&
-    /bufferingLabelWrap:\s*\{[\s\S]{0,220}?position:\s*'absolute'/.test(chromeSrc) &&
-    !/bufferingLabel:\s*\{[\s\S]{0,120}?marginTop/.test(chromeSrc),
-  'the caption was a centered flex sibling, so appearing made the ring+label column taller and moved the ring off center'
+  'the buffering ring has no caption pushing it around',
+  !/bufferingLabel/.test(chromeSrc) &&
+    !/Waiting for network/.test(chromeSrc) &&
+    /styles\.ringPressable/.test(chromeSrc) &&
+    !/styles\.ringPressable[\s\S]{0,180}?marginTop/.test(chromeSrc),
+  'the caption moved the ring off center and the spinner alone is enough feedback'
 );
 
 // ---------------------------------------------------------------------------

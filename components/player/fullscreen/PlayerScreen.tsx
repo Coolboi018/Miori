@@ -35,10 +35,7 @@ import {
   AppState,
   BackHandler,
   Platform,
-  Pressable,
   StyleSheet,
-  Text,
-  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -60,6 +57,7 @@ import {
   TopBar,
   TOP_BAR_TOTAL,
 } from './Chrome';
+import { CustomSpeedCard } from './CustomSpeedCard';
 import { EpisodePanel } from './EpisodePanel';
 import { AUTO_ADVANCE_SECONDS, NextEpisodeCard } from './NextEpisodeCard';
 import { LoadingStage } from './LoadingStage';
@@ -6709,32 +6707,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         onDebugOverlay={setDebugOverlay}
       />
 
-      {customSpeedOpen ? (
-        <View style={StyleSheet.absoluteFill} pointerEvents="auto">
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setCustomSpeedOpen(false)} />
-          <View style={styles.customSpeedCard}>
-            <Text style={styles.customSpeedTitle}>Custom speed</Text>
-            <Text style={styles.customSpeedHint}>Enter a value between 0.5 and 3.0</Text>
-            <TextInput
-              value={customSpeedText}
-              onChangeText={setCustomSpeedText}
-              keyboardType="decimal-pad"
-              autoFocus
-              style={styles.customSpeedInput}
-              onSubmitEditing={applyCustomSpeed}
-              returnKeyType="done"
-            />
-            <View style={styles.customSpeedActions}>
-              <Pressable onPress={() => setCustomSpeedOpen(false)} style={styles.customSpeedBtn}>
-                <Text style={styles.customSpeedBtnText}>Cancel</Text>
-              </Pressable>
-              <Pressable onPress={applyCustomSpeed} style={[styles.customSpeedBtn, styles.customSpeedBtnPrimary]}>
-                <Text style={styles.customSpeedBtnTextPrimary}>Apply</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      ) : null}
+      <CustomSpeedCard
+        visible={customSpeedOpen}
+        text={customSpeedText}
+        onChangeText={setCustomSpeedText}
+        onApply={applyCustomSpeed}
+        onClose={() => setCustomSpeedOpen(false)}
+      />
 
       <EpisodePanel
         visible={panelOpen}

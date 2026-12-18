@@ -47,6 +47,7 @@ export interface PositionInput {
 export type SessionAction =
   // Open.
   | { type: 'OPEN_EPISODE'; animeId: number; ep: number; audio: AudioLanguage; at: number }
+  | { type: 'LOAD_REQUESTED'; at: number }
   | { type: 'LOAD_STARTED'; revision: number; at: number }
   | {
       type: 'RESOLVE_OK';
@@ -90,6 +91,10 @@ export function openEpisode(input: {
   at: number;
 }): SessionAction {
   return { type: 'OPEN_EPISODE', ...input };
+}
+
+export function loadRequested(input: { at: number }): SessionAction {
+  return { type: 'LOAD_REQUESTED', ...input };
 }
 
 export function loadStarted(input: { revision: number; at: number }): SessionAction {

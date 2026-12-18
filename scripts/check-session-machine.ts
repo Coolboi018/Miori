@@ -28,6 +28,7 @@ import {
   engineStatus,
   healthVerdict,
   loadAbandoned,
+  loadRequested,
   loadStarted,
   networkState,
   nextEpisode,
@@ -130,6 +131,12 @@ function deepFreeze<T>(value: T): T {
   check('open starts at revision 1, resolving', started.revision === 1 && started.phase === 'resolving' && selectView(started).spinner && selectView(started).cover === false);
   const idle = initialState({ animeId: 1, ep: 1, audio: 'sub' });
   check('idle shows the cover and no spinner', selectView(idle).cover && !selectView(idle).spinner && selectSourceCount(idle) === 0);
+  // The load fence (step 5b, slice 1): a load request bumps the revision and
+  // leaves the phase and the list to the caller.
+  const req1 = reduce(started, loadRequested({ at: 150 }));
+  const req2 = reduce(req1, loadRequested({ at: 160 }));
+  check('LOAD_REQUESTED bumps the revision and keeps the phase', req1.revision === 2 && req1.phase === 'resolving' && req2.revision === 3 && req2.phase === 'resolving');
+  check('  ...and drops a result for the earlier revision', reduce(req2, resolveOk({ revision: 2, sources: S, audio: 'sub', at: 170 })) === req2);
 }
 
 // ===========================================================================
@@ -510,8 +517,20 @@ console.log('\nSource rules');
   const screenSrc = readFileSync('components/player/fullscreen/PlayerScreen.tsx', 'utf8');
   const sceneSrc = readFileSync('components/player/fullscreen/PlayerScene.tsx', 'utf8');
   check(
-    'step 5a is not wired: the screen and scene do not import the session machine',
-    !/session\/(machine|actions|selectors)|usePlayerSession/.test(screenSrc + sceneSrc)
+    'the screen and scene do not import the machine modules directly',
+    !/session\/(machine|actions|selectors)/.test(screenSrc + sceneSrc)
+  );
+  // Step 5b, slice 1: the transition stage and the load fence live in the hook.
+  check(
+    'slice 1 is wired: the screen uses usePlayerSession and keeps no load fence refs',
+    /usePlayerSession\(/.test(screenSrc) && !/loadGenRef|loadBusyRef/.test(screenSrc)
+  );
+  const hookSrc = readFileSync('components/player/fullscreen/hooks/usePlayerSession.ts', 'utf8');
+  check(
+    'the session hook drives the real machine revision and stage flags',
+    /from '@\/lib\/player\/session\/machine'/.test(hookSrc) &&
+      /loadRequested\(/.test(hookSrc) &&
+      /useReducer\(/.test(hookSrc)
   );
 }
 

@@ -50,6 +50,7 @@ import { usePipLifecycle } from './hooks/usePipLifecycle';
 import { useVerticalSwipe } from './hooks/useVerticalSwipe';
 import { usePlayerSubtitles } from './hooks/usePlayerSubtitles';
 import { useEpisodeMeta } from './hooks/useEpisodeMeta';
+import { usePlayerSession } from './hooks/usePlayerSession';
 import { publishCue } from '@/lib/player/cueStore';
 import { applyTuning, tuningFor } from '@/lib/player/tuning';
 import {
@@ -414,7 +415,22 @@ export default function LandscapePlayer() {
     anilistProgress,
   });
 
-  const [resolving, setResolving] = useState(true);
+  /**
+   * THE SESSION (step 5b, slice 1): the transition stage and the load fence.
+   * See `hooks/usePlayerSession.ts`.
+   */
+  const {
+    resolving,
+    recovering,
+    startingPlayback,
+    setResolving,
+    setRecovering,
+    setStartingPlayback,
+    beginLoad,
+    endLoad,
+    getRevision,
+    isLoadBusy,
+  } = usePlayerSession({ animeId, ep: epNum, audio });
   /**
    * The engine's own words about the most recent failure, classified.
    *
@@ -803,7 +819,7 @@ export default function LandscapePlayer() {
    * frame with no feedback (the 4/7 → 5/7 report). Cleared by a rendered frame,
    * the first `timeUpdate` after the action, or the error card.
    */
-  const [recovering, setRecovering] = useState(false);
+  // `recovering` is owned by `usePlayerSession` (step 5b, slice 1).
   const recoverStreamRef = useRef<
     (ahead: number | null, frozenMs: number, growing: boolean) => void
   >(() => {});
@@ -818,7 +834,7 @@ export default function LandscapePlayer() {
    * and the player ends up loading a source list from an attempt that was
    * already replaced.
    */
-  const loadGenRef = useRef(0);
+  // The load-generation fence is the session revision: see `usePlayerSession`.
   /**
    * DROPS A DOUBLE TAP ON THE SAME PICK ACTION.
    *
@@ -827,8 +843,7 @@ export default function LandscapePlayer() {
    * start on the same item. See `lib/player/pickGate.ts` — same key only, 350 ms.
    */
   const pickGateRef = useRef(createPickGate());
-  /** True while a `load()` is in flight — the failover wrap joins it instead of starting a second resolve. */
-  const loadBusyRef = useRef(false);
+  // The load-in-flight flag is owned by `usePlayerSession` (step 5b, slice 1).
   /** Latest `error`, readable inside callbacks without re-creating them. */
   const errorRef = useRef<string | null>(null);
   /**
@@ -1257,7 +1272,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // (see `noteRecovered`), because re-offering the rung that starved is how a
     // player ends up oscillating on a weak connection.
     recoveryRef.current = noteRecovered(recoveryRef.current);
-    setRecovering((prev) => (prev ? false : prev));
+    setRecovering(false);
     // Publish the cue for the frame that just landed, so subtitles are not
     // waiting for the next 120ms tick (or the next timeUpdate) to appear —
     // which on a resume from a saved position read as "subs take a moment to
@@ -1426,7 +1441,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // the playhead backwards, the loop this file already documents.
     pendingSeek.current = null;
     applyResumePosition(resumeAt);
-  }, [applyResumePosition, clearFrameWatchdog, player, animeId, loadResumeOnce, showCueAt, bumpLedger, cancelQualityHandoff]);
+  }, [applyResumePosition, clearFrameWatchdog, player, animeId, loadResumeOnce, showCueAt, bumpLedger, cancelQualityHandoff, setRecovering]);
 
   /**
    * Engine/decoder/buffer profile, resolved ONCE per mount.
@@ -1809,7 +1824,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * stage still masks the ring while it is up. Bounded so a missed event can
    * never pin the ring forever.
    */
-  const [startingPlayback, setStartingPlayback] = useState(false);
+  // `startingPlayback` is owned by `usePlayerSession` (step 5b, slice 1).
   /** When the spinner's seek was issued. Read by the `timeUpdate` listener:
    *  a tick ALREADY in flight when the seek dispatched (the event interval
    *  is 0.5s and the pipeline does not stop mid-interval) must not clear
@@ -2061,8 +2076,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // EPOCH. Every await below is followed by a generation check, so a
     // superseded load (a Retry double-tap, a wrap-load over an in-flight
     // resolve) cannot write state that belongs to a dead attempt.
-    const gen = ++loadGenRef.current;
-    loadBusyRef.current = true;
+    const gen = beginLoad();
     // Read so the dep is real: a dub→sub fallback bumps this to run the load
     // again, and the value itself means nothing to the body.
     void audioFallback;
@@ -2078,7 +2092,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         setAudio('sub');
         setDubState('unavailable');
         setAudioNotice(knownAbsent);
-        loadBusyRef.current = false;
+        endLoad();
         setAudioFallback((n) => n + 1);
         return;
       }
@@ -2110,7 +2124,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setError(OFFLINE_MESSAGE);
       errorRef.current = OFFLINE_MESSAGE;
       setResolving(false);
-      loadBusyRef.current = false;
+      endLoad();
       return;
     }
     /**
@@ -2125,7 +2139,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      */
     const prefExtId = await readSourcePref(animeId);
     const provenQuality = await readQualityPref(animeId);
-    if (gen !== loadGenRef.current) return;
+    if (gen !== getRevision()) return;
     qualityPrefRef.current = provenQuality;
     /**
      * THE RETURN TRIP — see `lib/player/resolveCache.ts`.
@@ -2209,7 +2223,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     try {
       // The source/quality memory was read just above, before the cache decision.
       const m = await fetchMedia(animeId);
-      if (gen !== loadGenRef.current) return;
+      if (gen !== getRevision()) return;
       // THE MEDIA CACHE SEED. The player fetches its own media payload, and
       // the sync mutation reads `qk.media` for the finale rule (a reached
       // episode count on a finished show completes the entry). A viewer who
@@ -2224,7 +2238,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // Defined here because its body reads `prefExtId`, which is this
       // block's binding.
       const applyResolve = (r: Awaited<ReturnType<typeof resolveEpisode>>) => {
-        if (gen !== loadGenRef.current) return;
+        if (gen !== getRevision()) return;
         // A language switch landed while this resolve was in flight. Its rows
         // belong to the language the viewer LEFT; applying them would replace a
         // dub stream with sub audio (or the reverse) under the new tab.
@@ -2480,7 +2494,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // The episode panel is populated by the parallel fire-and-forget above,
       // so a slow stream resolve no longer gates it.
     } catch (e: any) {
-      if (gen !== loadGenRef.current) return;
+      if (gen !== getRevision()) return;
       /**
        * A CACHED STREAM IS NOT A FAILED EPISODE. The metadata request can fail
        * (AniList down, a thin connection) while the rows that played a minute
@@ -2534,12 +2548,24 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setError(wentOffline ? OFFLINE_MESSAGE : String(e?.message ?? e));
       errorRef.current = wentOffline ? OFFLINE_MESSAGE : String(e?.message ?? e);
     } finally {
-      if (gen === loadGenRef.current) {
+      if (gen === getRevision()) {
         setResolving(false);
-        loadBusyRef.current = false;
+        endLoad();
       }
     }
-  }, [animeId, epNum, linkOk, queryClient, bumpLedger, audioFallback, setAnizipVersion]);
+  }, [
+    animeId,
+    epNum,
+    linkOk,
+    queryClient,
+    bumpLedger,
+    audioFallback,
+    setAnizipVersion,
+    beginLoad,
+    endLoad,
+    getRevision,
+    setResolving,
+  ]);
 
   useEffect(() => {
     // `linkOk` rather than an isFinite check. `Number.isFinite(NaN)` is false so
@@ -2644,7 +2670,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * was to protect a hand-over that is no longer happening.
      */
     if (error) mediaSwitchRef.current = false;
-  }, [error, player, withdrawAdvance]);
+  }, [error, player, withdrawAdvance, setRecovering]);
 
   // PiP support is read synchronously at initialisation above — see `pipSupported`.
 
@@ -2839,7 +2865,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // ⚠ `keepBudget: true` IS THE FIX for the endless loop: this load belongs
       // to the stretch that is already failing, so it inherits the budget
       // instead of resetting it and starting the walk over from nothing.
-      if (!loadBusyRef.current) {
+      if (!isLoadBusy()) {
         markLoadReason(debugSnapshotRef, 'failover-wrap');
         void load({ fresh: true, keepBudget: true });
       }
@@ -2941,7 +2967,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     } else {
       wrapLoad();
     }
-  }, [load, clearFrameWatchdog, animeId, epNum, qualityForSource, bumpLedger, armResume]);
+  }, [load, clearFrameWatchdog, animeId, epNum, qualityForSource, bumpLedger, armResume, isLoadBusy, setRecovering]);
 
   failoverRef.current = failover;
 
@@ -3018,7 +3044,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // Refs and the shared arm rule only: the ladder reads the episode's caches
     // through the refs it was handed. A dependency on `epNum` here would rebuild
     // the callback mid-episode for no behaviour at all.
-    [armResume]
+    [armResume, setRecovering]
   );
   recoverStreamRef.current = recoverStream;
 
@@ -3536,7 +3562,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // The suppression goes on the line BEFORE `useEffect(` — that is the line
     // the rule anchors to, not the dependency array itself.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [player, sources, srcIndex, reloadNonce, qualitySel]);
+  }, [player, sources, srcIndex, reloadNonce, qualitySel, setRecovering]);
 
   /**
    * Playback has begun (or the item failed): the startup ring is done.
@@ -3558,14 +3584,14 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     ) {
       setStartingPlayback(false);
     }
-  }, [startingPlayback, firstFrame, playing, playbackProgress, error]);
+  }, [startingPlayback, firstFrame, playing, playbackProgress, error, setStartingPlayback]);
 
   /** The same bound as the first-frame watchdog: a missed event cannot pin the ring. */
   useEffect(() => {
     if (!startingPlayback) return;
     const id = setTimeout(() => setStartingPlayback(false), FIRST_FRAME_TIMEOUT);
     return () => clearTimeout(id);
-  }, [startingPlayback]);
+  }, [startingPlayback, setStartingPlayback]);
 
   /**
    * A NEW EPISODE STARTS THE LADDER OVER, and lifts the ABR ceiling with it.
@@ -3777,7 +3803,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // and the ring must come down on it even when the recovery was a
         // `cap`, which re-selects a track without a replace and therefore fires
         // no first-frame event at all.
-        setRecovering((previous) => (previous ? false : previous));
+        setRecovering(false);
 
         if (!mediaSwitchRef.current && p.currentTime - lastSaved.current > SAVE_EVERY) {
           lastSaved.current = p.currentTime;
@@ -4073,7 +4099,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       clearInterval(cueTimer);
       for (const s of subs) s.remove();
     };
-  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance, cancelQualityHandoff]);
+  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance, cancelQualityHandoff, setRecovering]);
 
   // Everything that is per-MEDIA-ITEM rather than per-episode, cleared in one
   // place. Two effects used to reset `playedRef` and `autoSkippedOpening`
@@ -4713,7 +4739,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // One switch at a time, and never while a resolve owns the player: the
       // load generation would not know about this attempt, and two writers on
       // `sources` is the race this whole design avoids.
-      if (audioBusyRef.current || loadBusyRef.current) return;
+      if (audioBusyRef.current || isLoadBusy()) return;
       const targetEp = epNumRef.current;
       if (next === 'dub') {
         const knownAbsent = readDubAbsence(animeId, targetEp);
@@ -4812,7 +4838,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         }
       })();
     },
-    [animeId, resolveLanguageList, armResume, setMenu]
+    [animeId, resolveLanguageList, armResume, setMenu, isLoadBusy]
   );
 
   /**
@@ -4826,7 +4852,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    */
   useEffect(() => {
     if (menu !== 'audio' || audio !== 'sub' || dubState !== 'unknown') return;
-    if (audioBusyRef.current || loadBusyRef.current) return;
+    if (audioBusyRef.current || isLoadBusy()) return;
     const targetEp = epNum;
     // A background check already running for this episode: do not restart it
     // (the label timeout may have set dubState back to unknown).
@@ -4902,7 +4928,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         setAudioNotice(message);
       }
     })();
-  }, [menu, audio, dubState, epNum, animeId, resolveLanguageList]);
+  }, [menu, audio, dubState, epNum, animeId, resolveLanguageList, isLoadBusy]);
 
   // -------------------------------------------------------------------------
   // The buffer monitor
@@ -5346,7 +5372,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * into a session-long skip. The in-flight attempt is the answer; clearing the
      * card hands the screen back to the loading stage, which says so honestly.
      */
-    if (loadBusyRef.current) {
+    if (isLoadBusy()) {
       setFailure(null);
       setError(null);
       errorRef.current = null;
@@ -5383,7 +5409,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     void load({ fresh: true }).catch((e: unknown) => {
       if (__DEV__) console.warn('[player] retry failed:', e);
     });
-  }, [load, resetAutoRecovery]);
+  }, [load, resetAutoRecovery, isLoadBusy]);
 
   /**
    * The error card's second exit, and genuinely different from Retry.

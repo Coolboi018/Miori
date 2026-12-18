@@ -299,6 +299,15 @@ export function reduce(state: SessionState, action: SessionAction): SessionState
       });
     }
 
+    case 'LOAD_REQUESTED': {
+      // A load of the current intent is starting. It bumps the request number
+      // so every result of the previous one is dropped. Phase and list stay
+      // with the caller until the slice that owns them moves in.
+      return move(state, action, action.at, 'load requested', {
+        revision: state.revision + 1,
+      });
+    }
+
     case 'LOAD_STARTED': {
       if (action.revision !== state.revision) return state;
       if (state.phase === 'opening') return state;

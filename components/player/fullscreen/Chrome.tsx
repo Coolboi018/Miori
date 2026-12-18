@@ -373,6 +373,9 @@ export const CenterTransport = memo(function CenterTransport({
   off?: boolean;
 }) {
   const chromeVisible = useChromeVisible();
+  // The ring owns its own visibility in the centre: it is the only feedback a
+  // rendered frame gets, so it stays up through a rebuffer even while the
+  // chrome is auto-hidden.
   const visible = chromeVisible || buffering;
   /**
    * The transport SCALES in instead of just appearing.
@@ -389,9 +392,33 @@ export const CenterTransport = memo(function CenterTransport({
       easing: visible ? Easing.out(Easing.cubic) : Easing.in(Easing.quad),
     });
   }, [visible, shown]);
+  /**
+   * THE TRANSPORT MUST NOT INHERIT THE RING'S VISIBILITY (18 Dec).
+   *
+   * While buffering the ring branch is what renders, so the transport is not
+   * mounted; but `visible` stays 1 for the ring. Sharing one value meant that
+   * the instant the ring stopped, the transport mounted at opacity 1 and spent
+   * its 220ms exit animation fading out — a one-time flash of ⏮ ▶ ⏭ over a
+   * playing frame with the chrome hidden. This value follows the chrome ONLY
+   * (and drops while buffering, since the ring replaces the transport): when
+   * the ring ends with hidden chrome, the transport mounts already at 0 and is
+   * never seen. With visible chrome it fades in normally.
+   */
+  const transportShown = useSharedValue(chromeVisible && !buffering ? 1 : 0);
+  useEffect(() => {
+    const up = chromeVisible && !buffering;
+    transportShown.value = withTiming(up ? 1 : 0, {
+      duration: up ? 200 : 220,
+      easing: up ? Easing.out(Easing.cubic) : Easing.in(Easing.quad),
+    });
+  }, [chromeVisible, buffering, transportShown]);
   const appearance = useAnimatedStyle(() => ({
     opacity: shown.value,
     transform: [{ scale: reduced ? 1 : 0.94 + shown.value * 0.06 }],
+  }));
+  const transportAppearance = useAnimatedStyle(() => ({
+    opacity: transportShown.value,
+    transform: [{ scale: reduced ? 1 : 0.94 + transportShown.value * 0.06 }],
   }));
 
   // Buffering replaces the transport rather than sitting under it. See the
@@ -430,7 +457,10 @@ export const CenterTransport = memo(function CenterTransport({
   if (off) return null;
 
   return (
-    <Animated.View style={[styles.centerBox, appearance]} pointerEvents={visible ? 'box-none' : 'none'}>
+    <Animated.View
+      style={[styles.centerBox, transportAppearance]}
+      pointerEvents={chromeVisible ? 'box-none' : 'none'}
+    >
       <Animated.View style={styles.centerRow}>
         <TransportButton
           icon="skipBack"

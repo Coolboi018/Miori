@@ -39,14 +39,17 @@ export const SubtitleStage = memo(function SubtitleStage({
   /**
    * No picture yet, or the new item is still being prepared. Subtitles belong
    * to a frame; drawing them over a black or paused surface is the one cue
-   * that says the app is showing the wrong state. Hidden, not unmounted, so a
-   * cue arriving mid-open cannot flash and the store subscription stays warm.
+   * that says the app is showing the wrong state.
+   *
+   * Hidden with opacity, NEVER unmounted. The overlay measures its own stage
+   * once and remembers that height; unmounting it threw the measurement away,
+   * so the next line after a rebuffer painted at the `bottomOffset` fallback
+   * near the middle of the frame for a beat and then jumped down to its real
+   * place. Keeping it mounted also keeps the store subscription warm.
    */
   hidden?: boolean;
 }) {
   const frame = useSyncExternalStore(subscribeCue, readCue, readCue);
-
-  if (hidden) return null;
 
   return (
     <SubtitleOverlay
@@ -55,6 +58,7 @@ export const SubtitleStage = memo(function SubtitleStage({
       bottomOffset={bottomOffset}
       topOffset={topOffset}
       sideInset={sideInset}
+      hidden={hidden}
     />
   );
 });

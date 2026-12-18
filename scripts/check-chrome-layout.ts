@@ -187,6 +187,14 @@ check(
   speedLabelLine ? speedLabelLine.trim() : 'speedLabel not found'
 );
 
+check(
+  'the buffering ring never flashes the transport when it ends under hidden chrome',
+  /const transportShown = useSharedValue\(chromeVisible && !buffering \? 1 : 0\)/.test(chromeSrc) &&
+    /styles\.centerBox, transportAppearance/.test(chromeSrc) &&
+    /pointerEvents=\{chromeVisible \? 'box-none' : 'none'\}/.test(chromeSrc),
+  'sharing the ring visibility value made the transport mount at opacity 1 and fade out for 220ms after every rebuffer'
+);
+
 // ---------------------------------------------------------------------------
 // A model of the row — the behavioural half
 // ---------------------------------------------------------------------------

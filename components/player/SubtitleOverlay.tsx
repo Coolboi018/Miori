@@ -65,6 +65,7 @@ export function SubtitleOverlay({
   bottomOffset = 48,
   topOffset = 0,
   sideInset = 0,
+  hidden = false,
 }: {
   /** Everything on screen right now: sign block(s) above, dialogue below. */
   frame: SubtitleFrame | null;
@@ -84,6 +85,13 @@ export function SubtitleOverlay({
    * width and the first and last words of a long line land under it.
    */
   sideInset?: number;
+  /**
+   * Draw nothing while the frame/prepare state is not ready. The overlay stays
+   * mounted and laid out so its measured stage and cue heights survive — an
+   * unmount here made the first line after a rebuffer paint at the fallback
+   * offset and then jump to its real position.
+   */
+  hidden?: boolean;
 }) {
   /**
    * Two measurements, both in points, both compared before written: `onLayout`
@@ -124,7 +132,7 @@ export function SubtitleOverlay({
   const blocks = frame?.blocks ?? [];
 
   return (
-    <View style={styles.stage} pointerEvents="none" onLayout={onStage}>
+    <View style={[styles.stage, hidden ? styles.stageHidden : null]} pointerEvents="none" onLayout={onStage}>
       {blocks.length ? (
         <View
           style={[
@@ -188,6 +196,9 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
+  },
+  stageHidden: {
+    opacity: 0,
   },
   box: {
     position: 'absolute',

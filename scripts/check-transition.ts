@@ -187,6 +187,21 @@ check(
     ),
   'a loading status that waits for the 1Hz health tick leaves a paused glyph over a black frame, and subtitles over black are the clearest wrong-state signal'
 );
+const subtitleStage = readFileSync(
+  `${ROOT}/components/player/fullscreen/SubtitleStage.tsx`,
+  'utf8'
+)
+  .replace(/\/\*[\s\S]*?\*\//g, '')
+  .replace(/^[ \t]*\/\/.*$/gm, '');
+check(
+  'hidden subtitles stay mounted so their measured position survives a rebuffer',
+  /<SubtitleOverlay[\s\S]{0,260}?hidden=\{hidden\}/.test(subtitleStage) &&
+    !/if \(hidden\) return null/.test(subtitleStage) &&
+    /opacity:\s*0/.test(
+      readFileSync(`${ROOT}/components/player/SubtitleOverlay.tsx`, 'utf8')
+    ),
+  'unmounting the overlay threw away its measured stage, so the next line after a rebuffer painted at the fallback offset and jumped down to its place'
+);
 check(
   'gapless quality changes own a ring window and stale ticks cannot dismiss it',
   /const \[qualityPreparing, setQualityPreparing\] = useState\(false\)/.test(screen) &&

@@ -20,6 +20,7 @@ import { queryClient } from '@/lib/query/client';
 import { removePersistedCache } from '@/lib/query/persister';
 import { logout as clearToken, saveToken, saveUserId } from '@/lib/anilist/auth';
 import { fetchViewer, type Viewer } from '@/lib/anilist/lists';
+import { isAuthError } from '@/lib/net/gql';
 import { setUserId } from './session';
 import { seedViewer } from './queries';
 
@@ -55,6 +56,68 @@ async function dropAccountCache(): Promise<void> {
 }
 
 /**
+ * A session expiry's cleanup is asynchronous (keychain + disk), while the UI
+ * must leave the signed-in state immediately. `completeSignIn` awaits this so a
+ * quick re-login can never have its fresh token deleted by the previous expiry's
+ * `logout()` finishing late.
+ */
+let expiringSession: Promise<void> | null = null;
+
+/**
+ * THE TOKEN WAS REJECTED — sign the app out everywhere, not just on one screen.
+ *
+ * AniList can revoke a token while the app is running (password changed, token
+ * revoked on another device). Every authenticated query/mutation then fails with
+ * an auth error (see `isAuthError`). Without this handler each screen handled it
+ * differently: profile showed a red error line, home kept its stale user key,
+ * and the keychain kept the dead credential forever.
+ *
+ * Synchronous part first: mark the session expired and set `userId` to null so
+ * every subscriber (profile gate, home rails, detail sheet, player) switches to
+ * its signed-out state on the same render the failed query notifies. Then clean
+ * up the keychain, persisted cache and account-scoped memory in the background.
+ * A failed keychain delete is swallowed here: the token is already invalid, so
+ * holding the app in a signed-in-looking state would be worse than leaving a
+ * dead string behind.
+ */
+export function expireInvalidSession(): Promise<void> {
+  if (expiringSession) return expiringSession;
+
+  setUserId(null, { expired: true });
+
+  const run = (async () => {
+    try {
+      await clearToken().catch(() => {});
+      await removePersistedCache().catch(() => {});
+      await dropAccountCache().catch(() => {});
+    } finally {
+      // No second expiry can start while `expiringSession` is non-null, so
+      // clearing here cannot drop a newer cleanup's handle.
+      expiringSession = null;
+    }
+  })();
+
+  expiringSession = run;
+  return run;
+}
+
+/**
+ * Wire the query/mutation caches to the expiry handler once at app start.
+ *
+ * Done here rather than in `lib/query/client.ts` because this module owns
+ * SecureStore/persister imports that the Node check scripts deliberately keep
+ * out of the query client. Both caches matter: a read (profile/list) and a write
+ * (progress/favourite) can each be the first call to discover a dead token.
+ */
+export function installAuthErrorHandling(): void {
+  const onError = (error: unknown) => {
+    if (isAuthError(error)) void expireInvalidSession();
+  };
+  queryClient.getQueryCache().config.onError = onError;
+  queryClient.getMutationCache().config.onError = onError;
+}
+
+/**
  * Finish a sign-in: validate the token, remember who it belongs to, and tell the
  * app.
  *
@@ -68,6 +131,9 @@ async function dropAccountCache(): Promise<void> {
  * does not have.
  */
 export async function completeSignIn(token: string): Promise<Viewer> {
+  // A previous token expiry may still be clearing the keychain/cache. Let it
+  // finish before writing the new credential so its logout cannot delete it.
+  if (expiringSession) await expiringSession;
   const viewer = await fetchViewer(token);
   await saveToken(token);
   await saveUserId(viewer.id);
@@ -108,6 +174,9 @@ export async function completeSignIn(token: string): Promise<Viewer> {
  * still showing the previous account's list.
  */
 export async function completeSignOut(): Promise<void> {
+  // If an expiry cleanup is already in flight, wait for it so two keychain
+  // operations cannot interleave; then run the normal ordered sign-out.
+  if (expiringSession) await expiringSession;
   await clearToken();
   // Disk, not just memory. `dropAccountCache` uses `removeQueries`, which is
   // memory-only, so without this the previous account's list entries stay in the

@@ -16,7 +16,13 @@
 // What stays here is everything that is genuinely about AniList's *shape*: the
 // documents, the field names (`private`, not `isPrivate`), and the one error
 // message that tells a user what to do about it.
-import { gql, isAuthError } from '../net/gql';
+import { gql, isAuthError, type GqlError } from '../net/gql';
+
+/**
+ * The one sentence every authenticated call uses when the token is rejected.
+ * Exported so screens/tests do not have to copy-paste the string.
+ */
+export const SESSION_EXPIRED_MESSAGE = 'AniList session expired — log in again';
 
 /**
  * One authenticated document — the authenticated half of `gql()`.
@@ -33,10 +39,18 @@ export async function authedQuery<T>(
   try {
     return await gql<T>(query, { variables, token });
   } catch (e) {
-    // The one behaviour worth preserving across the move. AniList's own text for a
-    // 401 is a status code, and this sentence is what sends someone to re-login;
-    // the generic `statusError` would leave them staring at "AniList error (401)".
-    if (isAuthError(e)) throw new Error('AniList session expired — log in again');
+    // The one behaviour worth preserving across the move. AniList's own text for
+    // an invalid token is a status code, and this sentence is what sends someone
+    // to re-login; the generic `statusError` would leave them staring at
+    // "AniList error (400)". Keep the auth tag on the replacement so the query
+    // cache can invalidate the dead session globally instead of treating this as
+    // an ordinary network error.
+    if (isAuthError(e)) {
+      const expired = new Error(SESSION_EXPIRED_MESSAGE) as GqlError;
+      expired.status = 401;
+      expired.auth = true;
+      throw expired;
+    }
     throw e;
   }
 }

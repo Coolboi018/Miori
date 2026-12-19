@@ -151,6 +151,30 @@ export function usePipLifecycle({
         pipExitTimerRef.current = null;
         return;
       }
+      // THE SAVE THAT IS NOT AN UNMOUNT. The periodic checkpoint and the
+      // unmount cleanup both assume the process is still alive to run them,
+      // and a phone that backgrounds a paused player is precisely the one that
+      // gets killed by the OS without ever unmounting this screen. Written on
+      // the way out of 'active' (both iOS 'inactive' and Android 'background'),
+      // using the live playhead — the real-world flush, not a timer-late one.
+      // Same guards as every other write: valid link (no `NaN` key), no switch
+      // in flight (that playhead belongs to the outgoing episode), and under
+      // five seconds is not worth resuming from.
+      if (!pipActiveRef.current) {
+        if (linkOk && !mediaSwitchRef.current) {
+          let live = 0;
+          try {
+            live = player.currentTime || 0;
+          } catch {
+            live = 0;
+          }
+          const at = Math.max(
+            Number.isFinite(live) ? live : 0,
+            Number.isFinite(positionRef.current) ? positionRef.current : 0
+          );
+          if (at > 5) void savePosition(animeId, epNum, at);
+        }
+      }
       if (next !== 'background' || pipActiveRef.current) return;
       clearHandoff();
       pipHandoffTimerRef.current = setTimeout(() => {
@@ -160,22 +184,6 @@ export function usePipLifecycle({
         backgroundHoldRef.current = true;
         desiredPlayingRef.current = false;
         player.pause();
-        // THE SAVE THAT IS NOT AN UNMOUNT. The 10s backstop and the unmount
-        // cleanup both assume the process is still alive to run them, and a
-        // phone that backgrounds a paused player is precisely the one that gets
-        // killed by the OS without ever unmounting this screen. That leaves the
-        // stored position up to `SAVE_EVERY` behind — the viewer comes back to
-        // a resume that is ten seconds off from where they stopped, for no
-        // reason they can see. Written here, at the one moment we know the
-        // picture has stopped on purpose.
-        //
-        // The guards are the same ones every other write keeps: a malformed
-        // deep link never produces a `NaN` key, a switch in flight belongs to
-        // the OUTGOING episode's playhead, and under five seconds is not a
-        // position worth resuming from.
-        if (linkOk && !mediaSwitchRef.current && positionRef.current > 5) {
-          void savePosition(animeId, epNum, positionRef.current);
-        }
       }, PIP_HANDOFF_GRACE_MS);
     });
 
@@ -286,8 +294,35 @@ export function usePipLifecycle({
       // Safe bare: the unmount cleanup clears `pipExitTimerRef`, so this cannot
       // fire against a player `useVideoPlayer` has already released.
       player.pause();
+      // THE PiP CLOSE IS A STOP. The background save stood down while the PiP
+      // window owned the picture, so write the live playhead now — the
+      // checkpoint that must survive an OS kill. Same guards as every other
+      // write: valid link, no switch in flight, live value first.
+      if (linkOk && !mediaSwitchRef.current) {
+        let live = 0;
+        try {
+          live = player.currentTime || 0;
+        } catch {
+          live = 0;
+        }
+        const at = Math.max(
+          Number.isFinite(live) ? live : 0,
+          Number.isFinite(positionRef.current) ? positionRef.current : 0
+        );
+        if (at > 5) void savePosition(animeId, epNum, at);
+      }
     }, PIP_HANDOFF_GRACE_MS);
-  }, [player, showCueAt, subsHoldUntilRef, desiredPlayingRef]);
+  }, [
+    player,
+    showCueAt,
+    subsHoldUntilRef,
+    desiredPlayingRef,
+    linkOk,
+    animeId,
+    epNum,
+    mediaSwitchRef,
+    positionRef,
+  ]);
 
   return { pipSupported, pipOn, videoViewRef, onPip, onPipStart, onPipStop };
 }

@@ -199,6 +199,27 @@ const BOTTOM_BAR_H = CHROME_BOTTOM_BAR_H;
 // each, reachable only by running this entire screen. They are pure, so they
 // moved where a check script can drive them. Nothing about them changed.
 
+/**
+ * The playhead to persist, without trusting either source alone.
+ *
+ * `player.currentTime` can throw after the native player was released (the
+ * unmount flush runs late) and briefly reads 0 after a replace; the mirror can
+ * lag by one tick. The larger finite value is the truth, the same rule
+ * `resumeAt` uses inside the screen.
+ */
+function liveResumeAt(player: { currentTime: number }, mirror: number): number {
+  let live = 0;
+  try {
+    live = player.currentTime || 0;
+  } catch {
+    live = 0;
+  }
+  return Math.max(
+    Number.isFinite(live) ? live : 0,
+    Number.isFinite(mirror) ? mirror : 0
+  );
+}
+
 export default function LandscapePlayer() {
   const params = useLocalSearchParams<{ id: string | string[]; ep: string | string[] }>();
   const animeId = paramNumber(params?.id);
@@ -1642,7 +1663,8 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * deps must not grow.
    */
   const signedInRef = useRef(false);
-  const lastSaved = useRef(0);
+  /** Wall-clock ms of the last periodic resume write (see the timeUpdate rule). */
+  const lastSavedAt = useRef(0);
   const totalEpsRef = useRef(0);
   totalEpsRef.current = totalEps;
   const positionRef = useRef(0);
@@ -2751,6 +2773,21 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     () => Math.max(player.currentTime, positionRef.current),
     [player]
   );
+
+  /**
+   * Persist the CURRENT live playhead for this episode.
+   *
+   * The real-world flush: leaving the player, pausing, backgrounding the app,
+   * changing episode. Reads the player first and the mirror as the fallback, so
+   * a value reset by a replace cannot land on disk and the checkpoint is not
+   * left up to `SAVE_EVERY` seconds behind. `savePosition` itself ignores
+   * anything at or below five seconds, and the `linkOk` guard keeps a malformed
+   * deep link from writing `miori:pos:NaN:NaN`.
+   */
+  const flushPosition = useCallback(() => {
+    if (!linkOk) return;
+    void savePosition(animeId, epNum, liveResumeAt(player, positionRef.current));
+  }, [player, animeId, epNum, linkOk]);
 
   /**
    * Arm the restore, unless a target is already waiting.
@@ -3880,8 +3917,19 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // no first-frame event at all.
         setRecovering(false);
 
-        if (!mediaSwitchRef.current && p.currentTime - lastSaved.current > SAVE_EVERY) {
-          lastSaved.current = p.currentTime;
+        // Real-world cadence: at most one storage write every `SAVE_EVERY`
+        // seconds of WALL time, only while frames are advancing. Wall-clock
+        // rather than playhead delta: after a backward seek the delta is
+        // negative and the checkpoint would stall until the old value was
+        // passed again. Never during a switch — that playhead belongs to the
+        // item being left.
+        const savedAt = Date.now();
+        if (
+          !mediaSwitchRef.current &&
+          savedAt - lastSavedAt.current >= SAVE_EVERY * 1000 &&
+          p.currentTime > 5
+        ) {
+          lastSavedAt.current = savedAt;
           void savePosition(animeId, epNum, p.currentTime);
         }
 
@@ -4164,17 +4212,15 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     }, SUBTITLE_TICK_MS);
 
     return () => {
-      // Last-chance save: the 10s backstop above can leave up to `SAVE_EVERY`
-      // seconds of progress on the floor when the viewer leaves mid-window.
-      // Persist whatever the playhead last reported so the next open resumes
-      // where they actually were rather than at the previous checkpoint.
-      if (positionRef.current > 5) {
-        void savePosition(animeId, epNum, positionRef.current);
-      }
+      // Last-chance save: the periodic backstop above can leave up to
+      // `SAVE_EVERY` seconds of progress on the floor when the listener effect
+      // tears down mid-window. Persist the live playhead so the next open
+      // resumes where the viewer actually was.
+      flushPosition();
       clearInterval(cueTimer);
       for (const s of subs) s.remove();
     };
-  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance, cancelQualityHandoff, setRecovering]);
+  }, [player, animeId, epNum, pushPresence, applyResumePosition, readHealth, loadResumeOnce, showCueAt, prefetchNextEpisode, withdrawAdvance, cancelQualityHandoff, setRecovering, flushPosition]);
 
   // Everything that is per-MEDIA-ITEM rather than per-episode, cleared in one
   // place. Two effects used to reset `playedRef` and `autoSkippedOpening`
@@ -4200,7 +4246,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     endedRef.current = false;
     autoSkippedOpening.current = false;
     autoSkippedEnding.current = false;
-    lastSaved.current = 0;
+    lastSavedAt.current = 0;
     // The presence pushes restart per media item too: the new source's
     // duration is unknown again (the card needs its fresh timeline push) and
     // the bucket belongs to the old source's playhead.
@@ -5433,6 +5479,10 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setMenu(null);
       setPanelOpen(false);
       setCustomSpeedOpen(false);
+      // Leaving this episode: persist its live playhead BEFORE the switch
+      // fence goes up, so the next visit resumes at the exact frame instead of
+      // the last periodic checkpoint. Written under the outgoing episode.
+      flushPosition();
       mediaSwitchRef.current = true;
       markLoadReason(debugSnapshotRef, 'next-episode');
       setSwitchPending(true);
@@ -5449,7 +5499,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       }
       router.setParams({ ep: String(n) });
     },
-    [player, epNum, withdrawAdvance, setCustomSpeedOpen, setMenu, setPanelOpen]
+    [player, epNum, withdrawAdvance, setCustomSpeedOpen, setMenu, setPanelOpen, flushPosition]
   );
 
   /**
@@ -5532,10 +5582,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
      * an uncaught exception, and a failed retry must not cost more than a card.
      */
     markLoadReason(debugSnapshotRef, 'retry');
+    // A retry is the same episode, not a fresh open: carry the live playhead
+    // into the new stream so it resumes where the viewer was.
+    armResume();
     void load({ fresh: true }).catch((e: unknown) => {
       if (__DEV__) console.warn('[player] retry failed:', e);
     });
-  }, [load, resetAutoRecovery, isLoadBusy]);
+  }, [load, resetAutoRecovery, isLoadBusy, armResume]);
 
   /**
    * The error card's second exit, and genuinely different from Retry.
@@ -5629,6 +5682,9 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       setSrcIndex(next);
     } else {
       markLoadReason(debugSnapshotRef, 'change-source-load');
+      // Re-resolving the only source still replaces the media item: carry the
+      // live playhead exactly as the multi-source hop above does.
+      armResume();
       void load({ fresh: true });
     }
   }, [load, resetAutoRecovery, armResume]);
@@ -5710,6 +5766,15 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // to reality; the pushed frame is at most one tick optimistic.
       if (target != null) {
         positionRef.current = target;
+        // A SEEK LANDS A RESUME POINT. Real players checkpoint storage when a
+        // scrub, skip or double-tap lands, so leaving right after a jump does
+        // not come back to the time before it. A jump back to the start (or a
+        // replay after the end) CLEARS the checkpoint — otherwise the older,
+        // larger value would survive and the next open would jump forward.
+        if (linkOk && !mediaSwitchRef.current) {
+          if (target > 5) void savePosition(animeId, epNum, target);
+          else void clearPosition(animeId, epNum);
+        }
         pushPresence(player.playing);
         // THE LINE IS PART OF THE SEEK. The next sampler is up to 120ms away
         // and the picture is already at the target, so the old line would sit
@@ -5719,7 +5784,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         showCueAt(target);
       }
     },
-    [readHealth, pushPresence, player, showCueAt, withdrawAdvance]
+    [readHealth, pushPresence, player, showCueAt, withdrawAdvance, linkOk, animeId, epNum]
   );
 
   /**
@@ -5819,8 +5884,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // Not a defensive nicety — `miori:pos:NaN:NaN` is a real key on the
       // user's disk, written by a malformed deep link, and it is never cleaned
       // up by anything else in the app.
-      if (!linkOk) return;
-      void savePosition(animeId, epNum, positionRef.current);
+      flushPosition();
       // Leave presence to releasePresence() ALONE. It drops any queued watch
       // frame and, after a beat, stands down to whatever the destination screen
       // asserted (the details page re-asserts on focus) — one connection, one
@@ -5831,7 +5895,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // showing nothing.
       releasePresence();
     },
-    [animeId, epNum, linkOk]
+    [flushPosition]
   );
 
   // -------------------------------------------------------------------------
@@ -6095,9 +6159,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       // floor), and `positionRef` rather than `player.currentTime` for the same
       // reason the unmount save uses it: it is the mirror that survives a
       // replace, so the value cannot be the 0 a reload briefly reported.
-      if (linkOk && !mediaSwitchRef.current && positionRef.current > 5) {
-        void savePosition(animeId, epNum, positionRef.current);
-      }
+      if (!mediaSwitchRef.current) flushPosition();
       player.pause();
     } else {
       // PARKED AT THE END. The stream ran out and nothing follows, so the
@@ -6113,7 +6175,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       player.play();
     }
     pokeControls();
-  }, [player, pokeControls, seekWithGrace, animeId, epNum, linkOk, withdrawAdvance]);
+  }, [player, pokeControls, seekWithGrace, withdrawAdvance, flushPosition]);
   const subsStyleProp = useMemo(
     () => ({
       size: subsSize,

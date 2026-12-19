@@ -17,8 +17,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '@/lib/ui/useTheme';
 import { font, radii, shadows, spacing } from '@/lib/ui/tokens';
 import { AppIcon } from '@/components/ui/AppIcon';
+import { RoundedPressable } from '@/components/ui/RoundedPressable';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { Shimmer, ShimmerSweep } from '@/components/ui/Shimmer';
+import { alpha } from '@/lib/ui/color';
+import { useSessionExpired, useUserId } from '@/lib/auth/session';
 
 import { updateBrowsing } from '@/lib/presence/discord';
 import { pushOnce, openAnime as openAnimeNav } from '@/lib/nav/pushOnce';
@@ -85,7 +88,7 @@ export default function ProfileScreen() {
    * `null` is signed out; `undefined` is still asking. The two are different
    * screens below, which is why they are not collapsed.
    */
-  const { profile, loading: profileLoading, error } = useProfile();
+  const { profile, loading: profileLoading, error, expired: profileExpired } = useProfile();
 
   const [tab, setTab] = useState<TabKey>(initialTab);
 
@@ -247,6 +250,27 @@ export default function ProfileScreen() {
     [cellWidth, color, openAnime]
   );
 
+  const userId = useUserId();
+  const sessionExpired = useSessionExpired() || profileExpired;
+  // Three ways to have no profile to show: no account, a token AniList
+  // rejected, or a resolved query with no token in the keychain. All three
+  // land on the same sign-in gate instead of a skeleton or a bare error line.
+  // A rejected token is also cleared globally by `installAuthErrorHandling`,
+  // so this gate stays put after the account cache is wiped.
+  const signedOut = userId === null || sessionExpired || profile === null;
+
+  if (signedOut) {
+    return (
+      <ProfileSignIn
+        expired={sessionExpired}
+        color={color}
+        onBack={() => router.back()}
+        onLogin={() => pushOnce('/login')}
+        onAccounts={() => pushOnce('/settings/accounts')}
+      />
+    );
+  }
+
   if (profileLoading) {
     /**
      * A SKELETON, NOT A SPINNER — the same shape the profile will take.
@@ -295,53 +319,6 @@ export default function ProfileScreen() {
             </View>
           </View>
         </ShimmerSweep>
-      </View>
-    );
-  }
-
-  if (error === 'Not logged in' || (!profile && !error)) {
-    // Not-logged-in empty state — make it look like a destination, not a crash.
-    return (
-      <View style={[styles.root, { backgroundColor: color.bg.primary }]}>
-        <View style={[styles.notLoggedIn, { paddingTop: insets.top + spacing.xxxl }]}>
-          <Pressable onPress={() => router.back()} style={[styles.backBtn, { top: insets.top + spacing.sm }]}>
-            <AppIcon name="back" size={22} color={color.text.primary} strokeWidth={2.5} />
-          </Pressable>
-          <View style={[styles.notLoggedInAvatar, { backgroundColor: color.accent.muted }]}>
-            <AppIcon name="user" size={40} color={color.text.secondary} />
-          </View>
-          <Text style={[styles.notLoggedInTitle, { color: color.text.primary }]}>
-            Your AniList profile
-          </Text>
-          <Text style={[styles.notLoggedInSub, { color: color.text.muted }]}>
-            Log in to see your stats, favourites and lists — everything syncs to your
-            AniList account.
-          </Text>
-          <Pressable
-            onPress={() => pushOnce('/login')}
-            style={({ pressed }) => [
-              styles.notLoggedInBtn,
-              { backgroundColor: color.accent.base, opacity: pressed ? 0.85 : 1 },
-            ]}
-            accessibilityRole="button"
-            accessibilityLabel="Log in to AniList"
-          >
-            <AppIcon name="user" size={18} color={color.bg.primary} />
-            <Text style={[styles.notLoggedInBtnText, { color: color.bg.primary }]}>
-              Log in to AniList
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => pushOnce('/settings/accounts')}
-            style={({ pressed }) => [styles.notLoggedInSecondary, { opacity: pressed ? 0.6 : 1 }]}
-            accessibilityRole="button"
-            accessibilityLabel="Open accounts settings"
-          >
-            <Text style={[styles.notLoggedInSecondaryText, { color: color.text.muted }]}>
-              Manage accounts in Settings
-            </Text>
-          </Pressable>
-        </View>
       </View>
     );
   }
@@ -560,6 +537,167 @@ export default function ProfileScreen() {
   );
 }
 
+/**
+ * SIGNED-OUT PROFILE GATE.
+ *
+ * The profile is account data, so with no account there is nothing to show.
+ * Instead of an empty page or a bare error line, the screen becomes a calm
+ * sign-in destination in the app's own surface language: no blur, one white
+ * primary action, and three short lines on what logging in unlocks. It also
+ * covers an expired session, so a rejected token lands here with a reason.
+ */
+function ProfileSignIn({
+  expired,
+  color,
+  onBack,
+  onLogin,
+  onAccounts,
+}: {
+  expired: boolean;
+  color: any;
+  onBack: () => void;
+  onLogin: () => void;
+  onAccounts: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  const enter = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(enter, { toValue: 1, duration: 280, useNativeDriver: true }).start();
+  }, [enter]);
+
+  const rows = [
+    {
+      icon: 'tv' as const,
+      title: 'Watching, planning and more',
+      body: 'Your AniList lists, right on your profile.',
+    },
+    {
+      icon: 'star' as const,
+      title: 'Stats and favourites',
+      body: 'Watch time, mean score and top titles.',
+    },
+    {
+      icon: 'refresh' as const,
+      title: 'Always in sync',
+      body: 'Progress you mark in Miori updates AniList too.',
+    },
+  ];
+
+  return (
+    <View style={[styles.root, { backgroundColor: color.bg.primary }]}>
+      <LinearGradient
+        colors={[alpha(color.accent.base, 0.07), 'transparent']}
+        style={styles.gateGlow}
+        pointerEvents="none"
+      />
+      <Pressable
+        onPress={onBack}
+        style={[styles.backBtn, { top: insets.top + spacing.sm }]}
+        accessibilityRole="button"
+        accessibilityLabel="Go back"
+      >
+        <AppIcon name="back" size={22} color={color.text.primary} strokeWidth={2.5} />
+      </Pressable>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        bounces={false}
+        contentContainerStyle={[
+          styles.gateScroll,
+          { paddingTop: insets.top + spacing.giant, paddingBottom: insets.bottom + spacing.xxxl },
+        ]}
+      >
+        <Animated.View
+          style={[
+            styles.gateBody,
+            {
+              opacity: enter,
+              transform: [
+                { translateY: enter.interpolate({ inputRange: [0, 1], outputRange: [12, 0] }) },
+              ],
+            },
+          ]}
+        >
+          {/* Same icon well as `SignInGate` — one house size for the sign-in
+              mark, so the full-screen gate and the sheet gate read as siblings. */}
+          <View style={[styles.gateIconWell, { backgroundColor: color.accent.muted }]}>
+            <AppIcon name="account" size={24} color={color.accent.base} />
+          </View>
+          <Text style={[styles.gateKicker, { color: color.text.muted }]}>ANILIST</Text>
+          <Text style={[styles.gateTitle, { color: color.text.primary }]}>Your AniList profile</Text>
+          <Text style={[styles.gateSub, { color: color.text.secondary }]}>
+            Log in to see your stats, favourites and lists. Everything stays on your AniList
+            account.
+          </Text>
+          {expired ? (
+            <View
+              style={[
+                styles.gateNotice,
+                {
+                  backgroundColor: alpha(color.status.warning, 0.12),
+                  borderColor: alpha(color.status.warning, 0.35),
+                },
+              ]}
+            >
+              <AppIcon name="alert" size={16} color={color.status.warning} />
+              <Text style={[styles.gateNoticeText, { color: color.text.primary }]}>
+                Your AniList session expired. Log in again to continue.
+              </Text>
+            </View>
+          ) : null}
+          <View
+            style={[
+              styles.gateCard,
+              { backgroundColor: color.bg.surface, borderColor: color.border.muted },
+            ]}
+          >
+            {rows.map((r, i) => (
+              <Fragment key={r.title}>
+                {i > 0 ? (
+                  <View style={[styles.gateDivider, { backgroundColor: color.border.muted }]} />
+                ) : null}
+                <View style={styles.gateRow}>
+                  <View style={[styles.gateRowIcon, { backgroundColor: color.accent.muted }]}>
+                    <AppIcon name={r.icon} size={16} color={color.text.primary} />
+                  </View>
+                  <View style={styles.gateRowText}>
+                    <Text style={[styles.gateRowTitle, { color: color.text.primary }]}>
+                      {r.title}
+                    </Text>
+                    <Text style={[styles.gateRowBody, { color: color.text.secondary }]}>
+                      {r.body}
+                    </Text>
+                  </View>
+                </View>
+              </Fragment>
+            ))}
+          </View>
+          <RoundedPressable
+            onPress={onLogin}
+            radius={radii.full}
+            pressScale={0.03}
+            style={[styles.gatePrimary, { backgroundColor: color.accent.base }]}
+            accessibilityRole="button"
+            accessibilityLabel="Login"
+          >
+            <Text style={[styles.gatePrimaryText, { color: color.bg.primary }]}>Login</Text>
+          </RoundedPressable>
+          <Pressable
+            onPress={onAccounts}
+            hitSlop={8}
+            style={({ pressed }) => [styles.gateSecondary, { opacity: pressed ? 0.6 : 1 }]}
+            accessibilityRole="button"
+            accessibilityLabel="Manage accounts in Settings"
+          >
+            <Text style={[styles.gateSecondaryText, { color: color.text.secondary }]}>
+              Manage accounts in Settings
+            </Text>
+          </Pressable>
+        </Animated.View>
+      </ScrollView>
+    </View>
+  );
+}
+
 function Stat({ icon, label, value, color }: { icon: string; label: string; value: string; color: any }) {
   return (
     <View style={styles.stat}>
@@ -749,34 +887,94 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { fontSize: 15, fontFamily: font.semibold },
   emptySub: { fontSize: 13, fontFamily: font.regular, textAlign: 'center', lineHeight: 19 },
-  notLoggedIn: { flex: 1, alignItems: 'center', paddingHorizontal: spacing.xxl },
-  notLoggedInAvatar: {
-    width: 96,
-    height: 96,
-    borderRadius: 48,
+  gateGlow: { position: 'absolute', top: 0, left: 0, right: 0, height: 280 },
+  gateScroll: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: spacing.xxl },
+  // No `alignItems: 'center'` here on purpose: `RoundedPressable`'s scaled
+  // variant wraps the button in an unstyled `Animated.View`, so a `width: '100%'`
+  // button only fills if the PARENT stretches its children. Centring is done by
+  // each child (`alignSelf` on the icon well, `textAlign` on the copy).
+  gateBody: { width: '100%', maxWidth: 380, alignSelf: 'center' },
+  // Sizes below mirror `SignInGate` / the house empty state: 19/25 title, 13/19
+  // body, a 52pt icon well and a 50pt primary pill. The gate is a full screen,
+  // not a bigger species of dialog.
+  gateIconWell: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    alignSelf: 'center',
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: spacing.lg,
   },
-  notLoggedInTitle: { fontSize: 22, fontFamily: font.bold, textAlign: 'center' },
-  notLoggedInSub: {
-    fontSize: 14,
-    fontFamily: font.regular,
+  gateKicker: { fontSize: 10, fontFamily: font.bold, letterSpacing: 1.6 },
+  gateTitle: {
+    fontSize: 19,
+    lineHeight: 25,
+    fontFamily: font.semibold,
     textAlign: 'center',
-    lineHeight: 20,
-    marginTop: spacing.sm,
-    marginBottom: spacing.xl,
+    marginTop: spacing.xs,
+  },
+  gateSub: {
+    fontSize: 13,
+    fontFamily: font.regular,
+    lineHeight: 19,
+    textAlign: 'center',
+    marginTop: spacing.xs,
     maxWidth: 320,
   },
-  notLoggedInBtn: {
+  gateNotice: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.md,
-    borderRadius: radii.full,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    marginTop: spacing.lg,
+    width: '100%',
   },
-  notLoggedInBtnText: { fontSize: 15, fontFamily: font.semibold },
-  notLoggedInSecondary: { marginTop: spacing.md, paddingVertical: spacing.sm },
-  notLoggedInSecondaryText: { fontSize: 13, fontFamily: font.medium },
+  gateNoticeText: { flex: 1, fontSize: 12.5, fontFamily: font.medium, lineHeight: 17 },
+  gateCard: {
+    width: '100%',
+    borderRadius: radii.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginTop: spacing.lg,
+    paddingVertical: spacing.xs,
+    ...shadows.sm,
+  },
+  gateRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+  },
+  gateRowIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: radii.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gateRowText: { flex: 1, minWidth: 0 },
+  gateRowTitle: { fontSize: 14, fontFamily: font.medium },
+  gateRowBody: { fontSize: 12, fontFamily: font.regular, lineHeight: 16, marginTop: 1 },
+  gateDivider: { height: StyleSheet.hairlineWidth, marginLeft: spacing.md + 32 + spacing.md },
+  gatePrimary: {
+    height: 50,
+    width: '100%',
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: spacing.xl,
+  },
+  gatePrimaryText: { fontSize: 15.5, fontFamily: font.bold, letterSpacing: 0.2 },
+  gateSecondary: {
+    minHeight: 44,
+    marginTop: spacing.xs,
+    paddingHorizontal: spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gateSecondaryText: { fontSize: 14, fontFamily: font.medium },
 });

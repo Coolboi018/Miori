@@ -38,6 +38,7 @@ import {
   isOfflineError,
   subscribeNetworkStatus,
 } from '../net/connectivity';
+import { isAuthError } from '../net/gql';
 
 /**
  * How stale a screen's data may be before a background refetch is worth a
@@ -76,7 +77,8 @@ export const queryClient = new QueryClient({
        * comes back — so it fails immediately and React Query's pause machinery
        * resumes the query on reconnect instead of burning attempts now.
        */
-      retry: (failureCount, error) => !isOfflineError(error) && failureCount < 1,
+      retry: (failureCount, error) =>
+        !isOfflineError(error) && !isAuthError(error) && failureCount < 1,
       refetchOnWindowFocus: false,
       refetchOnReconnect: true,
       /**

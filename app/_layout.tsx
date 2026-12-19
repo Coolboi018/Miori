@@ -37,6 +37,7 @@ import {
   syncExtensions,
 } from '@/lib/extensions/registry';
 import { refreshUserId } from '@/lib/auth/session';
+import { installAuthErrorHandling } from '@/lib/auth/actions';
 import { dehydrateOptions, hydrateOptions, queryClient, bindQueryOnlineManager, refetchStaleOnForeground, refreshUserListOnForeground, RESUME_MIN_AWAY_MS } from '@/lib/query/client';
 import { persister, flushPersistedCache } from '@/lib/query/persister';
 import { initNetworkStatus } from '@/lib/net/network';
@@ -100,6 +101,13 @@ SplashScreen.preventAutoHideAsync();
  * for what it can and cannot catch (an ANR kill still needs `adb logcat`).
  */
 installCrashJournal();
+
+/**
+ * A rejected token must sign the WHOLE app out, whichever query or mutation
+ * discovers it first. Installed at module scope so it is wired before the first
+ * screen can issue a request (the profile query on a cold start is often first).
+ */
+installAuthErrorHandling();
 
 /**
  * DID THE LAST SESSION DIE INSIDE A PLAYER CALL?

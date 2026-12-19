@@ -1,20 +1,29 @@
 // The player's SETTINGS PANEL — the floating sibling of the episode panel.
 //
-// DESIGN (14 Nov, second pass — the first right panel read as a big flat dark
-// slab: no hierarchy, no icons, rows floating like loose pills, every edge
-// glued to the screen). This pass is a floating CARD with an inset-grouped
-// list, which is the shape every serious settings UI converges on:
+// DESIGN (14 Nov, second pass; polished 19 Dec — OLED + tactile feedback).
+// The first right panel read as a big flat dark slab: no hierarchy, no icons,
+// rows floating like loose pills, every edge glued to the screen. This is a
+// floating CARD with an inset-grouped list, which is the shape every serious
+// settings UI converges on:
 //
 //  - THE CARD FLOATS. It docks to the right edge but keeps breathing room
 //    (10pt clear of the notch, top and bottom), rounded on ALL corners, a
 //    bright top hairline (light catching the edge), and a deep shadow — a
-//    surface lifted off the video, not a wall bolted to it.
+//    surface lifted off the video, not a wall bolted to it. The base is a
+//    near-black OLED glass (slightly translucent, with a quiet top-left sheen
+//    and a directional backdrop) so the frame still reads behind it without
+//    washing out the rows.
 //  - ROWS LIVE IN GROUPS. One rounded container per group, hairline dividers
-//    between rows, a micro-caps label above it. The root view groups by
-//    domain ("Playback", "Subtitles"); every row carries its value on the
-//    right. This is what makes five rows glanceable instead of a wall.
+//    between rows, a micro-caps label with a trailing rule above it. The root
+//    view groups by domain ("Playback", "Subtitles"); every row carries its
+//    value on the right. This is what makes five rows glanceable instead of a
+//    wall.
 //  - ICONS, IN TILES. Each root row opens with its icon in a soft rounded
 //    tile — the scannability that was missing.
+//  - TOUCH ANSWERS BACK. Header buttons, rows and speed chips dip on press
+//    with a short spring; chips and segments lift into a white plate when
+//    chosen; the selection band is an inset pill with a white spine that
+//    slides between rows. Every press has a visible, immediate receipt.
 //  - The content is still the YouTube-style DRILL-IN: the panel opens on the
 //    root list, a tap slides that section in over it, the header's back
 //    chevron returns. The bottom-bar trigger chips open the panel directly
@@ -49,9 +58,11 @@
 // Expo-Go-safe: no gesture-handler, no blur — scrim only, per the house rule.
 
 import { memo, useCallback, useEffect, useRef, type ReactNode } from 'react';
+import { LinearGradient } from 'expo-linear-gradient';
 import Animated, {
   Easing,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withDelay,
   withSpring,
@@ -129,8 +140,8 @@ const ENTER_SPRING = { damping: 24, stiffness: 300, mass: 0.9 };
 const BAND_SPRING = { damping: 26, stiffness: 380, mass: 0.8 };
 const CHECK_SPRING = { damping: 16, stiffness: 320, mass: 0.6 };
 
-/** Mount-time stagger: row i waits i*35ms, capped so long lists never crawl. */
-const stagger = (index: number) => Math.min(index * 35, 245);
+/** Mount-time stagger: row i waits i*28ms, capped so long lists never crawl. */
+const stagger = (index: number) => Math.min(index * 28, 224);
 
 /** Icons for the root drill-in rows, keyed by row key. */
 const ROOT_ICONS: Record<
@@ -146,6 +157,26 @@ const ROOT_ICONS: Record<
 };
 
 /**
+ * A TACTILE PRESS. One shared held-value plus handlers, so a row, chip or
+ * button can combine its own motion (entrance, selection lift) with the press
+ * dip in a single transform — assigning two animated `transform` styles in an
+ * array would replace the first one instead of composing them. Under reduce
+ * motion the value stays at rest: the state change still happens, the bounce
+ * does not.
+ */
+function useTactilePress() {
+  const reduced = useReducedMotion();
+  const held = useSharedValue(0);
+  const onPressIn = useCallback(() => {
+    if (!reduced) held.value = withTiming(1, { duration: 90, easing: Easing.out(Easing.quad) });
+  }, [held, reduced]);
+  const onPressOut = useCallback(() => {
+    if (!reduced) held.value = withSpring(0, { damping: 18, stiffness: 320, mass: 0.6 });
+  }, [held, reduced]);
+  return { held, onPressIn, onPressOut };
+}
+
+/**
  * The one shared entrance every animated child rides. Runs ONCE per mount —
  * rows are keyed, so prop updates re-render but never replay the stagger.
  *
@@ -154,20 +185,22 @@ const ROOT_ICONS: Record<
  * state is `opacity: 0` turns any animation hiccup into a card that draws
  * with nothing inside it. A translate-lift at full opacity can only ever
  * look slightly different, never MISSING — if the animation never runs the
- * rows just sit 10pt low, still readable.
+ * rows just sit a few points low, still readable.
  */
 function useEnter(index: number) {
+  const reduced = useReducedMotion();
   const enter = useSharedValue(0);
   useEffect(() => {
+    if (reduced) {
+      enter.value = 1;
+      return;
+    }
     enter.value = withDelay(
       stagger(index),
       withTiming(1, { duration: 220, easing: Easing.out(Easing.cubic) })
     );
-  }, [enter, index]);
-  const style = useAnimatedStyle(() => ({
-    transform: [{ translateY: (1 - enter.value) * 10 }],
-  }));
-  return style;
+  }, [enter, index, reduced]);
+  return enter;
 }
 
 const SheetRow = memo(function SheetRow({
@@ -189,7 +222,14 @@ const SheetRow = memo(function SheetRow({
   /** Draw the icon tile (root drill-in rows only). */
   showIcon?: boolean;
 }) {
-  const enterStyle = useEnter(index);
+  const enter = useEnter(index);
+  const { held, onPressIn, onPressOut } = useTactilePress();
+  const motion = useAnimatedStyle(() => ({
+    transform: [
+      { translateY: (1 - enter.value) * 10 },
+      { scale: 1 - held.value * 0.015 },
+    ],
+  }));
   // Starts at 0 unconditionally so the check POPS (spring from 0) on mount for
   // already-selected rows — a static checkmark reads as dead chrome.
   const check = useSharedValue(0);
@@ -206,11 +246,12 @@ const SheetRow = memo(function SheetRow({
   const icon = showIcon ? ROOT_ICONS[row.key] : undefined;
 
   return (
-    // The wrapper carries the stagger AND the layout report: `onLayout` here
-    // reads y relative to the group container — exactly the space the
-    // selection band is positioned in (the Pressable inside would report y=0).
+    // The wrapper carries the stagger, tactile dip AND the layout report:
+    // `onLayout` here reads y relative to the group container — exactly the
+    // space the selection band is positioned in (the Pressable inside would
+    // report y=0).
     <Animated.View
-      style={enterStyle}
+      style={motion}
       onLayout={(e) =>
         onMeasure(row.key, e.nativeEvent.layout.y, e.nativeEvent.layout.height)
       }
@@ -221,6 +262,8 @@ const SheetRow = memo(function SheetRow({
           if (navigates && row.to) onNavigate(row.to);
           else onPick(row.key);
         }}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
         disabled={row.disabled}
         accessibilityRole={navigates ? 'button' : 'menuitem'}
         accessibilityState={{ selected: !!row.selected, disabled: !!row.disabled }}
@@ -234,7 +277,12 @@ const SheetRow = memo(function SheetRow({
       >
         {icon ? (
           <View style={styles.iconTile}>
-            <AppIcon name={icon} size={17} color="#fff" strokeWidth={2.1} />
+            <AppIcon
+              name={icon}
+              size={16}
+              color="rgba(255,255,255,0.92)"
+              strokeWidth={2.1}
+            />
           </View>
         ) : null}
         <Text
@@ -262,7 +310,7 @@ const SheetRow = memo(function SheetRow({
           // resolve is out. (5 Dec)
           <ActivityIndicator size="small" color="rgba(255,255,255,0.66)" />
         ) : navigates ? (
-          <AppIcon name="chevron" size={16} color="rgba(255,255,255,0.4)" strokeWidth={2.25} />
+          <AppIcon name="chevron" size={16} color="rgba(255,255,255,0.38)" strokeWidth={2.25} />
         ) : row.selected ? (
           <Animated.View style={checkStyle}>
             <AppIcon name="check" size={16} color="#fff" strokeWidth={2.75} />
@@ -282,28 +330,35 @@ const SpeedChip = memo(function SpeedChip({
   index: number;
   onPick: (key: string) => void;
 }) {
-  const enterStyle = useEnter(index);
+  const enter = useEnter(index);
+  const { held, onPressIn, onPressOut } = useTactilePress();
   const sel = useSharedValue(0);
   useEffect(() => {
     sel.value = row.selected
       ? withSpring(1, CHECK_SPRING)
       : withTiming(0, { duration: 130 });
   }, [sel, row.selected]);
-  // The selected chip lifts slightly — a filled chip at 1.06× reads as
+  // The selected chip lifts slightly — a filled chip at 1.04× reads as
   // "pressed in and live", and the spring gives the tap a tactile settle.
+  // The press dip composes into the same transform so the two never fight.
   const lift = useAnimatedStyle(() => ({
-    transform: [{ scale: 1 + sel.value * 0.06 }],
+    transform: [
+      { translateY: (1 - enter.value) * 10 },
+      { scale: 1 + sel.value * 0.04 - held.value * 0.03 },
+    ],
   }));
 
   return (
-    // The wrapper carries the two animated styles: Pressable's style callback
+    // The wrapper carries the combined motion: Pressable's style callback
     // does not accept Reanimated handles, so the motion lives on the parent
     // View and the press/selection paints stay plain.
-    <Animated.View style={[enterStyle, lift, styles.chipCell]}>
+    <Animated.View style={[lift, styles.chipCell]}>
       <Pressable
         onPress={() => {
           if (!row.disabled) onPick(row.key);
         }}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
         disabled={row.disabled}
         accessibilityRole="radio"
         accessibilityState={{ selected: !!row.selected, disabled: !!row.disabled }}
@@ -335,6 +390,39 @@ const SpeedChip = memo(function SpeedChip({
  * purpose (see `components/ui/settings.tsx`): two targets for one value is how
  * a tap toggles twice.
  */
+const HeaderButton = memo(function HeaderButton({
+  icon,
+  label,
+  onPress,
+}: {
+  icon: 'back' | 'close';
+  label: string;
+  onPress: () => void;
+}) {
+  const { held, onPressIn, onPressOut } = useTactilePress();
+  const motion = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - held.value * 0.06 }],
+  }));
+  return (
+    <Animated.View style={motion}>
+      <Pressable
+        onPress={onPress}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        style={({ pressed }) => [
+          styles.headerBtn,
+          pressed ? styles.headerBtnPressed : null,
+        ]}
+      >
+        <AppIcon name={icon} size={18} color="rgba(255,255,255,0.92)" strokeWidth={2.25} />
+      </Pressable>
+    </Animated.View>
+  );
+});
+
 function ToggleRow({
   label,
   hint,
@@ -348,28 +436,36 @@ function ToggleRow({
   onChange: (v: boolean) => void;
   divider?: boolean;
 }) {
+  const { held, onPressIn, onPressOut } = useTactilePress();
+  const motion = useAnimatedStyle(() => ({
+    transform: [{ scale: 1 - held.value * 0.012 }],
+  }));
   return (
-    <Pressable
-      onPress={() => onChange(!value)}
-      accessibilityRole="switch"
-      accessibilityState={{ checked: value }}
-      accessibilityLabel={hint ? `${label}. ${hint}` : label}
-      style={({ pressed }) => [
-        styles.item,
-        divider ? styles.itemDivider : null,
-        pressed ? styles.itemPressed : null,
-      ]}
-    >
-      <View style={styles.toggleText}>
-        <Text style={styles.itemLabel} numberOfLines={1}>
-          {label}
-        </Text>
-        <Text style={styles.toggleHint} numberOfLines={2}>
-          {hint}
-        </Text>
-      </View>
-      <SettingToggle value={value} />
-    </Pressable>
+    <Animated.View style={motion}>
+      <Pressable
+        onPress={() => onChange(!value)}
+        onPressIn={onPressIn}
+        onPressOut={onPressOut}
+        accessibilityRole="switch"
+        accessibilityState={{ checked: value }}
+        accessibilityLabel={hint ? `${label}. ${hint}` : label}
+        style={({ pressed }) => [
+          styles.item,
+          divider ? styles.itemDivider : null,
+          pressed ? styles.itemPressed : null,
+        ]}
+      >
+        <View style={styles.toggleText}>
+          <Text style={styles.itemLabel} numberOfLines={1}>
+            {label}
+          </Text>
+          <Text style={styles.toggleHint} numberOfLines={2}>
+            {hint}
+          </Text>
+        </View>
+        <SettingToggle value={value} />
+      </Pressable>
+    </Animated.View>
   );
 }
 
@@ -383,7 +479,12 @@ function Group({
 }) {
   return (
     <View style={styles.groupWrap}>
-      {label ? <Text style={styles.groupLabel}>{label}</Text> : null}
+      {label ? (
+        <View style={styles.groupLabelRow}>
+          <Text style={styles.groupLabel}>{label}</Text>
+          <View style={styles.groupLabelRule} />
+        </View>
+      ) : null}
       <View style={styles.group}>{children}</View>
     </View>
   );
@@ -634,9 +735,9 @@ export const SettingsPanel = memo(function SettingsPanel({
   }, [selectedKey, applySelection]);
 
   const bandAnim = useAnimatedStyle(() => ({
-    opacity: bandOn.value * 0.92,
-    top: bandY.value,
-    height: bandH.value,
+    opacity: bandOn.value,
+    top: bandY.value + 4,
+    height: Math.max(0, bandH.value - 8),
   }));
 
   // Drill-in motion: every view change re-runs a short slide so moving
@@ -694,6 +795,15 @@ export const SettingsPanel = memo(function SettingsPanel({
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents={visible ? 'auto' : 'none'}>
       <Animated.View style={[styles.backdrop, backdropAnim]}>
+        {/* Directional scrim: lifts on the left where the video is still
+            watched, settles darker under the card on the right. */}
+        <LinearGradient
+          colors={['rgba(0,0,0,0.26)', 'rgba(0,0,0,0.62)']}
+          start={{ x: 0, y: 0 }}
+          end={{ x: 1, y: 0 }}
+          style={StyleSheet.absoluteFill}
+          pointerEvents="none"
+        />
         <Pressable
           style={StyleSheet.absoluteFill}
           onPress={beginExit}
@@ -714,32 +824,31 @@ export const SettingsPanel = memo(function SettingsPanel({
             },
           ]}
         >
+          {/* OLED SHEEN: a barely-there top-left light and a darker lower
+              edge, drawn behind the content. The panel base stays slightly
+              translucent so the frame reads through; this layer just gives
+              the near-black some depth instead of a flat fill. */}
+          <LinearGradient
+            colors={['rgba(255,255,255,0.055)', 'rgba(255,255,255,0.012)', 'rgba(0,0,0,0.14)']}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.panelSheen}
+            pointerEvents="none"
+          />
           <View style={styles.header} {...pan.panHandlers}>
             {shown.view !== 'root' ? (
-              <Pressable
+              <HeaderButton
+                icon="back"
+                label="Back to settings"
                 onPress={() => shown.onNavigate('root')}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel="Back to settings"
-                style={styles.headerBtn}
-              >
-                <AppIcon name="back" size={19} color="rgba(255,255,255,0.9)" strokeWidth={2.25} />
-              </Pressable>
+              />
             ) : (
               <View style={[styles.headerBtn, styles.headerBtnGhost]} />
             )}
             <Text style={styles.title} numberOfLines={1}>
               {shown.title}
             </Text>
-            <Pressable
-              onPress={beginExit}
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel="Close settings"
-              style={styles.headerBtn}
-            >
-              <AppIcon name="close" size={19} color="rgba(255,255,255,0.9)" strokeWidth={2.25} />
-            </Pressable>
+            <HeaderButton icon="close" label="Close settings" onPress={beginExit} />
           </View>
 
           <Animated.View style={[styles.body, drillAnim]}>
@@ -1052,7 +1161,9 @@ export const SettingsPanel = memo(function SettingsPanel({
                 scrollEventThrottle={16}
               >
                 <Group>
-                  <Animated.View style={[styles.band, bandAnim]} pointerEvents="none" />
+                  <Animated.View style={[styles.band, bandAnim]} pointerEvents="none">
+                    <View style={styles.bandSpine} />
+                  </Animated.View>
                   {listRows.map((row, i) => (
                     <SheetRow
                       key={row.key}
@@ -1077,20 +1188,21 @@ export const SettingsPanel = memo(function SettingsPanel({
 const styles = StyleSheet.create({
   backdrop: {
     ...StyleSheet.absoluteFill,
-    backgroundColor: 'rgba(0,0,0,0.55)',
   },
-  // A floating card: rounded on ALL corners, ~10pt clear of the screen edges
-  // (the insets are applied at the mount site), deep shadow, and a bright top
-  // hairline that reads as light catching the top edge.
+  // A floating OLED-glass card: rounded on ALL corners, ~10pt clear of the
+  // screen edges (the insets are applied at the mount site), deep shadow, and
+  // a bright top hairline that reads as light catching the top edge. The base
+  // is a near-black translucent surface so the video stays faintly present
+  // behind it, the same idea as the held-speed pill, without washing the rows.
   //
-  // ⚠️ NO `overflow: 'hidden'`, NO `elevation`, OPAQUE background. This exact
+  // ⚠️ NO `overflow: 'hidden'`, NO `elevation`, and NO blur. This exact
   // combination shipped twice with EMPTY cards on device (the two "not
   // looking good" verdicts were both this): Android clips an elevated,
   // overflow-hidden, rounded, translucent view's CHILDREN to the elevation
   // outline and culls them — the card draws, everything inside vanishes. The
-  // episode panel (which always had content) uses none of the four. Nothing
-  // here needs the clip: children are inset ≥10pt from every edge, and the
-  // group boxes clip themselves. iOS shadow props stay (no-ops on Android).
+  // episode panel uses none of those either. Nothing here needs the clip:
+  // children are inset ≥10pt from every edge, and the group boxes clip
+  // themselves. iOS shadow props stay (no-ops on Android).
   panel: {
     position: 'absolute',
     // THE ANCHOR — without this the card is unanchored and Yoga seats it at
@@ -1099,47 +1211,64 @@ const styles = StyleSheet.create({
     // pinned here: margin then pushes it 10pt clear of the edge it is
     // anchored to, which is the floating gap.
     right: 0,
-    backgroundColor: '#0E0E14',
+    backgroundColor: 'rgba(7,7,11,0.9)',
     borderRadius: 26,
     borderWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255,255,255,0.24)',
+    borderTopColor: 'rgba(255,255,255,0.26)',
     borderLeftColor: 'rgba(255,255,255,0.14)',
     borderRightColor: 'rgba(255,255,255,0.14)',
     borderBottomColor: 'rgba(255,255,255,0.1)',
     shadowColor: '#000',
-    shadowOffset: { width: -6, height: 14 },
-    shadowOpacity: 0.55,
-    shadowRadius: 34,
+    shadowOffset: { width: -8, height: 14 },
+    shadowOpacity: 0.6,
+    shadowRadius: 36,
+  },
+  // The sheen is a sibling layer behind the content, matching the card radius.
+  // It is not clipped by the parent (see the empty-card warning above).
+  panelSheen: {
+    ...StyleSheet.absoluteFill,
+    borderRadius: 26,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
+    gap: 8,
+    paddingHorizontal: 12,
     paddingTop: 10,
-    paddingBottom: 8,
-    minHeight: 54,
+    paddingBottom: 10,
+    minHeight: 56,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.075)',
   },
+  // A rounded square, matching the player chrome's utility-button shape. The
+  // circle stays reserved for transport; a settings button is not transport.
   headerBtn: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 36,
+    height: 36,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.11)',
+  },
+  headerBtnPressed: {
+    backgroundColor: 'rgba(255,255,255,0.15)',
+    borderColor: 'rgba(255,255,255,0.2)',
   },
   // The root view has no back to go to — the slot stays so the title holds
   // its place between two equal buttons.
   headerBtnGhost: {
     backgroundColor: 'transparent',
+    borderColor: 'transparent',
   },
   title: {
     flex: 1,
-    color: '#fff',
+    color: 'rgba(255,255,255,0.96)',
     fontFamily: font.semibold,
     fontSize: 16,
     lineHeight: 21,
-    letterSpacing: 0.2,
+    letterSpacing: 0.25,
     textAlign: 'center',
   },
   body: {
@@ -1158,54 +1287,82 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   content: {
-    paddingHorizontal: 12,
-    paddingTop: 4,
-    paddingBottom: 16,
-    gap: 14,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 18,
+    gap: 16,
   },
   groupWrap: {
     gap: 8,
   },
+  groupLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 8,
+  },
   groupLabel: {
-    color: 'rgba(255,255,255,0.45)',
+    color: 'rgba(255,255,255,0.42)',
     fontFamily: font.semibold,
-    fontSize: 11,
+    fontSize: 10,
     lineHeight: 14,
-    letterSpacing: 1.4,
+    letterSpacing: 1.5,
     textTransform: 'uppercase',
-    paddingHorizontal: 6,
+  },
+  groupLabelRule: {
+    flex: 1,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255,255,255,0.1)',
   },
   // One rounded surface per group; rows live INSIDE it with dividers, which
-  // is what makes a list of five look organised instead of scattered.
+  // is what makes a list of five look organised instead of scattered. The
+  // hairline edge keeps the card defined over bright and dark video frames.
   group: {
     borderRadius: 18,
-    backgroundColor: 'rgba(255,255,255,0.055)',
+    backgroundColor: 'rgba(255,255,255,0.045)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.075)',
     overflow: 'hidden',
   },
-  // The selection band — one surface that slides behind whichever row is
-  // selected, inside its group's box.
+  // The selection band — an inset pill that slides behind whichever row is
+  // selected. The white spine on its leading edge turns "a lighter row" into
+  // "the row the highlight is ON" without relying on the fill alone.
   band: {
     position: 'absolute',
-    left: 0,
-    right: 0,
-    backgroundColor: 'rgba(255,255,255,0.12)',
+    left: 4,
+    right: 4,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+  },
+  bandSpine: {
+    position: 'absolute',
+    left: 3,
+    top: 10,
+    bottom: 10,
+    width: 2.5,
+    borderRadius: 2,
+    backgroundColor: '#fff',
   },
   item: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     height: 56,
-    paddingHorizontal: 12,
+    // 18 rather than 16: the selection spine sits at x≈7, so the label keeps
+    // a comfortable ~8pt breathing gap instead of hugging the white strip.
+    paddingHorizontal: 18,
   },
   itemDivider: {
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255,255,255,0.06)',
+    borderBottomColor: 'rgba(255,255,255,0.055)',
   },
   itemSelected: {
     backgroundColor: 'transparent',
   },
   itemPressed: {
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    backgroundColor: 'rgba(255,255,255,0.07)',
   },
   itemDisabled: {
     opacity: 0.4,
@@ -1216,7 +1373,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.09)',
+    backgroundColor: 'rgba(255,255,255,0.07)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.1)',
   },
   itemLabel: {
     flexShrink: 1,
@@ -1232,7 +1391,7 @@ const styles = StyleSheet.create({
   },
   toggleText: { flex: 1, minWidth: 0, gap: 2 },
   toggleHint: {
-    color: 'rgba(255,255,255,0.45)',
+    color: 'rgba(255,255,255,0.46)',
     fontFamily: font.regular,
     fontSize: 12,
     lineHeight: 16,
@@ -1242,22 +1401,23 @@ const styles = StyleSheet.create({
     fontFamily: font.regular,
     fontSize: 11,
     lineHeight: 15,
-    paddingHorizontal: 6,
+    paddingHorizontal: 8,
   },
   itemHint: {
     flexShrink: 1,
-    color: 'rgba(255,255,255,0.45)',
+    color: 'rgba(255,255,255,0.48)',
     fontFamily: font.regular,
     fontSize: 12,
     lineHeight: 16,
     maxWidth: '46%',
     textAlign: 'right',
+    fontVariant: ['tabular-nums'],
   },
   disabled: {
     opacity: 0.4,
   },
   chipWrap: {
-    padding: 10,
+    padding: 12,
     gap: 10,
   },
   chipRow: {
@@ -1272,53 +1432,70 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: 'rgba(255,255,255,0.065)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.11)',
   },
   chipSelected: {
     backgroundColor: '#fff',
+    borderColor: '#fff',
+    shadowColor: '#fff',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.22,
+    shadowRadius: 10,
   },
   chipPressed: {
-    opacity: 0.8,
+    opacity: 0.82,
   },
   chipLabel: {
     color: 'rgba(255,255,255,0.9)',
     fontFamily: font.medium,
     fontSize: 14,
     lineHeight: 18,
+    letterSpacing: 0.1,
+    fontVariant: ['tabular-nums'],
   },
   chipLabelSelected: {
-    color: '#101014',
+    color: '#0B0C12',
     fontFamily: font.semibold,
   },
   padBox: {
     padding: 12,
     gap: 10,
   },
+  // The segment track is a recessed well, not another pill: the white selected
+  // tile then reads as sitting IN the control instead of floating beside it.
   segRow: {
     flexDirection: 'row',
-    gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    gap: 4,
+    backgroundColor: 'rgba(0,0,0,0.22)',
     borderRadius: 14,
-    padding: 5,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.08)',
+    padding: 4,
   },
   seg: {
     flex: 1,
-    height: 40,
+    height: 44,
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   segSelected: {
     backgroundColor: '#fff',
+    shadowColor: '#fff',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
   },
   segLabel: {
-    color: 'rgba(255,255,255,0.7)',
+    color: 'rgba(255,255,255,0.68)',
     fontFamily: font.medium,
     fontSize: 13,
     lineHeight: 17,
   },
   segLabelSelected: {
-    color: '#101014',
+    color: '#0B0C12',
     fontFamily: font.semibold,
   },
   sliderBlock: {
@@ -1344,21 +1521,23 @@ const styles = StyleSheet.create({
   // correction, not an action, and it must not compete with the slider it sits
   // above.
   resetBtn: {
-    paddingHorizontal: 10,
-    height: 24,
-    borderRadius: 12,
+    paddingHorizontal: 12,
+    height: 26,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: 'rgba(255,255,255,0.09)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
   },
   resetLabel: {
-    color: 'rgba(255,255,255,0.85)',
+    color: 'rgba(255,255,255,0.88)',
     fontFamily: font.semibold,
     fontSize: 11,
     lineHeight: 14,
   },
   syncHint: {
-    color: 'rgba(255,255,255,0.45)',
+    color: 'rgba(255,255,255,0.44)',
     fontFamily: font.regular,
     fontSize: 11,
     lineHeight: 15,

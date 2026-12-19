@@ -178,7 +178,7 @@ async function main() {
     reply = { kind: 'json', status: 200, body: { data: { ok: true } } };
   }
 
-  // --- the 401 message ----------------------------------------------------
+  // --- the auth-expired message -------------------------------------------
   // Kept deliberately across the move: it is the sentence that sends someone to
   // re-login. The generic status text would say "AniList error (401)".
   {
@@ -191,6 +191,45 @@ async function main() {
       msg
     );
     check('isAuthError recognises it', isAuthError(Object.assign(new Error('x'), { status: 401 })));
+    reply = { kind: 'json', status: 200, body: { data: { ok: true } } };
+  }
+
+  // --- AniList's REAL invalid-token response: HTTP 400 ---------------------
+  // Observed live: `POST graphql.anilist.co` with a revoked bearer returns
+  // `400 {"data":null,"errors":[{"message":"Invalid token","status":400}]}`.
+  // Checking only 401 left a password-changed session showing a red
+  // "AniList error (400)" instead of the sign-in gate.
+  {
+    const g = await freshGql();
+    reply = {
+      kind: 'json',
+      status: 400,
+      body: { data: null, errors: [{ message: 'Invalid token', status: 400 }] },
+    };
+    let caught: unknown;
+    try {
+      await authedQuery('BAD', DOC);
+    } catch (e) {
+      caught = e;
+    }
+    check(
+      'a 400 Invalid token says "log in again"',
+      caught instanceof Error && caught.message === 'AniList session expired — log in again',
+      caught instanceof Error ? caught.message : String(caught)
+    );
+    check('…and stays recognisable as an auth error', isAuthError(caught));
+
+    reply = {
+      kind: 'json',
+      status: 400,
+      body: { data: null, errors: [{ message: 'Validation error', status: 400 }] },
+    };
+    const plainMsg = await failure(authedQuery('BAD', DOC));
+    check(
+      'an ordinary 400 is NOT mistaken for an auth error',
+      /AniList error \(400\)/.test(plainMsg),
+      plainMsg
+    );
     reply = { kind: 'json', status: 200, body: { data: { ok: true } } };
   }
 

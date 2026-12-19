@@ -47,6 +47,7 @@ import {
   type MediaListEntry,
   type ProfileData,
 } from '@/lib/anilist/lists';
+import { isAuthError } from '@/lib/net/gql';
 import { useUserId } from '@/lib/auth/session';
 import { qk } from './keys';
 
@@ -85,6 +86,8 @@ export function useProfile(): {
   profile: ProfileData | null | undefined;
   loading: boolean;
   error: string | null;
+  /** True while the error is a rejected token rather than a network failure. */
+  expired: boolean;
   refetch: () => void;
 } {
   const userId = useUserId();
@@ -110,6 +113,7 @@ export function useProfile(): {
     // screen that flickers at a signed-in user on a cold open.
     loading: query.isPending,
     error: query.error ? (query.error as Error).message : null,
+    expired: query.error ? isAuthError(query.error) : false,
     refetch: () => void query.refetch(),
   };
 }

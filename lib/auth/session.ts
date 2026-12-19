@@ -28,7 +28,14 @@ import { getUserId } from '@/lib/anilist/auth';
 
 export type SessionState = number | null | undefined;
 
-let userId: SessionState;
+interface SessionSnapshot {
+  userId: SessionState;
+  /** True when the last transition was a rejected token, not a deliberate sign-out. */
+  expired: boolean;
+}
+
+const SERVER_SNAPSHOT: SessionSnapshot = { userId: undefined, expired: false };
+let snapshot: SessionSnapshot = SERVER_SNAPSHOT;
 const listeners = new Set<() => void>();
 
 function emit(): void {
@@ -42,13 +49,21 @@ function subscribe(fn: () => void): () => void {
   };
 }
 
-function getSnapshot(): SessionState {
-  return userId;
+function getUserIdSnapshot(): SessionState {
+  return snapshot.userId;
+}
+
+function getExpiredSnapshot(): boolean {
+  return snapshot.expired;
 }
 
 /** Nothing is known during SSR and before the first read, same as the other stores. */
-function getServerSnapshot(): SessionState {
-  return undefined;
+function getServerUserId(): SessionState {
+  return SERVER_SNAPSHOT.userId;
+}
+
+function getServerExpired(): boolean {
+  return SERVER_SNAPSHOT.expired;
 }
 
 /**
@@ -58,7 +73,18 @@ function getServerSnapshot(): SessionState {
  * must handle it — see the note on `SessionState`.
  */
 export function useUserId(): SessionState {
-  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  return useSyncExternalStore(subscribe, getUserIdSnapshot, getServerUserId);
+}
+
+/**
+ * Whether the account was just dropped because AniList rejected its token.
+ *
+ * Kept separate from `userId` so the sign-in gate can explain WHY it appeared.
+ * A manual sign-out resets this to false; a rejected token sets it true until the
+ * next sign-in or a cold read.
+ */
+export function useSessionExpired(): boolean {
+  return useSyncExternalStore(subscribe, getExpiredSnapshot, getServerExpired);
 }
 
 /**
@@ -69,10 +95,17 @@ export function useUserId(): SessionState {
  * just received a viewer's id or just deleted the token — so making it wait for
  * another round-trip to discover what it already has would delay the UI by
  * however long the keychain takes, for no information.
+ *
+ * `{ expired: true }` is only meaningful with `next === null`, and marks the
+ * transition as a rejected token rather than a deliberate sign-out.
  */
-export function setUserId(next: number | null): void {
-  if (userId === next) return;
-  userId = next;
+export function setUserId(
+  next: number | null,
+  options: { expired?: boolean } = {}
+): void {
+  const expired = next === null && options.expired === true;
+  if (snapshot.userId === next && snapshot.expired === expired) return;
+  snapshot = { userId: next, expired };
   emit();
 }
 

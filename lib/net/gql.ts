@@ -178,6 +178,8 @@ export interface GqlError extends Error {
   retryAfterMs?: number;
   /** HTTP status, when there was a response at all. */
   status?: number;
+  /** The request was rejected because its bearer token is invalid/expired. */
+  auth?: boolean;
 }
 
 /** A refusal for quota, narrowed to the one field the retry loop reads. */
@@ -194,10 +196,41 @@ function rateLimited(ms: number): GqlError & RateLimited {
   return e;
 }
 
-function statusError(status: number, body?: string): GqlError {
+function statusError(status: number, body?: string, auth = false): GqlError {
   const e = new Error(`AniList error (${status})${body ? `: ${body}` : ''}`) as GqlError;
   e.status = status;
+  if (auth) e.auth = true;
   return e;
+}
+
+/**
+ * Whether an HTTP failure means the bearer token is no longer accepted.
+ *
+ * AniList does NOT answer an invalid token with 401. A revoked/expired token
+ * returns HTTP 400 with `errors: [{ message: "Invalid token", status: 400 }]`
+ * in the JSON body. Checking only `status === 401` therefore let an expired
+ * session surface as "AniList error (400): …" on every authenticated screen
+ * instead of sending the user to the sign-in gate.
+ */
+function isAuthFailure(status: number, body?: string): boolean {
+  if (status === 401) return true;
+  if (!body) return false;
+  try {
+    const parsed = JSON.parse(body) as {
+      errors?: Array<{ message?: unknown; status?: unknown }>;
+    };
+    if (Array.isArray(parsed.errors)) {
+      return parsed.errors.some(
+        (entry) =>
+          entry?.status === 401 ||
+          (typeof entry?.message === 'string' &&
+            /invalid token|not authenticated|unauthori[sz]ed/i.test(entry.message))
+      );
+    }
+  } catch {
+    // Non-JSON error pages can still carry the same wording.
+  }
+  return /invalid token/i.test(body);
 }
 
 /** Tagged rather than thrown as a subclass — see above. */
@@ -231,12 +264,14 @@ function retryAfterOf(res: Response): number {
  *
  * Kept as a distinct signal because the caller's response to it is specific and
  * unrecoverable by retrying: the user has to sign in again. The generic
- * `statusError` message would say "AniList error (401)" and leave a person
+ * `statusError` message would say "AniList error (400)" and leave a person
  * guessing, so `lib/anilist/lists.ts` maps this to a sentence that tells them what
- * to do.
+ * to do. `auth` is tagged by `isAuthFailure` for AniList's 400 "Invalid token"
+ * response; the 401 check remains for plain HTTP auth failures.
  */
 export function isAuthError(e: unknown): boolean {
-  return (e as GqlError | null)?.status === 401;
+  const err = e as GqlError | null;
+  return err?.status === 401 || err?.auth === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,9 +338,11 @@ async function attempt<T>(query: string, options: GqlOptions): Promise<T> {
     }
     if (!res.ok) {
       // The body is only read for 4xx — a 5xx page is AniList's HTML error
-      // screen, and putting it in an error message helps nobody.
+      // screen, and putting it in an error message helps nobody. It is inspected
+      // in full before slicing so a JSON `Invalid token` response is recognised
+      // even when a proxy prepends text.
       const body = res.status >= 500 ? undefined : await res.text().catch(() => undefined);
-      throw statusError(res.status, body?.slice(0, 160));
+      throw statusError(res.status, body?.slice(0, 160), isAuthFailure(res.status, body));
     }
 
     const json = (await res.json()) as { data?: T };

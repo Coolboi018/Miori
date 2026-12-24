@@ -191,6 +191,16 @@ import { useNetworkStatus } from '@/lib/net/network';
  */
 const BOTTOM_BAR_H = CHROME_BOTTOM_BAR_H;
 
+/**
+ * How long a new open waits for a native prepare that is already running.
+ *
+ * `VideoModule.replaceImpl` prepares a source on the Android main thread. Two
+ * prepares overlapping was the freeze/crash shape v1.1.1 guarded against; the
+ * gate waits for the previous `replaceAsync` to settle, and the cap keeps a
+ * hung native call from owning the next open forever.
+ */
+const PREPARE_GATE_MS = 4_000;
+
 
 // THE SOURCE-KIND AND ROUTE RULES now live in `lib/player/source.ts`.
 //
@@ -1778,6 +1788,32 @@ const applyResumePosition = useCallback((resumeAt: number) => {
    * after this clears.
    */
   const openInFlightRef = useRef(false);
+  /**
+   * ONE NATIVE PREPARE AT A TIME (restored in v1.1.3).
+   *
+   * v1.1.1 awaited the previous `replaceAsync` before issuing the next one
+   * (`waitForPrepare`, capped by `PREPARE_GATE_MS`). The v1.1.2 player rewrite
+   * dropped that gate, so a quality or source pick during a buffering stream
+   * or a slow open issued a second native prepare into the first one. That is
+   * the documented main-thread freeze/crash class this app already
+   * root-caused twice. Every replace goes through this gate now.
+   */
+  const prepareBusyRef = useRef(false);
+  const prepareGateRef = useRef<Promise<void>>(Promise.resolve());
+  const waitForPrepare = useCallback(async () => {
+    if (!prepareBusyRef.current) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        prepareGateRef.current,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, PREPARE_GATE_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }, []);
   /**
    * THE SWITCH GATE — `mediaSwitchRef` fences WRITES, this fences TOUCHES.
    *
@@ -3444,6 +3480,13 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     // describes the moment this item is prepared rather than some earlier one.
     const stallRecent =
       lastStallAtRef.current !== 0 && Date.now() - lastStallAtRef.current < 120_000;
+    // A REPLACE OF AN ATTACHED ITEM NEVER TAKES THE DISK CACHE EITHER. The
+    // cache lock is held by whatever segment the item being replaced is still
+    // fetching — which, on a slow or buffering connection, is almost always.
+    // `stallRecent` only covers a stream the health monitor already wrote off;
+    // a merely buffering one holds the same lock. So only the FIRST open of
+    // this screen (nothing attached yet, nothing downloading) uses the cache.
+    const hadOpened = openedSourceRef.current !== null;
 
     const source: VideoSourceObject = {
       uri: variantUrl ?? s.url,
@@ -3504,6 +3547,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         !recoveryOpenRef.current &&
         !episodeSwitch &&
         !audioSwitch &&
+        !hadOpened &&
         Platform.OS === 'android' &&
         readSetting('player.cache') !== 'off' &&
         !stallRecent,
@@ -3551,32 +3595,58 @@ const applyResumePosition = useCallback((resumeAt: number) => {
     recoveryOpenRef.current = false;
     frameWatchdogStretchRef.current = 0;
     armFrameWatchdog();
-    // Recorded BEFORE the native call: these four are what the guard at the top
-    // of this effect compares against, and a `replaceAsync` that throws must
-    // still leave the record describing what was asked for.
-    // A RE-OPEN OF THE SAME EPISODE HIDES THE TRANSPORT WITH THE REST OF THE
-    // CHROME. This is the one place that knows which item is going to the
-    // player, so the quality switch, the source switch, the reload and the
-    // reconnect cannot disagree about it.
-    setReopening(openedEpRef.current === epNum);
-    openedEpRef.current = epNum;
-    committedEpRef.current = epNum;
-    committedUrlRef.current = source.uri ?? null;
-    committedNonceRef.current = reloadNonce;
-    committedSrcRef.current = srcIndex;
-    committedSourceRef.current = s;
-    openedSourceRef.current = source;
-    // SEE `openInFlightRef`: from this instant the engine's errors belong to
-    // the item being replaced, not to this one.
-    openInFlightRef.current = true;
+    const reopening = openedEpRef.current === epNum;
     // A full open owns the frame from here: any ceiling-handoff ring belongs
     // to the item being replaced, not to the one arriving.
     cancelQualityHandoff();
-    // The stage covers the replace; this covers the moment after the stage
-    // drops while the pipeline still has not started playing.
-    setStartingPlayback(true);
-    void player
-      .replaceAsync(source)
+    void (async () => {
+      /**
+       * NEVER TWO NATIVE PREPARES AT ONCE — see `waitForPrepare`.
+       *
+       * `replaceAsync` prepares on the Android main thread. A quality pick, a
+       * source pick, a retry or a reconnect that arrives while the previous
+       * prepare is still running used to issue a second native prepare into
+       * the first — the crash class of v1.1.2. Wait it out (bounded, so a hung
+       * native call cannot own the next open) before touching the player.
+       */
+      await waitForPrepare();
+      if (cancelled) return;
+      // Recorded right BEFORE the native call: these are what the guard at the
+      // top of this effect compares against, and a cancelled run must not claim
+      // a URL it never opened.
+      // A RE-OPEN OF THE SAME EPISODE HIDES THE TRANSPORT WITH THE REST OF THE
+      // CHROME. This is the one place that knows which item is going to the
+      // player, so the quality switch, the source switch, the reload and the
+      // reconnect cannot disagree about it.
+      setReopening(reopening);
+      openedEpRef.current = epNum;
+      committedEpRef.current = epNum;
+      committedUrlRef.current = source.uri ?? null;
+      committedNonceRef.current = reloadNonce;
+      committedSrcRef.current = srcIndex;
+      committedSourceRef.current = s;
+      openedSourceRef.current = source;
+      // SEE `openInFlightRef`: from this instant the engine's errors belong to
+      // the item being replaced, not to this one.
+      openInFlightRef.current = true;
+      // The stage covers the replace; this covers the moment after the stage
+      // drops while the pipeline still has not started playing.
+      setStartingPlayback(true);
+      // Inside an async function a synchronous throw (a released native
+      // object) becomes a rejection, so the `.catch` below owns both outcomes.
+      const preparing = player.replaceAsync(source);
+      // The gate resolves on BOTH outcomes: a failed prepare is over too.
+      prepareBusyRef.current = true;
+      prepareGateRef.current = preparing.then(
+        () => {
+          prepareBusyRef.current = false;
+        },
+        () => {
+          prepareBusyRef.current = false;
+        }
+      );
+      return preparing;
+    })()
       .then(() => {
         // NOT IF A NEWER OPEN HAS SUPERSEDED THIS ONE — the fence belongs to the
         // open that is actually in flight, and `cancelled` is exactly that.
@@ -3587,7 +3657,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         // playback rate does not carry across it. This is why the assertion
         // lives next to the replace as well as in the `speed` effect — a user
         // who sets 1.25x and then changes source should still be at 1.25x.
-        player.playbackRate = effectiveRate(speedRef.current);
+        try {
+          player.playbackRate = effectiveRate(speedRef.current);
+        } catch {
+          /* the native player may already be released */
+        }
         // Restore a pending position BEFORE playing, so a reconnect (or any
         // other media replace that carried a target) does not flash the
         // episode from 0:00 and then jump. `replaceAsync` resets the playhead
@@ -3622,7 +3696,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           }
         }
         if (desiredPlayingRef.current) {
-          player.play();
+          try {
+            player.play();
+          } catch {
+            /* the native player may already be released */
+          }
           // A replace IS a seek-class freeze — the frame is gone while the new
           // media item loads, but `playing` says true from the `play()` above.
           // The centre transport owes this window the same ring the gesture
@@ -4599,12 +4677,23 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         markLoadReason(debugSnapshotRef, 'quality-reload');
         const [src, v] = key.split(':').map(Number);
         if (!Number.isFinite(src) || !Number.isFinite(v)) return;
+        // WAS THIS THE RUNG ALREADY SELECTED? Read BEFORE the pick overwrites
+        // it: a repeat tap is the viewer asking for that rung again ("1080p is
+        // selected but the row says now 360p"), and it must force a real load.
+        const prevSel = qualitySelRef.current;
+        const prevLabel = prevSel
+          ? (variantsRef.current[prevSel.src]?.[prevSel.v]?.label ?? null)
+          : null;
         qualitySelRef.current = { src, v };
         setQualitySel({ src, v });
         // The viewer's pick is the intent — remember it as the rung that works
         // for this show, whether or not this attempt's source is the one that
         // ends up rendering it.
         const pickedLabel = variantsRef.current[src]?.[v]?.label ?? null;
+        const sameRung =
+          prevSel != null &&
+          prevSel.src === src &&
+          (prevSel.v === v || (prevLabel != null && prevLabel === pickedLabel));
         qualityPrefRef.current = pickedLabel;
         if (pickedLabel) void saveQualityPref(animeId, pickedLabel);
         if (src === srcIndexRef.current && variantsRef.current[src]?.[0]?.separateAudio === true) {
@@ -4614,15 +4703,26 @@ const applyResumePosition = useCallback((resumeAt: number) => {
           // you pick a quality — the picture simply re-seats itself.
           try {
             const nextCap = capFor(variantsRef.current[src]?.[v]);
-            markLoadReason(debugSnapshotRef, 'quality-ceiling');
+            markLoadReason(debugSnapshotRef, sameRung ? 'quality-retry' : 'quality-ceiling');
             const changed =
               (player.maxResolution?.height ?? null) !== (nextCap?.height ?? null);
             player.maxResolution = nextCap;
-            if (changed) beginQualityHandoff();
+            if (sameRung) {
+              /**
+               * TAPPING THE SELECTED RUNG FORCES IT TO LOAD AGAIN. The ceiling
+               * is already written, so the gapless path alone would do nothing
+               * — the viewer pressed 1080p because the row says `now 360p` and
+               * wants it re-tried. A reload nonce re-opens the master under
+               * the same cap (one replace, through the prepare gate), so the
+               * decoder picks its track fresh.
+               */
+              pendingSeek.current = at;
+              setReloadNonce((n) => n + 1);
+            } else if (changed) beginQualityHandoff();
           } catch {
             /* the native player may already be released */
           }
-          pendingSeek.current = null;
+          if (!sameRung) pendingSeek.current = null;
         } else if (src !== srcIndexRef.current) {
           pendingSeek.current = at;
           markLoadReason(debugSnapshotRef, 'quality-source');
@@ -6434,17 +6534,35 @@ const applyResumePosition = useCallback((resumeAt: number) => {
         if ((player.status === 'error' || player.status === 'idle') && opened) {
           const cap = player.maxResolution;
           if (at > 0) pendingSeek.current = at;
-          // SEE `openInFlightRef`: the outgoing item's teardown error is not a
-          // verdict on the same item we are quietly re-preparing.
-          openInFlightRef.current = true;
           // Keep the ring up across the handoff: `offlineWaiting` was just
           // cleared, and the native `statusChange → loading` event lands a
           // render or two later.
           seekIssuedAtRef.current = Date.now();
           setSeekPending(true);
           markLoadReason(debugSnapshotRef, 'reconnect-resume');
-          void player
-            .replaceAsync({ ...opened, useCaching: false })
+          void (async () => {
+            // NEVER INTO A RUNNING PREPARE — see `waitForPrepare`.
+            await waitForPrepare();
+            if (!mountedRef.current || offlineRef.current || mediaSwitchRef.current) {
+              setSeekPending(false);
+              return;
+            }
+            if (openedSourceRef.current !== opened) return;
+            // SEE `openInFlightRef`: the outgoing item's teardown error is not a
+            // verdict on the same item we are quietly re-preparing.
+            openInFlightRef.current = true;
+            const preparing = player.replaceAsync({ ...opened, useCaching: false });
+            prepareBusyRef.current = true;
+            prepareGateRef.current = preparing.then(
+              () => {
+                prepareBusyRef.current = false;
+              },
+              () => {
+                prepareBusyRef.current = false;
+              }
+            );
+            return preparing;
+          })()
             .then(() => {
               // A newer open took the player while this prepare was in flight;
               // it owns `openInFlightRef`, the playhead and the rate now.
@@ -6458,7 +6576,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
               }
               // A replace resets native playback rate, just as the main open
               // path above documents.
-              player.playbackRate = effectiveRate(speedRef.current);
+              try {
+                player.playbackRate = effectiveRate(speedRef.current);
+              } catch {
+                /* the player may already be released */
+              }
               const pending = pendingSeek.current;
               if (pending != null && pending > 0) {
                 sought.current = true;
@@ -6470,7 +6592,11 @@ const applyResumePosition = useCallback((resumeAt: number) => {
                 }
               }
               if (desiredPlayingRef.current) {
-                player.play();
+                try {
+                  player.play();
+                } catch {
+                  /* the player may already be released */
+                }
                 seekIssuedAtRef.current = Date.now();
                 setSeekPending(true);
               }
@@ -6552,7 +6678,7 @@ const applyResumePosition = useCallback((resumeAt: number) => {
       return;
     }
     if (qualityPhaseRef.current === 'failed') void gatherVariants(true);
-  }, [offline, load, readHealth, gatherVariants, player, speedRef]);
+  }, [offline, load, readHealth, gatherVariants, player, speedRef, waitForPrepare]);
 
   /**
    * `starving` is deliberately NOT here.

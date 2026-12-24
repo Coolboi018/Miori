@@ -800,7 +800,8 @@ check(
 
 check(
   'a re-open of the same episode hides the transport with the rest of the chrome',
-  /setReopening\(openedEpRef\.current === epNum\)/.test(screen) &&
+  /const reopening = openedEpRef\.current === epNum;/.test(screen) &&
+    /setReopening\(reopening\)/.test(screen) &&
     /const \[reopening, setReopening\] = useState\(false\)/.test(screen) &&
     /const transportCovered = reopening && loadStageUp;/.test(screen),
   'a quality or source change is a FETCH of the item already loaded — three transport buttons over the cover describe the item being replaced'
@@ -928,7 +929,7 @@ check(
 );
 check(
   'a paused viewer cannot be auto-resumed — the replace path asks the INTENT, not the pipeline',
-  /if \(desiredPlayingRef\.current\)\s*\{\s*player\.play\(\)/.test(screen) &&
+  /if \(desiredPlayingRef\.current\)\s*\{\s*(?:try\s*\{\s*)?player\.play\(\)/.test(screen) &&
     /desiredPlayingRef\.current = !desiredPlayingRef\.current/.test(screen),
   'the device report of 9 Nov: pause during initial buffering, the watchdog failed the healthy stream over and `play()` resumed it — the unconditional play must be gone'
 );

@@ -169,7 +169,7 @@ check(
 );
 check(
   'the startup gap after the stage drops shows the buffering ring',
-  /openInFlightRef\.current = true;[\s\S]{0,260}?setStartingPlayback\(true\);\s*void player\s*\.replaceAsync\(source\)/.test(
+  /openInFlightRef\.current = true;[\s\S]{0,400}?setStartingPlayback\(true\);[\s\S]{0,260}?player\.replaceAsync\(source\)/.test(
     screen
   ) &&
     /\(transition === 'seeking' \|\|\s*startingPlayback \|\|\s*health\.kind === 'rebuffering'/.test(screen) &&
@@ -213,8 +213,13 @@ check(
   'a ceiling-only pick never calls replaceAsync, and a same-player quality reload can take the old item\'s tick; without both guards the blank window stays unmarked or the stage drops early'
 );
 check(
-  'ONE OPEN PER TRANSITION — a rung that arrives on its own never re-opens the attempt',
-  /const sameSource = committedSourceRef\.current === s;/.test(screen) &&
+  'tapping the already-selected rung forces a reload instead of being a dead tap',
+  /const sameRung =/.test(screen) &&
+    /markLoadReason\(debugSnapshotRef, sameRung \? 'quality-retry' : 'quality-ceiling'\)/.test(screen),
+  'the ceiling was already written, so a re-tap on 1080p while the row says now 360p did nothing'
+);
+check(
+  'ONE OPEN PER TRANSITION — a rung that arrives on its own never re-opens the attempt',  /const sameSource = committedSourceRef\.current === s;/.test(screen) &&
     /if \(sameAttempt && sameSource\)/.test(screen) &&
     /committedSourceRef\.current = s;/.test(screen),
   'a gather that lands during the pick\'s open called replaceAsync a second time: the second loading UI, and a second native prepare on the UI thread'

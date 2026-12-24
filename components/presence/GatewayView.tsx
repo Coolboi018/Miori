@@ -202,7 +202,7 @@ function spawn(myGen){
             // this path — the OP3 goes out once READY lands.
             id.d.capabilities=69680;
             id.d.intents=952897536;
-            id.d.properties={os:'Android',browser:'Miori',device:'Android',browser_user_agent:'Miori',browser_version:'1.1.2',client_version:'1.1.2',client_build_number:1,native_build_number:1,release_channel:'unknown'};
+            id.d.properties={os:'Android',browser:'Miori',device:'Android',browser_user_agent:'Miori',browser_version:'1.1.3',client_version:'1.1.3',client_build_number:1,native_build_number:1,release_channel:'unknown'};
           }else{
             id.d.capabilities=30717;
             id.d.properties={os:'Android',browser:'Chrome',device:'',system_locale:'en-US',browser_user_agent:'${UA}',browser_version:'126.0',os_version:'14',referrer:'',referring_domain:'',referrer_current:'',referring_domain_current:'',release_channel:'stable',client_build_number:361372,client_event_source:null};

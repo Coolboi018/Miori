@@ -406,9 +406,31 @@ verify(
 );
 verify(
   'an error from an item whose replacement is in flight is NOT a verdict (5 Dec)',
-  /openInFlightRef\.current = true;[\s\S]{0,240}?replaceAsync/.test(screen) &&
+  /openInFlightRef\.current = true;[\s\S]{0,600}?replaceAsync/.test(screen) &&
     /if \(mediaSwitchRef\.current \|\| openInFlightRef\.current\)/.test(screen),
   'a source pick replaced the item while the old decoder was still tearing down; its error was logged against — and hopped away from — the server the viewer had just chosen'
+);
+verify(
+  'never two native prepares at once (restored in v1.1.3)',
+  /await waitForPrepare\(\)/.test(screen) &&
+    /prepareGateRef\.current = preparing\.then/.test(screen) &&
+    /prepareBusyRef\.current = false/.test(screen) &&
+    /const PREPARE_GATE_MS = 4_000/.test(screen),
+  'two native prepares on the Android main thread during a quality or source switch while buffering was the v1.1.2 crash'
+);
+verify(
+  'EVERY replace goes through the prepare gate — quality, source, retry, episode, audio, reconnect',
+  (screen.match(/\.replaceAsync\(/g) ?? []).length === 2 &&
+    /await waitForPrepare\(\);[\s\S]{0,900}?player\.replaceAsync\(source\)/.test(screen) &&
+    /await waitForPrepare\(\);[\s\S]{0,600}?player\.replaceAsync\(\{ \.\.\.opened, useCaching: false \}\)/.test(
+      screen
+    ),
+  'a dub switch, an episode switch or a reconnect replace must wait out the running prepare exactly like a quality switch'
+);
+verify(
+  'a replace of an attached item never takes the disk cache',
+  /const hadOpened = openedSourceRef\.current !== null;/.test(screen) && /!hadOpened &&/.test(screen),
+  'the cache lock is held by the segment the item being replaced is still fetching; only the first open may use it'
 );
 verify(
   'a re-open refuses the cache while a stall is recent',
